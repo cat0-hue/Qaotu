@@ -57,7 +57,30 @@
 - Eigenmode Setup1，50 Ω RLC 端口
 - 无辐射边界，无约瑟夫森结（JJ），未跑求解
 
+## 5. 步骤 2
+
+步骤 1 留下的缺口（`build()` 还不能按新网表建模）在本步补上：渲染器按干净网表构造式建模。步骤 1 未决的「PF A/B 倒角落点」也一并定下。
+
+- **新入口 `render_netlist`**：`projects/qsim8/out/build_hfss.py` 的模块级 `render_netlist(netlist, ...)`。命令行用 `--netlist <网表.json>`（例如 `out/u10_netlist.json`），不带 `--json`。正式旗标与联机测试 `OFFICIAL_FLAGS`（及面板默认 `DEFAULT_BUILD`）一致：
+
+      python build_hfss.py --netlist out/u10_netlist.json --fresh --arc --fillet-after-unite --fillet-um 1.5 --keep-etch --substrate --airbox --ports --port-termination lumped_rlc --solve [--bridges]
+
+  另支持 `--non-graphical`（或环境变量 `QSIM8_NON_GRAPHICAL=1`）无界面启动，`--graphical` 可覆盖；这一项不在 `OFFICIAL_FLAGS` 里，是独立开关。
+
+- **组装与导出 hook**：`projects/qsim8/assemble.py` 提供 `build_sample` / `build_u10` / `build_swapped`。`projects/qsim8/export_ir.py` 对应 `export_sample_netlist` / `export_u10_netlist` / `export_swapped_netlist`，均默认 `write=False`（测试不改写产品 `out/`）；`write=True` 时才分别写 `out/sample_netlist.json`、`out/u10_netlist.json`、`out/swapped_netlist.json`。
+
+- **571 座桥诚实生成**：按段为 feed_L 21 + feed_M 135 + feed_R 21 + 4 根支节各 56 + 10 个腔 ×(4+3+4+6)=170，合计 571，与旧路径桥座坐标逐座一致（不是凑总数或硬编码）。修了两个生成 bug：① 支节水平段区间方向——左侧支节 x 递减，原先把反向区间直接交给铺座会得到 0 座，现按从小到大排序；② `feed_M` 过滤错误曾多出 2 座（137 而非 135），改为整段固定节距网格再剔除耦合禁区，不重新均分。见 `lib/netlist.py` 的 `_bridge_seeds`。
+
+- **A/B 在 AEDT 内按特征类倒 1.5 µm**：网表特征类 `pf_metal_AB`（`method=aedt_feature_edge`，半径 `spec.POST_SPLICE_FILLET_UM` = 1.5 µm），unite 之后沿边倒，不再 pending、也不在导出端 Shapely 预倒。倒角目标 74 = 66（5N+4n，步骤 1 / 旧路径地面目标）+ 8（2n 个 PF T 结 A/B）。这关闭了步骤 1 的未决项「PF A/B 倒角落点」。
+
+- **地面范围与旧 `export_ir` 一致**：`lib/netlist.py` 的 `_chip_ground_extents_um` 按旧路径算法（几何包围盒 + 缓冲，Q 片按几何裁，`use_die=False`），不是整片 die。当前 `out/u10_netlist.json` 中 C 地面 `[-30401.4602, -595.0, 30401.4602, 313.0]`、Q 地面 `[-14800.0, -595.0, 14800.0, 313.0]`，与旧 `out/u10_nb.json` 相同。
+
+- **渲染卫生不再删除直边切点**：`build_hfss.collapse_pseudo_edges` 把「另一侧邻边 ≥ keep_min 的顶点」（真实直边端点 / 弧与直边切点）当作锚点保留，短边改删另一端的弧离散点。旧算法按遍历方向删短边后一个端点，会把 Cbit C/D 下角（y=−275）直边上的切点删掉，直边斜掉、联机 A 遍切点偏差 0.0573 µm（超过 0.05 µm 门限）。函数文档写的是斜掉约 0.04 µm。
+
+- **用户笔记本联机结果**（AEDT 2023.1）：无桥 58 个对象；有桥 1771 个对象；74/74 倒角切点偏差 ≤ 0.0156 µm；Eigenmode Setup1，50 Ω RLC 端口；未跑求解。
+
 ## 未决事项
 
-- PF A/B 倒角落点尚未决定（测试中为 pending，不作为断言）
-- 步骤 2、步骤 3 尚未完成
+- PF A/B 倒角落点已在步骤 2 定为：AEDT 内按特征类 `pf_metal_AB` 倒 1.5 µm（见上）。
+- 步骤 2 已完成（按网表的 `render_netlist` 路径）。
+- 步骤 3 尚未完成
