@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.env
+
+# Ansys AEDT project / results
+*.aedt
+*.aedtz
+*.aedtresults/
+*.aedb/
+*.aedb.bak/
+*.asol
+*.lock
+out/*.aedt*
+
+# Live AEDT / batch logs
+*.log
+out/log/
+
+# Generated sweep packs and scratch
+out/sweep/
+ex-review-scratch/
+aedt-live-*/
+
+# Test / editor / OS
+.pytest_cache/
+.mypy_cache/
+.DS_Store
+Thumbs.db
+*.swp
