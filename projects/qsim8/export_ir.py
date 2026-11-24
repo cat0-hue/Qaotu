@@ -96,6 +96,53 @@ def export_netlist(design=None, **kwargs):
     return _export(design, **kwargs)
 
 
+#: 建模机交付包：out/ 目录 + 10 比特网表文件
+HANDOFF_DIR = Path(__file__).resolve().parent / "out"
+HANDOFF_NETLIST = HANDOFF_DIR / "u10_netlist.json"
+
+
+def _write_json(data: dict, path) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def export_u10_netlist(design=None, *, write: bool = False, **kwargs) -> dict:
+    """10 比特复刻：assemble.build_u10() → 同一份 export_netlist。
+
+    默认不写盘（测试不改写产品 out/）；``write=True`` 时才写交付网表 ``out/u10_netlist.json``。
+    """
+    from .assemble import build_u10
+    data = export_netlist(design if design is not None else build_u10(), **kwargs)
+    if write:
+        _write_json(data, HANDOFF_NETLIST)
+    return data
+
+
+def export_sample_netlist(design=None, *, write: bool = False, **kwargs) -> dict:
+    """单腔小样：assemble.build_sample() → 同一份 export_netlist。"""
+    from .assemble import build_sample
+    data = export_netlist(design if design is not None else build_sample(), **kwargs)
+    if write:
+        _write_json(data, HANDOFF_DIR / "sample_netlist.json")
+    return data
+
+
+def export_swapped_netlist(design=None, *, write: bool = False, **kwargs) -> dict:
+    """换组件（PF 2 支节 + u0 大 Moat）：assemble.build_swapped() → 同一份 export_netlist。"""
+    from .assemble import build_swapped
+    data = export_netlist(design if design is not None else build_swapped(), **kwargs)
+    if write:
+        _write_json(data, HANDOFF_DIR / "swapped_netlist.json")
+    return data
+
+
+def minimum_clearance_um(netlist: dict, stage: str = "after_hygiene") -> float:
+    """从网表几何算最小间隙（µm）。实现见 lib/clearance.py。"""
+    from .lib.clearance import minimum_clearance_um as _mc
+    return _mc(netlist, stage=stage)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="导出 PF 阵列 JSON")
     ap.add_argument("--n", type=int, default=spec.PF_OPTS["n_stubs"], help="支节根数 2/4")

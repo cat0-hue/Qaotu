@@ -62,18 +62,6 @@ def _substrate_um(design, chip: str) -> float:
     return 500.0
 
 
-def _chip_ground_plan_um(design, chip: str) -> list[float]:
-    """读取源层已经算好的范围，写成计划数字（µm），渲染再执行外形。"""
-    size = (design.chips.get(chip) or {}).get("size") or {}
-    def mm(key, default=0.0):
-        if key not in size or size[key] is None:
-            return default
-        return float(design.parse_value(size[key])) * 1e3
-    cx, cy = mm("center_x"), mm("center_y")
-    sx, sy = mm("size_x"), mm("size_y")
-    return [cx - sx / 2, cy - sy / 2, cx + sx / 2, cy + sy / 2]
-
-
 def _local_to_world(x, y, ox, oy, ang_deg):
     th = math.radians(ang_deg)
     c, s = math.cos(th), math.sin(th)
@@ -182,7 +170,8 @@ def _resonator_instance(design, i: int) -> dict:
         "role": "coupling",
         "x0_local_um": x0, "x1_local_um": x1, "y_local_um": yc,
         "width_um": w, "gap_um": g,
-        "already_radiused": True,
+        # 耦合段承载 23° 尖角与短接端：按特征判，不整段排除
+        "already_radiused": False,
     }]
     cur_x = x1
     for k in range(1, n_arms + 1):
@@ -208,7 +197,7 @@ def _resonator_instance(design, i: int) -> dict:
             "x1_local_um": x_end,
             "y_local_um": y,
             "width_um": w, "gap_um": g,
-            "already_radiused": True,
+            "already_radiused": ["turn_fillet_25um"],
         })
         cur_x = xl if k % 2 == 1 else x1
     return {
@@ -232,9 +221,21 @@ def _resonator_instance(design, i: int) -> dict:
         "trace_gap_um": g,
         "bus_width_um": bw,
         "bus_gap_um": bg,
-        "already_radiused": True,
+        # 渲染端构造缝/端头需要的拓扑开关（源层 MeanderHanger 选项原样搬过来）
+        "termination": str(res.options.get("termination", "open")),
+        "ground_short": _truthy(res.options.get("ground_short", True)),
+        "pin_overlap_um": _opt_um(design, res, "pin_overlap", 0.0) or 0.0,
+        "mirror": _truthy(res.options.get("mirror", False)),
+        # 按特征：只有 25 µm 转弯本身已带圆角
+        "already_radiused": ["turn_fillet_25um"],
         "segments": segments,
     }
+
+
+def _truthy(v) -> bool:
+    if isinstance(v, str):
+        return v.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(v)
 
 
 def _pf_instance(design) -> dict:
@@ -282,7 +283,7 @@ def _pf_instance(design) -> dict:
             "width_um": ws,
             "gap_um": gs,
             "butt_join": "bus_edge",
-            "already_radiused": True,  # 支节自身 R
+            "already_radiused": ["pf_stub_R"],  # 支节自身 R
         })
     return {
         "name": "pf",
@@ -305,12 +306,12 @@ def _pf_instance(design) -> dict:
         "n_stubs": n,
         "stub_offset_um": off,
         "L1_um": L1, "L2_um": L2, "L3_um": L3, "L4_um": L4,
-        "already_radiused": True,
+        "already_radiused": ["pf_stub_R"],
         "segments": segments,
     }
 
 
-def _polygon_instance(design, name: str, kind: str, already_radiused: bool) -> dict:
+def _polygon_instance(design, name: str, kind: str, already_radiused) -> dict:
     comp = design.components[name]
     ox = _um(design, comp.options.pos_x)
     oy = _um(design, comp.options.pos_y)
@@ -346,6 +347,9 @@ def _polygon_instance(design, name: str, kind: str, already_radiused: bool) -> d
     if kind == "cbit":
         inst["object_name"] = f"pad_{name}" if False else name
         inst["neck_fillet_um"] = _opt_um(design, comp, "neck_fillet")
+        # 渲染端算 Cbit 脖子–圆盘缝 C/D 角（特征类 cbit_gap_CD）用的参数
+        for key in ("r_pad", "feed_width", "gap"):
+            inst[f"{key}_um"] = _opt_um(design, comp, key)
     return inst
 
 
@@ -383,10 +387,13 @@ def _splice(design, n_units: int, pf: dict,
          "after": "unite_ground", "per": "stub", "count_per": 2},
         {"class": "stub_base_gap_CD", "radius_um": spec.POST_SPLICE_FILLET_UM,
          "after": "unite_ground", "per": "stub", "count_per": 2},
+        # 用户 11-24 决定：PF T 结 A/B 金属角也倒 1.5 µm，在 AEDT 里 unite 后沿边倒，
+        # 导出端不预倒；点位 (xj ± w_stub/2, sy·w/2) 由渲染端从段参数算。
+        {"class": "pf_metal_AB", "radius_um": spec.POST_SPLICE_FILLET_UM,
+         "after": "unite_ground", "per": "stub", "count_per": 2,
+         "method": "aedt_feature_edge"},
     ]
-    # A/B 落点仍待决：只记录为 pending，不充作完成
-    pending = [{"class": "pf_metal_AB", "radius_um": spec.POST_SPLICE_FILLET_UM,
-                "status": "pending"}]
+    pending = []
     return {
         "merge_groups": [
             {
@@ -395,6 +402,20 @@ def _splice(design, n_units: int, pf: dict,
                 "pairwise_unite": True,
                 "members": members,
                 "order": members,
+            },
+            {
+                "name": "res_short_ground",
+                "description": "谐振器耦合段近端与地共边（短路端）→ 与地 unite",
+                "pairwise_unite": True,
+                "members": [f"u{i}_res" for i in range(n_units)] + ["ground_C_chip"],
+                "order": [f"u{i}_res" for i in range(n_units)] + ["ground_C_chip"],
+            },
+            {
+                "name": "cbit_pad_ground",
+                "description": "Cbit 焊盘经颈部接谐振器末端（与旧 JSON unite_with=ground_C_chip 一致）→ 与地 unite",
+                "pairwise_unite": True,
+                "members": [f"u{i}_cbit.pad" for i in range(n_units)] + ["ground_C_chip"],
+                "order": [f"u{i}_cbit.pad" for i in range(n_units)] + ["ground_C_chip"],
             },
             {
                 "name": "q_layer",
@@ -479,20 +500,34 @@ def _bridge_seeds(design, n_units: int, pf: dict, keepouts: list[dict],
     key_bus = BR.pick_size(pf["w_um"] + 2 * pf["gap_bus_um"])
     key_stub = BR.pick_size(pf["w_stub_um"] + 2 * pf["gap_stub_um"])
     seeds = []
-    # 总线：先切自由区间再布
+    # 总线：整段按固定 pitch 排座（与现行布桥 ``bridge_layout`` 同一网格），
+    # 再剔除落在耦合禁区（含 margin）里的座；剩下的连续座按自由区间分组，
+    # 每组一颗种子 + 座数（DuplicateAlongLine 等距复制）。不重新均分，
+    # 以免座数和位置与现行交付不一致。
     bus_keep = [(k["x_range_expanded"][0], k["x_range_expanded"][1]) for k in keepouts]
     for seg in pf["segments"]:
         if seg["role"] != "bus":
             continue
-        ivs = _cut_intervals(seg["x0_um"], seg["x1_um"],
-                             bus_keep if seg["id"] == "feed_M" else [])
-        # feed_L/R 通常不与耦合禁布相交，仍走完整区间
-        if seg["id"] != "feed_M":
-            ivs = _cut_intervals(seg["x0_um"], seg["x1_um"], bus_keep)
-        for iv in ivs:
-            seeds.append(_seed_from_spread(
-                seg["id"], iv, key_bus, yc=0.0, extra={"group": seg["id"]}))
-    # 支节水平段
+        lo, hi = sorted((seg["x0_um"], seg["x1_um"]))
+        grid, pitch = BR.spread(lo, hi)
+        free = _cut_intervals(lo, hi, bus_keep)
+        for iv in free:
+            xs = [x for x in grid
+                  if iv[0] <= x <= iv[1]
+                  and not any(a <= x <= b for a, b in bus_keep)]
+            seeds.append({
+                "segment": seg["id"],
+                "group": seg["id"],
+                "interval": [round(iv[0], 6), round(iv[1], 6)],
+                "end_clear_um": 0.0,
+                "pitch": pitch,
+                "n": len(xs),
+                "seed": {"s0_um": round(xs[0], 6), "y_um": 0.0} if xs else None,
+                "size_key": key_bus,
+                "orientation": "x",
+                "grid": "segment_fixed_pitch",
+            })
+    # 支节水平段：区间按从小到大排（左侧支节 x 递减，原先直接传反向区间会得 0 座）
     d, R = pf["d_um"], pf["R_um"]
     for seg in pf["segments"]:
         if seg["role"] != "stub":
@@ -504,7 +539,8 @@ def _bridge_seeds(design, n_units: int, pf: dict, keepouts: list[dict],
         x1 = xj + side * (min(R, d) + s_ctr)
         yc = d if sy > 0 else -d
         seeds.append(_seed_from_spread(
-            seg["id"], (x0, x1), key_stub, yc=yc, extra={"group": seg["id"]}))
+            seg["id"], tuple(sorted((x0, x1))), key_stub, yc=yc,
+            extra={"group": seg["id"], "side": int(side)}))
 
     # 谐振器：exact 时每腔按自己的臂长出种子；奇数排穿插规则写入种子
     end_clear = spec.BRIDGE_END_CLEAR_RES_UM
@@ -543,10 +579,23 @@ def _bridge_seeds(design, n_units: int, pf: dict, keepouts: list[dict],
                 "interleave": bool(k % 2 == 1),
                 "group": f"{seg}_u{i}",
             })
+    # 渲染端（不 import QM / lib）建桥要的尺寸：按首次使用的槽宽收紧 s
+    sizes = {}
+    slot_of = {key_bus: (pf["w_um"], pf["gap_bus_um"]),
+               key_stub: (pf["w_stub_um"], pf["gap_stub_um"])}
+    for sd in seeds:
+        k = sd["size_key"]
+        if k in sizes:
+            continue
+        w_, g_ = slot_of.get(k, (pf["w_um"], pf["gap_bus_um"]))
+        z = BR.size_of(k, w_, g_)
+        sizes[k] = {kk: float(z[kk]) for kk in ("a", "b", "c", "d", "s")}
+        sizes[k]["h"] = float(BR.AB_H)
     return {
         "mode": "seed_duplicate_along_line",
         "layout_mode": bridge_mode,
         "pitch_um": BR.PITCH,
+        "sizes": sizes,
         "seeds": seeds,
         "keepouts": keepouts,
     }
@@ -574,13 +623,47 @@ def _ports(design, pf: dict) -> list[dict]:
     return out
 
 
+FLIP_INSET_UM = 200.0     # 与旧 export_ir 相同：顶片两端各从支节 x=±L_bus/2 内缩一个桥间距
+
+
+def _chip_ground_extents_um(design) -> dict:
+    """地面范围 = 旧 export_ir 的算法（复刻，不是整片 die）：
+    各片几何包围盒 + BUFFER_UM（qm_tables.chip_extent_um, use_die=False）；
+    Q 片（Flip 层）再按旧规则裁切：x = ±(L_bus/2 − 200 µm)，y 与 C 片地面同宽。"""
+    from .qm_tables import chip_extent_um, iterate_rows
+    records = iterate_rows(design)
+    have = {r["chip"] for r in records}
+    missing = [chip for chip in design.chips if chip not in have]
+    if missing:
+        # 不回退整片 die：没有几何就没有"包围盒 + 缓冲"可言，直接报错
+        raise ValueError(f"芯片 {missing} 没有任何几何记录，无法按包围盒 + 缓冲定地面范围")
+    ext = {chip: [round(float(v), 4) for v in chip_extent_um(design, chip, records, False)]
+           for chip in design.chips}
+    try:
+        pf = design.components["pf"]
+    except Exception:                                       # noqa: BLE001
+        pf = None
+    q_chips = [q for q in ("Q_chip", "Q") if q in ext]
+    c = ext.get("C_chip") or ext.get("C")
+    if q_chips and (pf is None or c is None):
+        # 不静默跳过裁切：Q 片范围由 L_bus 和 C 片地面决定，缺一样就报错
+        raise ValueError("设计里没有 pf（PurcellFilter）或 C 片，无法按旧规则裁切 Q 片地面")
+    if q_chips:
+        lbus = _um(design, pf.options.L_bus)
+        for q in q_chips:
+            ext[q] = [round(-0.5 * lbus + FLIP_INSET_UM, 4), c[1],
+                      round(0.5 * lbus - FLIP_INSET_UM, 4), c[3]]
+    return ext
+
+
 def _chips(design) -> dict:
+    ext = _chip_ground_extents_um(design)
     out = {}
     for chip in design.chips:
         out[chip] = {
             "z_um": _chip_z_um(design, chip),
             "substrate_um": _substrate_um(design, chip),
-            "ground_plan_um": _chip_ground_plan_um(design, chip),
+            "ground_plan_um": ext[chip],
         }
     return out
 
@@ -617,7 +700,7 @@ def export_netlist(design=None, *, bridges: bool = True,
         instances.append(_resonator_instance(design, i))
         if f"u{i}_cbit" in design.components:
             instances.append(_polygon_instance(
-                design, f"u{i}_cbit", "cbit", already_radiused=True))
+                design, f"u{i}_cbit", "cbit", already_radiused=["cbit_neck_AB"]))
         if f"u{i}_unit" in design.components:
             instances.append(_polygon_instance(
                 design, f"u{i}_unit", "flip_unit", already_radiused=False))

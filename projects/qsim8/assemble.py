@@ -439,3 +439,79 @@ def build_array(n_units: int | None = None,
     _mode = "按腔长" if res_lengths is not None else "按目标频率"
     print(f"[array] {n_units} 单元，pitch={pitch * 1e3:.0f} µm，{_mode}")
     return design
+
+
+# ---------------------------------------------------------------------------
+# 步骤 2：三个设计入口（10 比特复刻 / 单腔小样 / 换组件）
+# 三者只在“摆了哪些实例”上不同，导出都走 export_ir.export_netlist，
+# 渲染都走 out/build_hfss.render_netlist。
+# ---------------------------------------------------------------------------
+
+#: 单腔小样的 PF 参数（相对 spec.PF_OPTS 的改动）：一段总线 + 一对上排对接支节
+SAMPLE_PF_OVERRIDES = dict(n_stubs=2, L_bus="4000um", L_ext="1000um")
+#: 小样里唯一那颗比特第一转弯到最近支节的距离
+SAMPLE_ANCHOR_GAP = "1000um"
+#: 换组件：u0 的 Moat 半径在原值上再加多少
+SWAP_MOAT_EXTRA = "10um"
+#: 换组件：PF 换成 2 支节（拓扑变化，倒角计数不再是 66）
+SWAP_PF_OVERRIDES = dict(n_stubs=2)
+
+
+def build_u10() -> DesignFlipChip:
+    """用户这份 10 比特：完全按 spec 默认值组装（与 export_netlist(design=None) 同参）。"""
+    return build_array(
+        spec.UNITS, spec.PITCH,
+        res_lengths=spec.RES_LENGTHS,
+        coupling_lengths=spec.COUPLING_LENGTHS,
+        bus_width=spec.BUS_WIDTH, bus_gap=spec.BUS_GAP,
+        pf_opts=dict(spec.PF_OPTS),
+        res_length_shorten=spec.RES_LENGTH_SHORTEN,
+        res_end_extension=spec.RES_END_EXTENSION,
+    )
+
+
+def build_sample() -> DesignFlipChip:
+    """单腔小样：一颗比特 + 一段总线 + 一对对接支节（同一套组件与组装逻辑）。"""
+    pf_opts = dict(spec.PF_OPTS)
+    pf_opts.update(SAMPLE_PF_OVERRIDES)
+    return build_array(
+        1, spec.PITCH,
+        res_lengths=[spec.RES_LENGTHS[0]],
+        coupling_lengths=[spec.COUPLING_LENGTHS[0]],
+        bus_width=spec.BUS_WIDTH, bus_gap=spec.BUS_GAP,
+        pf_opts=pf_opts,
+        res_length_shorten=spec.RES_LENGTH_SHORTEN,
+        res_end_extension=spec.RES_END_EXTENSION,
+        anchor_unit=0, anchor_gap=SAMPLE_ANCHOR_GAP,
+    )
+
+
+def build_swapped() -> DesignFlipChip:
+    """换两个组件：PF 换成 2 支节版本、u0 的 Moat 换成更大半径。
+
+    其余实例与 build_u10 完全相同；换完重新 fit_chips。
+    """
+    design = build_u10()
+
+    # ① PF：同一组件类，n_stubs 4 → 2（拓扑变化）
+    old_pf = design.components["pf"]
+    pf_opts = {k: v for k, v in dict(old_pf.options).items()
+               if k not in ("_default_connection_pads", "connection_pads")}
+    pf_opts.update(SWAP_PF_OVERRIDES)
+    design.delete_component("pf", force=True)
+    PurcellFilter(design, "pf", options=pf_opts)
+
+    # ② u0 的 Moat：半径 + SWAP_MOAT_EXTRA，位置/朝向不变
+    old_moat = design.components["u0_moat"]
+    moat_opts = {k: v for k, v in dict(old_moat.options).items()
+                 if k not in ("_default_connection_pads", "connection_pads")}
+    r_new = float(design.parse_value(moat_opts["radius"])) + float(
+        design.parse_value(SWAP_MOAT_EXTRA))
+    moat_opts["radius"] = f"{r_new * 1000.0:.4f}um"
+    design.delete_component("u0_moat", force=True)
+    QubitMoat(design, "u0_moat", options=moat_opts)
+    print(f"[swap] pf → n_stubs={SWAP_PF_OVERRIDES['n_stubs']}；"
+          f"u0_moat → R={r_new * 1e3:.1f} µm")
+
+    fit_chips(design)
+    return design

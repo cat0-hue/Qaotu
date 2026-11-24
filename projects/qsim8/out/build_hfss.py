@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import time
 import sys
@@ -66,12 +67,23 @@ def _default_json() -> Path:
 
 DEFAULT_JSON = _default_json()
 
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    v = os.environ.get(name)
+    if v is None or not v.strip():
+        return default
+    return v.strip().lower() in ("1", "true", "yes", "on")
+
+
+# 无界面模式：环境变量 QSIM8_NON_GRAPHICAL=1，或命令行 --non-graphical（--graphical 反之）
+NON_GRAPHICAL_ENV = "QSIM8_NON_GRAPHICAL"
+
 CONFIG = {
     "aedt_version": "2024.2",
     "project": "flip_unit_qm",
     "design": "flip_unit",
     "solution_type": "DrivenModal",
-    "non_graphical": False,
+    "non_graphical": _env_flag(NON_GRAPHICAL_ENV, False),
     "new_desktop": False,
     "model_units": "um",
     "project_dir": r"D:\hch\aedt_work",
@@ -111,6 +123,29 @@ def release_kwargs(close_desktop: bool) -> dict:
     if close_desktop:
         return dict(close_projects=True, close_desktop=True)
     return dict(close_projects=False, close_desktop=False)
+
+
+def _own_desktop_cfg(cfg: dict) -> dict:
+    """无界面运行：起一个**独立**的 AEDT 进程（new_desktop=True），不接管已开的带界面
+    桌面；收尾只关这个自己起的进程（own_desktop=True → 存盘后 close_desktop）。"""
+    if cfg.get("non_graphical"):
+        cfg["new_desktop"] = True
+        cfg["own_desktop"] = True
+    return cfg
+
+
+def finish_session(hfss, cfg: dict) -> None:
+    """--netlist 收尾：自己起的无界面桌面先存盘再关；否则按 --close-desktop 只断开。"""
+    if hfss is None:
+        return
+    own = bool(cfg.get("own_desktop"))
+    if own:
+        try:
+            hfss.save_project()
+            print("[session] 工程已保存", flush=True)
+        except Exception as exc:                        # noqa: BLE001
+            print(f"[session] save_project 失败 {type(exc).__name__}: {exc}", flush=True)
+    release_session(hfss, close_desktop=own or bool(cfg.get("close_desktop")))
 
 
 def release_session(hfss, close_desktop: bool = False) -> None:
@@ -288,6 +323,10 @@ def check_netlist(data: dict) -> list[str]:
 def collapse_pseudo_edges(rings, threshold_um, keep_min_edge_um):
     """布尔前伪边塌缩。短于 threshold 的边被去掉；不得删 >= keep_min 的边。
 
+    顺序扫描，默认删短边的后一个端点；但「锚点」（另一侧邻边 >= keep_min 的顶点，
+    即真实直边的端点 / 弧与直边的切点）永不删除，此时改删短边另一端的弧离散点。
+    这样直边端点不随遍历方向/起点漂移（否则切点被删、直边斜掉 ~0.04 µm）。
+    短边两端都是锚点说明它夹在两条真实直边之间，属真实几何，报错中止。
     失败则抛错中止，不静默改几何交差。
     """
     threshold_um = float(threshold_um)
@@ -298,6 +337,17 @@ def collapse_pseudo_edges(rings, threshold_um, keep_min_edge_um):
             f"protected edges (>= {keep_min_edge_um} µm, e.g. 23° short edges)")
     if not rings:
         return []
+    thr = threshold_um - 1e-15
+    keep = keep_min_edge_um - 1e-15
+
+    def _len(a, b):
+        return ((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) ** 0.5
+
+    def _both_anchor(a, b):
+        raise ValueError(
+            f"hygiene abort: short edge {tuple(a)}→{tuple(b)} between two real edges "
+            f"(>= {keep_min_edge_um} µm) is real geometry, not a pseudo edge")
+
     out = []
     for ring in rings:
         pts = [tuple(p) for p in ring]
@@ -310,27 +360,45 @@ def collapse_pseudo_edges(rings, threshold_um, keep_min_edge_um):
             if guard > 100000:
                 raise ValueError("hygiene abort: collapse did not terminate")
             changed = False
-            if len(body) < 3:
+            n = len(body)
+            if n < 3:
                 raise ValueError("hygiene abort: ring collapsed below 3 vertices")
             kept = [body[0]]
-            for p in body[1:]:
+            # kept[-1] 是锚点 ⇔ 它进入 kept 时左邻边 >= keep（或开链起点）
+            anchor = [not closed or _len(body[-1], body[0]) >= keep]
+            for k in range(1, n):
+                p = body[k]
                 a = kept[-1]
-                L = ((p[0] - a[0]) ** 2 + (p[1] - a[1]) ** 2) ** 0.5
-                if L < threshold_um - 1e-15:
-                    if L >= keep_min_edge_um - 1e-15:
+                L = _len(a, p)
+                if L < thr:
+                    if L >= keep:
                         raise ValueError(
                             "hygiene abort: would delete a protected edge")
+                    nxt = body[k + 1] if k + 1 < n else (body[0] if closed else None)
+                    p_anchor = nxt is None or _len(p, nxt) >= keep
+                    if p_anchor:
+                        if anchor[-1]:
+                            _both_anchor(a, p)
+                        kept[-1] = p          # 删弧离散点 a，留切点 p
+                        anchor[-1] = True
                     changed = True
                     continue
                 kept.append(p)
+                anchor.append(L >= keep)
             if closed and len(kept) >= 2:
-                L = ((kept[0][0] - kept[-1][0]) ** 2
-                     + (kept[0][1] - kept[-1][1]) ** 2) ** 0.5
-                if L < threshold_um - 1e-15:
-                    if L >= keep_min_edge_um - 1e-15:
+                L = _len(kept[-1], kept[0])
+                if 0 < L < thr:
+                    if L >= keep:
                         raise ValueError(
                             "hygiene abort: would delete a protected edge")
-                    kept.pop()
+                    last_anchor = len(kept) >= 2 and _len(kept[-2], kept[-1]) >= keep
+                    first_anchor = _len(kept[0], kept[1]) >= keep
+                    if last_anchor and first_anchor:
+                        _both_anchor(kept[-1], kept[0])
+                    if last_anchor:
+                        kept.pop(0)
+                    else:
+                        kept.pop()
                     changed = True
             if len(kept) < 3:
                 raise ValueError("hygiene abort: ring collapsed below 3 vertices")
@@ -384,7 +452,10 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
          "order": unite_order,
          "sequence": "stub_then_bus_then_ground",
          "pairwise": True,
-         "description": "支节 → 总线 → 地"},
+         "pairwise_groups": [g.get("name") for g in merge if g.get("pairwise_unite")],
+         "not_united": [g.get("name") for g in merge
+                        if "unite_with" in g and g.get("unite_with") is None],
+         "description": "支节 → 总线 → 地；谐振器短接端 trace → 地（res_short_ground）"},
         {"op": "fillet",
          "method": "feature_class",
          "radius_um": radius,
@@ -439,6 +510,11 @@ def plan_netlist(data):
     }
 
 
+# 新建图元挂在哪个坐标系上。render_netlist 在实例相对坐标系里画图时临时改成该 CS，
+# 保证 PartCoordinateSystem 与当前工作坐标系一致；其余路径始终是 Global。
+_PART_CS = "Global"
+
+
 def _object_attributes(name=None, material=None, flags=""):
 
     """只负责创建时的显示属性和介质默认值，不把 Sheet 的 PEC 边界伪装成材料。"""
@@ -455,7 +531,7 @@ def _object_attributes(name=None, material=None, flags=""):
     _is_pec_solid = m.lower() == "pec"
     return ["NAME:Attributes", "Name:=", name, "Flags:=", flags,
             "Color:=", "(%d %d %d)" % _rgb, "Transparency:=", _tr,
-            "PartCoordinateSystem:=", "Global", "SolveInside:=", not _is_pec_solid,
+            "PartCoordinateSystem:=", _PART_CS, "SolveInside:=", not _is_pec_solid,
             "MaterialValue:=", '"%s"' % m, "UDMId:=", "",
             "SurfaceMaterialValue:=", '"Steel-oxidised-surface"',
             "ShellElement:=", False, "ShellElementThickness:=", "0mm",
@@ -553,6 +629,11 @@ def connect(cfg: dict):
     try:
         hfss = Hfss(**kwargs)
     except RuntimeError as exc:
+        if "lock" in str(exc).lower() and cfg.get("non_graphical") and cfg.get("reuse_project"):
+            # 无界面 + 复用工程：该工程可能正开在用户的带界面 AEDT 里，不拆它的锁
+            raise RuntimeError(f"工程 {proj} 被锁（可能正在带界面 AEDT 中打开）；无界面 + "
+                               "--reuse-project 不做 remove_lock 重试。请先在 GUI 里关闭该工程，"
+                               "或去掉 --reuse-project 用新工程名。") from exc
         if "lock" in str(exc).lower():
             print("[connect] project locked, retry with remove_lock", flush=True)
             hfss = Hfss(remove_lock=True, **kwargs)
@@ -2173,6 +2254,983 @@ def build(data: dict, hfss, cfg: dict, with_ports=True, with_substrate=False,
     return dict(metal=metal_all, ground=ground_all, failures=failures)
 
 
+# =====================================================================
+# 步骤 2：干净网表 → 构造式几何（纯 Python，不 import QM / shapely）
+#
+# 每个实例在自己的局部坐标系里由参数 + 中心线 + 线宽/缝宽构造成
+# "直线 + 真圆弧"段列表（与旧 JSON 的 segments 同一格式，
+# 可直接交给 add_polyline_segments 画三点弧）。Cbit / Flip 单元 / moat
+# 用网表里的局部轮廓（local_contours），先做布尔前伪边塌缩。
+# =====================================================================
+
+NETLIST_ARC_SAGITTA_UM = 0.10      # 圆弧离散（只用于离线核对/间隙），与卫生阈值一致
+
+
+def _L(p0, p1):
+    return {"type": "line", "p0": [float(p0[0]), float(p0[1])],
+            "p1": [float(p1[0]), float(p1[1])]}
+
+
+def _A(c, r, a0, a1, ccw):
+    return {"type": "arc", "c": [float(c[0]), float(c[1])], "r": float(r),
+            "a0": float(a0), "a1": float(a1), "ccw": bool(ccw)}
+
+
+def _arc_sweep(sg) -> float:
+    d = sg["a1"] - sg["a0"]
+    if sg["ccw"]:
+        while d <= 1e-12:
+            d += 2 * math.pi
+    else:
+        while d >= -1e-12:
+            d -= 2 * math.pi
+    return d
+
+
+def _seg_start(sg):
+    if sg["type"] == "line":
+        return tuple(sg["p0"])
+    return (sg["c"][0] + sg["r"] * math.cos(sg["a0"]),
+            sg["c"][1] + sg["r"] * math.sin(sg["a0"]))
+
+
+def _seg_end(sg):
+    if sg["type"] == "line":
+        return tuple(sg["p1"])
+    return (sg["c"][0] + sg["r"] * math.cos(sg["a1"]),
+            sg["c"][1] + sg["r"] * math.sin(sg["a1"]))
+
+
+def _reverse_segments(segs):
+    out = []
+    for sg in reversed(segs):
+        if sg["type"] == "line":
+            out.append(_L(sg["p1"], sg["p0"]))
+        else:
+            out.append(_A(sg["c"], sg["r"], sg["a1"], sg["a0"], not sg["ccw"]))
+    return out
+
+
+def _drop_degenerate(segs, tol=1e-9):
+    out = []
+    for sg in segs:
+        if sg["type"] == "line":
+            if math.dist(sg["p0"], sg["p1"]) <= tol:
+                continue
+        elif abs(_arc_sweep(sg)) * sg["r"] <= tol:
+            continue
+        out.append(sg)
+    return out
+
+
+def check_closed_segments(segs, tol=1e-6):
+    """段首尾相接且闭合；不闭合抛错（构造错误不得静默进 AEDT）。"""
+    if not segs:
+        raise ValueError("empty segment loop")
+    for k, sg in enumerate(segs):
+        nxt = segs[(k + 1) % len(segs)]
+        gap = math.dist(_seg_end(sg), _seg_start(nxt))
+        if gap > tol:
+            raise ValueError(f"segment loop open at #{k}: gap {gap:.3g} µm")
+    return True
+
+
+def segments_to_ring(segs, sagitta_um: float = NETLIST_ARC_SAGITTA_UM):
+    """段列表 → 折线环（不重复首点）。圆弧按弦高 ≤ sagitta 离散。"""
+    pts = []
+    for sg in segs:
+        if sg["type"] == "line":
+            pts.append(tuple(sg["p0"]))
+            continue
+        r = sg["r"]
+        d = _arc_sweep(sg)
+        if r > sagitta_um:
+            step = 2.0 * math.acos(max(-1.0, 1.0 - sagitta_um / r))
+            n = max(1, int(math.ceil(abs(d) / max(step, 1e-9))))
+        else:
+            n = 4
+        for k in range(n):
+            a = sg["a0"] + d * k / n
+            pts.append((sg["c"][0] + r * math.cos(a), sg["c"][1] + r * math.sin(a)))
+    out = []
+    for p in pts:
+        if not out or math.dist(p, out[-1]) > 1e-9:
+            out.append(p)
+    if len(out) > 1 and math.dist(out[0], out[-1]) <= 1e-9:
+        out.pop()
+    return out
+
+
+def _xf_point(p, th, ox, oy):
+    c, s = math.cos(th), math.sin(th)
+    return (ox + p[0] * c - p[1] * s, oy + p[0] * s + p[1] * c)
+
+
+def transform_segments(segs, ang_deg: float = 0.0, ox: float = 0.0, oy: float = 0.0,
+                       mirror_y: bool = False):
+    """先（可选）关于 x 轴镜像，再绕原点转 ang_deg，再平移 (ox, oy)。"""
+    th = math.radians(float(ang_deg))
+    out = []
+    for sg in segs:
+        if sg["type"] == "line":
+            p0, p1 = list(sg["p0"]), list(sg["p1"])
+            if mirror_y:
+                p0[1], p1[1] = -p0[1], -p1[1]
+            out.append(_L(_xf_point(p0, th, ox, oy), _xf_point(p1, th, ox, oy)))
+        else:
+            c = list(sg["c"])
+            a0, a1, ccw = sg["a0"], sg["a1"], sg["ccw"]
+            if mirror_y:
+                c[1] = -c[1]
+                a0, a1, ccw = -a0, -a1, not ccw
+            out.append(_A(_xf_point(c, th, ox, oy), sg["r"], a0 + th, a1 + th, ccw))
+    return out
+
+
+def transform_points(pts, ang_deg=0.0, ox=0.0, oy=0.0):
+    th = math.radians(float(ang_deg))
+    return [_xf_point(p, th, ox, oy) for p in pts]
+
+
+def _rect_segments(x0, y0, x1, y1):
+    return [_L((x0, y0), (x1, y0)), _L((x1, y0), (x1, y1)),
+            _L((x1, y1), (x0, y1)), _L((x0, y1), (x0, y0))]
+
+
+# ---------------- Purcell filter：总线 + 支节 ----------------
+
+def pf_bus_segments(pf: dict, etch: bool):
+    lb, le = float(pf["L_bus_um"]), float(pf["L_ext_um"])
+    w, gb = float(pf["w_um"]), float(pf["gap_bus_um"])
+    hx = lb / 2 + le + (gb if etch else 0.0)
+    hy = w / 2 + (gb if etch else 0.0)
+    return _rect_segments(-hx, -hy, hx, hy)
+
+
+def _stub_params(pf: dict, seg: dict):
+    d = float(seg.get("d_um", pf["d_um"]))
+    r = float(seg.get("R_um", pf["R_um"]))
+    ws = float(seg.get("width_um", pf["w_stub_um"]))
+    gs = float(seg.get("gap_um", pf["gap_stub_um"]))
+    L = float(seg["length_um"])
+    xj, side, sy = float(seg["xj_um"]), float(seg["side"]), float(seg["sy"])
+    h = d - r
+    s = L - h - 0.5 * math.pi * r
+    return dict(d=d, r=r, ws=ws, gs=gs, L=L, xj=xj, side=side, sy=sy, h=h, s=s,
+                xt=xj + side * (r + s))
+
+
+def pf_stub_segments(pf: dict, seg: dict, etch: bool):
+    """照 QM ``stub_points``：竖直段 → R 转弯 → 水平段 → 方头（短接，缝不外延）。"""
+    q = _stub_params(pf, seg)
+    hw = q["ws"] / 2 + (q["gs"] if etch else 0.0)
+    y0 = 0.0 if etch else float(pf["w_um"]) / 2        # 金属从总线上沿对接；缝从总线中心起
+    r, h, d, xj, side = q["r"], q["h"], q["d"], q["xj"], q["side"]
+    if r <= hw:
+        raise ValueError(f"{seg.get('id')}: R={r} <= half width {hw}")
+    if q["s"] <= 0:
+        raise ValueError(f"{seg.get('id')}: stub too short (s={q['s']:.3f} µm)")
+    if h < y0 - 1e-9:
+        raise ValueError(f"{seg.get('id')}: d-R={h} below start {y0}")
+    cx = xj + side * r
+    x_in, x_out, xt = xj + side * hw, xj - side * hw, q["xt"]
+    a_in = 0.0 if side < 0 else math.pi
+    ccw_in = side < 0
+    segs = [
+        _L((x_in, y0), (x_in, h)),
+        _A((cx, h), r - hw, a_in, math.pi / 2, ccw_in),
+        _L((cx, d - hw), (xt, d - hw)),
+        _L((xt, d - hw), (xt, d + hw)),
+        _L((xt, d + hw), (cx, d + hw)),
+        _A((cx, h), r + hw, math.pi / 2, a_in, not ccw_in),
+        _L((x_out, h), (x_out, y0)),
+        _L((x_out, y0), (x_in, y0)),
+    ]
+    segs = _drop_degenerate(segs)
+    if q["sy"] < 0:
+        segs = transform_segments(segs, mirror_y=True)
+    return segs
+
+
+# ---------------- MeanderHanger：中心线 → 金属 / 缝 ----------------
+
+def resonator_centerline_points(res: dict):
+    segs = res["segments"]
+    cpl = next(s for s in segs if s.get("role") == "coupling")
+    arms = sorted((s for s in segs if s.get("role") == "arm"),
+                  key=lambda s: int(s.get("index", 0)))
+    pts = [(float(cpl["x0_local_um"]), float(cpl["y_local_um"])),
+           (float(cpl["x1_local_um"]), float(cpl["y_local_um"]))]
+    for a in arms:
+        x0, x1, y = float(a["x0_local_um"]), float(a["x1_local_um"]), float(a["y_local_um"])
+        if abs(pts[-1][0] - x0) > 1e-6:
+            raise ValueError(f"{res.get('name')}: {a['id']} 起点 x={x0} 与上一段终点 "
+                             f"x={pts[-1][0]} 不接")
+        if abs(pts[-1][1] - y) > 1e-9:
+            pts.append((x0, y))
+        pts.append((x1, y))
+    return pts
+
+
+def fillet_polyline(pts, radius_um: float):
+    """中心线折线在每个内部顶点按 R 倒圆 → 线 + 弧（QM 路径的 fillet 语义）。"""
+    R = float(radius_um)
+    n = len(pts)
+    tangent = [0.0] * n
+    turn = [None] * n
+    for i in range(1, n - 1):
+        a, b, c = pts[i - 1], pts[i], pts[i + 1]
+        u1 = ((b[0] - a[0]) / math.dist(a, b), (b[1] - a[1]) / math.dist(a, b))
+        u2 = ((c[0] - b[0]) / math.dist(b, c), (c[1] - b[1]) / math.dist(b, c))
+        cr = u1[0] * u2[1] - u1[1] * u2[0]
+        dt = max(-1.0, min(1.0, u1[0] * u2[0] + u1[1] * u2[1]))
+        th = math.acos(dt)
+        if th < 1e-9:
+            continue
+        tangent[i] = R * math.tan(th / 2)
+        turn[i] = (u1, u2, cr)
+    for i in range(n - 1):
+        L = math.dist(pts[i], pts[i + 1])
+        if tangent[i] + tangent[i + 1] > L + 1e-6:
+            raise ValueError(f"fillet R={R} 不放下：边 {i} 长 {L:.3f} < "
+                             f"{tangent[i] + tangent[i + 1]:.3f}")
+    out = []
+    cur = pts[0]
+    for i in range(1, n):
+        b = pts[i]
+        if i < n - 1 and turn[i] is not None:
+            u1, u2, cr = turn[i]
+            t = tangent[i]
+            t1 = (b[0] - u1[0] * t, b[1] - u1[1] * t)
+            t2 = (b[0] + u2[0] * t, b[1] + u2[1] * t)
+            nl = (-u1[1], u1[0]) if cr > 0 else (u1[1], -u1[0])
+            c = (t1[0] + nl[0] * R, t1[1] + nl[1] * R)
+            if math.dist(cur, t1) > 1e-9:
+                out.append(_L(cur, t1))
+            out.append(_A(c, R, math.atan2(t1[1] - c[1], t1[0] - c[0]),
+                          math.atan2(t2[1] - c[1], t2[0] - c[0]), cr > 0))
+            cur = t2
+        else:
+            if math.dist(cur, b) > 1e-9:
+                out.append(_L(cur, b))
+            cur = b
+    return out
+
+
+def _seg_dir(sg, at_end: bool):
+    if sg["type"] == "line":
+        dx, dy = sg["p1"][0] - sg["p0"][0], sg["p1"][1] - sg["p0"][1]
+        L = math.hypot(dx, dy)
+        return (dx / L, dy / L)
+    a = sg["a1"] if at_end else sg["a0"]
+    sgn = 1.0 if sg["ccw"] else -1.0
+    return (-math.sin(a) * sgn, math.cos(a) * sgn)
+
+
+def offset_path(prims, h: float):
+    """把线+弧路径向左（行进方向左侧）偏 h（h<0 即向右）。"""
+    out = []
+    for sg in prims:
+        if sg["type"] == "line":
+            t = _seg_dir(sg, False)
+            nl = (-t[1] * h, t[0] * h)
+            out.append(_L((sg["p0"][0] + nl[0], sg["p0"][1] + nl[1]),
+                          (sg["p1"][0] + nl[0], sg["p1"][1] + nl[1])))
+        else:
+            r = sg["r"] - h if sg["ccw"] else sg["r"] + h
+            if r <= 1e-9:
+                raise ValueError(f"offset {h} 超过转弯半径 {sg['r']}")
+            out.append(_A(sg["c"], r, sg["a0"], sg["a1"], sg["ccw"]))
+    return out
+
+
+def _res_check_supported(res: dict):
+    if res.get("mirror"):
+        raise NotImplementedError(f"{res.get('name')}: mirror=True 未支持（源层同样不支持）")
+    if str(res.get("termination", "open")).lower() != "open":
+        raise NotImplementedError(f"{res.get('name')}: termination={res.get('termination')} 未支持")
+    if not res.get("ground_short", True):
+        raise NotImplementedError(f"{res.get('name')}: ground_short=False 未支持")
+
+
+def resonator_segments(res: dict, etch: bool):
+    """MeanderHanger 局部几何：金属 = 中心线 ±w/2 平头；
+    缝 = 金属外扩 g 圆角（开路端），短接端在 x0 处平切（只留落在总线缝里的 1/4 圆）。"""
+    _res_check_supported(res)
+    w, g = float(res["trace_width_um"]), float(res["trace_gap_um"])
+    prims = fillet_polyline(resonator_centerline_points(res), float(res["fillet_um"]))
+    S, E = _seg_start(prims[0]), _seg_end(prims[-1])
+    t0, t1 = _seg_dir(prims[0], False), _seg_dir(prims[-1], True)
+    n0, n1 = (-t0[1], t0[0]), (-t1[1], t1[0])
+    hw = w / 2
+
+    def P(o, n, k, t=None, j=0.0):
+        x = o[0] + n[0] * k + (t[0] * j if t else 0.0)
+        y = o[1] + n[1] * k + (t[1] * j if t else 0.0)
+        return (x, y)
+
+    if not etch:
+        left = offset_path(prims, hw)
+        right = _reverse_segments(offset_path(prims, -hw))
+        segs = (left + [_L(P(E, n1, hw), P(E, n1, -hw))]
+                + right + [_L(P(S, n0, -hw), P(S, n0, hw))])
+        return _drop_degenerate(segs)
+
+    h2 = hw + g
+    left = offset_path(prims, h2)
+    right = _reverse_segments(offset_path(prims, -h2))
+    ang = lambda v: math.atan2(v[1], v[0])                      # noqa: E731
+    end_cap = [
+        _A(P(E, n1, hw), g, ang(n1), ang(t1), False),
+        _L(P(E, n1, hw, t1, g), P(E, n1, -hw, t1, g)),
+        _A(P(E, n1, -hw), g, ang(t1), ang((-n1[0], -n1[1])), False),
+    ]
+    start = [
+        _L(P(S, n0, -h2), P(S, n0, hw)),
+        _L(P(S, n0, hw), P(S, n0, hw, t0, -g)),
+        _A(P(S, n0, hw), g, ang((-t0[0], -t0[1])), ang(n0), False),
+    ]
+    segs = _drop_degenerate(left + end_cap + right + start)
+    # 源层还把缝裁到总线金属下沿（y ≤ -bus_w/2）。本几何里该裁切是空操作，
+    # 若参数让它不再是空操作就报错，不静默画出与源层不同的缝。
+    y_top = -float(res.get("bus_width_um", w)) / 2
+    ymax = max(p[1] for p in segments_to_ring(segs))
+    if ymax > y_top + 1e-6:
+        raise NotImplementedError(
+            f"{res.get('name')}: 缝上沿 {ymax:.4f} 超过总线金属下沿 {y_top}，需要裁切（未实现）")
+    return segs
+
+
+# ---------------- 局部轮廓实例（Cbit / Flip 单元 / moat） ----------------
+
+def contour_rings(row: dict, hygiene: dict | None = None, inst_name: str | None = None):
+    """局部轮廓 → [外环, 孔...]（局部坐标），按卫生参数塌缩伪边。"""
+    hyg = hygiene or {}
+    thr = float(hyg.get("threshold_um", 0.1))
+    keep = float(hyg.get("keep_min_edge_um", 3.0))
+    out = []
+    for p_idx, lr in enumerate(row.get("local_rings") or []):
+        rings = [lr["exterior"]] + list(lr.get("holes") or lr.get("interiors") or [])
+        rings = [drop_needle_vertices(r, thr) for r in rings]
+        for r_idx, r in enumerate(rings):
+            try:
+                rings[r_idx] = collapse_pseudo_edges([r], thr, keep)[0]
+            except ValueError as e:
+                ring_kind = "exterior" if r_idx == 0 else f"hole {r_idx - 1}"
+                raise ValueError(
+                    f"{inst_name or '?'} row={row.get('row')} polygon {p_idx} "
+                    f"{ring_kind}: {e}") from None
+        out.append(rings)
+    return out
+
+
+NEEDLE_MAX_DEG = 5.0
+
+
+def drop_needle_vertices(ring, width_um: float = 0.1, max_deg: float = NEEDLE_MAX_DEG):
+    """卫生：去掉零宽「回折」顶点（QM 焊盘倒角偶见 a→b→c 折回，宽 ~0.01 µm）。
+
+    顶点 b 两侧边夹角 < max_deg 且折回形成的薄片宽度 < width_um 时删掉 b。
+    23° 尖角远大于 5°，不受影响；不改任何真实边。
+    """
+    pts = [tuple(map(float, p)) for p in ring]
+    closed = len(pts) > 1 and pts[0] == pts[-1]
+    if closed:
+        pts = pts[:-1]
+    cos_max = math.cos(math.radians(max_deg))
+    changed = True
+    while changed and len(pts) > 3:
+        changed = False
+        n = len(pts)
+        for i in range(n):
+            a, b, c = pts[i - 1], pts[i], pts[(i + 1) % n]
+            u = (a[0] - b[0], a[1] - b[1]); v = (c[0] - b[0], c[1] - b[1])
+            lu, lv = math.hypot(*u), math.hypot(*v)
+            if lu == 0 or lv == 0:
+                continue
+            if (u[0] * v[0] + u[1] * v[1]) / (lu * lv) < cos_max:
+                continue
+            # 薄片宽度：短边端点到长边所在直线的距离
+            (s, ls), (l, ll) = sorted(((u, lu), (v, lv)), key=lambda t: t[1])
+            width = abs(s[0] * l[1] - s[1] * l[0]) / ll
+            if width < width_um:
+                del pts[i]
+                changed = True
+                break
+    if closed:
+        pts.append(pts[0])
+    return [list(p) for p in pts]
+
+
+# ---------------- 汇总：网表 → 每片芯片的局部/全局片 ----------------
+
+def _inst_frame(inst):
+    return (float(inst.get("orientation_deg", 0.0)),
+            float(inst.get("pos_x_um", 0.0)), float(inst.get("pos_y_um", 0.0)))
+
+
+def construct_sheets(netlist: dict):
+    """网表 → 构造出的 sheet 列表（局部坐标 + 帧），不碰 AEDT。
+
+    每项：name, inst, member, chip, z_um, frame=(ang, ox, oy), subtract,
+    segments（线+弧，有则优先）或 rings（局部折线，含孔）。
+    """
+    hyg = netlist.get("hygiene") or {}
+    sheets = []
+    for inst in netlist.get("instances") or []:
+        kind = inst.get("kind")
+        name = inst["name"]
+        frame = _inst_frame(inst)
+        base = dict(inst=name, chip=inst.get("chip"), z_um=float(inst.get("z_um", 0.0)),
+                    frame=frame)
+        if kind == "purcell_filter":
+            sheets.append(dict(base, name=f"bus_{name}", member="bus", subtract=False,
+                               segments=pf_bus_segments(inst, False)))
+            sheets.append(dict(base, name=f"gap_bus_{name}", member=None, subtract=True,
+                               segments=pf_bus_segments(inst, True)))
+            for seg in inst.get("segments") or []:
+                if seg.get("role") != "stub":
+                    continue
+                sid = seg["id"]
+                sheets.append(dict(base, name=f"{sid}_{name}", member=sid, subtract=False,
+                                   segments=pf_stub_segments(inst, seg, False)))
+                sheets.append(dict(base, name=f"gap_{sid}_{name}", member=None,
+                                   subtract=True, segments=pf_stub_segments(inst, seg, True)))
+        elif kind == "meander_hanger":
+            obj = inst.get("object_name") or f"trace_{name}"
+            sheets.append(dict(base, name=obj, member=name, subtract=False,
+                               segments=resonator_segments(inst, False)))
+            sheets.append(dict(base, name=f"cut_{name}", member=None, subtract=True,
+                               segments=resonator_segments(inst, True)))
+        elif inst.get("local_contours"):
+            for row in inst["local_contours"]:
+                for k, rings in enumerate(contour_rings(row, hyg, name)):
+                    suffix = "" if k == 0 else f"_{k}"
+                    sheets.append(dict(base, name=f"{row['row']}_{name}{suffix}",
+                                       member=f"{name}.{row['row']}",
+                                       subtract=bool(row.get("subtract")), rings=rings))
+        else:
+            raise ValueError(f"instance {name}: kind={kind} 无构造器，也没有 local_contours")
+    for sh in sheets:
+        if sh.get("segments"):
+            check_closed_segments(sh["segments"])
+    return sheets
+
+
+def sheet_global_rings(sheet: dict, sagitta_um: float = NETLIST_ARC_SAGITTA_UM):
+    """构造片的全局坐标折线环（离线核对 / 间隙用）。"""
+    ang, ox, oy = sheet["frame"]
+    if sheet.get("segments"):
+        return [transform_points(segments_to_ring(sheet["segments"], sagitta_um), ang, ox, oy)]
+    return [transform_points([tuple(p) for p in (r[:-1] if r[0] == r[-1] else r)], ang, ox, oy)
+            for r in sheet["rings"]]
+
+
+# ---------------- 特征类倒角目标（由参数算，不读烤熟坐标） ----------------
+
+def feature_fillet_targets(netlist: dict):
+    """按 splice.fillet.classes 由参数算出每个特征角的全局坐标。
+
+    返回 {"ground_C_chip": [{"class", "owner", "xy"}...], ...}。
+    PF A/B（pf_metal_AB，用户 11-24 决定倒 1.5 µm）：支节两侧与总线金属边的交点
+    (xj ± w_stub/2, sy·w/2)，pf 金属并入地后落在 ground 上。
+    """
+    splice = netlist.get("splice") or {}
+    classes = {c["class"] for c in ((splice.get("fillet") or {}).get("classes")
+                                    or splice.get("fillet_feature_classes") or [])}
+    inst = {i["name"]: i for i in netlist.get("instances") or []}
+    pf = next(i for i in inst.values() if i.get("kind") == "purcell_filter")
+    out = {}
+
+    def add(chip, cls, owner, xy):
+        out.setdefault(f"ground_{chip}", []).append(
+            {"class": cls, "owner": owner, "xy": [round(xy[0], 6), round(xy[1], 6)]})
+
+    for name, res in inst.items():
+        if res.get("kind") != "meander_hanger":
+            continue
+        _res_check_supported(res)
+        ang, ox, oy = _inst_frame(res)
+        cpl = next(s for s in res["segments"] if s.get("role") == "coupling")
+        w, g = float(res["trace_width_um"]), float(res["trace_gap_um"])
+        x0, yc = float(cpl["x0_local_um"]), float(cpl["y_local_um"])
+        chip = res.get("chip", "C_chip")
+        if "res_shorted_end_ground" in classes:
+            for p in ((x0, yc - w / 2), (x0, yc - w / 2 - g)):
+                add(chip, "res_shorted_end_ground", name, transform_points([p], ang, ox, oy)[0])
+        if "tip_23deg" in classes:
+            prims = fillet_polyline(resonator_centerline_points(res), float(res["fillet_um"]))
+            arc = next((p for p in prims if p["type"] == "arc"), None)
+            if arc is None:
+                raise ValueError(f"{name}: 没有第一转弯，tip_23deg 无从定义")
+            rho = arc["r"] + w / 2 + g if not arc["ccw"] else arc["r"] - (w / 2 + g)
+            y_line = -(float(res["bus_width_um"]) / 2 + float(res["bus_gap_um"]))
+            dy = y_line - arc["c"][1]
+            if abs(dy) >= rho:
+                raise ValueError(f"{name}: 第一转弯缝外沿与总线缝下沿不相交")
+            dx = math.sqrt(rho * rho - dy * dy)
+            x1 = float(cpl["x1_local_um"])
+            xs = [arc["c"][0] + dx, arc["c"][0] - dx]
+            xt = min(xs, key=lambda x: abs(x - x1))
+            add(chip, "tip_23deg", name, transform_points([(xt, y_line)], ang, ox, oy)[0])
+    for name, cb in inst.items():
+        if cb.get("kind") != "cbit" or "cbit_gap_CD" not in classes:
+            continue
+        r_pad, fw, gap = cb.get("r_pad_um"), cb.get("feed_width_um"), cb.get("gap_um")
+        if None in (r_pad, fw, gap):
+            raise ValueError(f"{name}: 网表缺 r_pad_um/feed_width_um/gap_um，算不出 C/D 角")
+        hg = 0.5 * float(fw) + float(gap)
+        yg = -math.sqrt(max((float(r_pad) + float(gap)) ** 2 - hg * hg, 0.0))
+        ang, ox, oy = _inst_frame(cb)
+        for sx in (-1, 1):
+            add(cb.get("chip", "C_chip"), "cbit_gap_CD", name,
+                transform_points([(sx * hg, yg)], ang, ox, oy)[0])
+    ang, ox, oy = _inst_frame(pf)
+    chip = pf.get("chip", "C_chip")
+    for seg in pf.get("segments") or []:
+        if seg.get("role") != "stub":
+            continue
+        q = _stub_params(pf, seg)
+        he = q["ws"] / 2 + q["gs"]
+        sy = q["sy"]
+        if "stub_tip_ground" in classes:
+            for p in ((q["xt"], sy * (q["d"] - he)), (q["xt"], sy * (q["d"] + he))):
+                add(chip, "stub_tip_ground", seg["id"], transform_points([p], ang, ox, oy)[0])
+        if "pf_metal_AB" in classes:
+            y_m = sy * float(pf["w_um"]) / 2
+            for dx in (-q["ws"] / 2, q["ws"] / 2):
+                add(chip, "pf_metal_AB", seg["id"],
+                    transform_points([(q["xj"] + dx, y_m)], ang, ox, oy)[0])
+        if "stub_base_gap_CD" in classes:
+            y_gap = sy * (float(pf["w_um"]) / 2 + float(pf["gap_bus_um"]))
+            for dx in (-he, he):
+                add(chip, "stub_base_gap_CD", seg["id"],
+                    transform_points([(q["xj"] + dx, y_gap)], ang, ox, oy)[0])
+    return out
+
+
+# ---------------- 端口（公式） / 空气桥（种子） ----------------
+
+def netlist_ports(netlist: dict):
+    """按 PF 参数与端口公式算端口 sheet + 积分线（全局坐标）。"""
+    pf = next(i for i in netlist["instances"] if i.get("kind") == "purcell_filter")
+    ang, ox, oy = _inst_frame(pf)
+    chips = netlist.get("chips") or {}
+    lb, le = float(pf["L_bus_um"]), float(pf["L_ext_um"])
+    w, g = float(pf["w_um"]), float(pf["gap_bus_um"])
+    out = []
+    for p in netlist.get("ports") or []:
+        f = p.get("formula") or {}
+        o = int(f.get("orientation", -1 if p["name"].endswith("p1") else 1))
+        x_end = o * (lb / 2 + le)
+        xa = x_end if o > 0 else x_end - g
+        xb = xa + g
+        quad = transform_points([(xa, -w / 2), (xb, -w / 2), (xb, w / 2), (xa, w / 2)],
+                                ang, ox, oy)
+        s, e = transform_points([(x_end, 0.0), (x_end + o * g, 0.0)], ang, ox, oy)
+        chip = p.get("chip") or pf.get("chip")
+        out.append({"name": p["name"], "chip": chip,
+                    "z_um": float((chips.get(chip) or {}).get("z_um", 0.0)),
+                    "quad": [[round(x, 6), round(y, 6)] for x, y in quad],
+                    "intline": {"start": [round(s[0], 6), round(s[1], 6)],
+                                "end": [round(e[0], 6), round(e[1], 6)]},
+                    "z0_ohm": float(p.get("z0_ohm", 50.0))})
+    return out
+
+
+def netlist_bridge_items(netlist: dict):
+    """种子 → 旧 build_bridges 认的逐座条目（每颗种子一个 segment 名，
+    build_bridges 内按等距 run 建 1 座 + DuplicateAlongLine）。"""
+    br = netlist.get("bridges") or {}
+    sizes = br.get("sizes") or {}
+    chips = netlist.get("chips") or {}
+    items, used = [], {}
+    for sd in br.get("seeds") or []:
+        n = int(sd.get("n") or 0)
+        if n <= 0:
+            continue
+        if str(sd.get("orientation", "x")) != "x":
+            raise NotImplementedError(f"bridge seed {sd.get('segment')}: orientation "
+                                      f"{sd.get('orientation')} 未支持")
+        key = str(sd["size_key"])
+        if key not in sizes:
+            raise ValueError(f"bridges.sizes 缺 {key}")
+        z = sizes[key]
+        grp = str(sd.get("group") or sd["segment"])
+        used[grp] = used.get(grp, 0) + 1
+        segname = grp if used[grp] == 1 else f"{grp}_s{used[grp] - 1}"
+        pitch = float(sd.get("pitch") or br.get("pitch_um") or 200.0)
+        x0, y0 = float(sd["seed"]["s0_um"]), float(sd["seed"]["y_um"])
+        chip = sd.get("chip", "C_chip")
+        for k in range(n):
+            items.append({"name": f"AB_{segname}_{k}", "segment": segname, "tag": segname,
+                          "xc": x0 + k * pitch, "yc": y0, "key": key,
+                          "a": z["a"], "b": z["b"], "c": z["c"], "d": z["d"], "s": z["s"],
+                          "h": z["h"], "orient": "x", "chip": chip,
+                          "z_um": float((chips.get(chip) or {}).get("z_um", 0.0))})
+    return items
+
+
+def unite_steps(netlist: dict):
+    """splice.merge_groups → 成对 unite 序列 [(blank, tool), ...]（成员名）。
+
+    pf_metal：stub_i 先并进 bus，bus 再并进地；res_short_ground：每根 trace 并进地。
+    unite_with=None 的组（Q 层、Cbit 岛）不出步骤。
+    """
+    steps = []
+    for g in (netlist.get("splice") or {}).get("merge_groups") or []:
+        if not g.get("pairwise_unite"):
+            continue
+        order = list(g.get("order") or g.get("members") or [])
+        grounds = [m for m in order if str(m).startswith("ground_")]
+        rest = [m for m in order if m not in grounds]
+        if len(grounds) != 1:
+            raise ValueError(f"merge group {g.get('name')}: 须恰有一个地成员")
+        gnd = grounds[0]
+        if "bus" in rest:
+            for m in rest:
+                if m != "bus":
+                    steps.append(("bus", m))
+            steps.append((gnd, "bus"))
+        else:
+            for m in rest:
+                steps.append((gnd, m))
+    return steps
+
+
+# =====================================================================
+# 步骤 2：render_netlist —— 干净网表直接建 AEDT 模型
+#   相对 CS → 构造 → 卫生（已在构造里做） → 减负片 → unite（成对，按
+#   merge_groups） → 特征类 1.5 µm 倒角（修好的顶点选择） → 端口（公式）
+#   → 种子桥 + DuplicateAlongLine
+# =====================================================================
+
+def _instance_cs(hfss, inst: dict, z_um: float) -> str:
+    """在实例原点建相对坐标系（x 轴按 orientation 转），返回 CS 名。"""
+    ang, ox, oy = _inst_frame(inst)
+    th = math.radians(ang)
+    name = f"CS_{inst['name']}"
+    hfss.modeler.create_coordinate_system(
+        origin=[ox, oy, z_um], reference_cs="Global", name=name, mode="axis",
+        x_pointing=[math.cos(th), math.sin(th), 0], y_pointing=[-math.sin(th), math.cos(th), 0])
+    return name
+
+
+def _set_wcs(hfss, name: str):
+    global _PART_CS
+    hfss.modeler.set_working_coordinate_system(name)
+    _PART_CS = name
+
+
+def _draw_local_sheet(hfss, sheet: dict):
+    """在当前（实例）坐标系里画一张 sheet，z=0（CS 原点已在芯片 z）。"""
+    if sheet.get("segments"):
+        obj = {"name": sheet["name"], "segments": sheet["segments"], "z_um": 0.0,
+               "rings": [[list(p) for p in segments_to_ring(sheet["segments"])]]}
+        made = add_polyline_segments(hfss.modeler, obj)
+    else:
+        made = add_sheet(hfss.modeler, sheet["name"], sheet["rings"], 0.0)
+    return getattr(made, "name", made)
+
+
+def _draw_ground(hfss, chip: str, info: dict) -> str:
+    x0, y0, x1, y1 = (float(v) for v in info["ground_plan_um"])
+    return add_ground(hfss.modeler, chip, {"ground": [x0, y0, x1, y1],
+                                           "z_um": float(info.get("z_um", 0.0))})
+
+
+def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
+                   with_ports: bool = True, with_bridges: bool = True,
+                   with_substrate: bool = False, with_airbox: bool = False,
+                   fillet: bool = True) -> dict:
+    """干净网表 → AEDT。不连 AEDT 时（未给 hfss 且 cfg 不要求连接）只返回构造摘要。
+
+    返回 dict：failures, unite_ok, fillet_ok, bridges_ok, 以及各类计数。
+    """
+    global _PART_CS
+    if not is_netlist(netlist):
+        raise ValueError("render_netlist expects a clean netlist")
+    errs = check_netlist(netlist)
+    if errs:
+        raise ValueError("netlist contract failed: " + "; ".join(errs))
+    cfg = dict(CONFIG, **(cfg or {}))
+    sheets = construct_sheets(netlist)
+    targets = feature_fillet_targets(netlist)
+    ports = netlist_ports(netlist)
+    bridges = netlist_bridge_items(netlist) if with_bridges else []
+    steps = unite_steps(netlist)
+    summary = {
+        "plan": render_plan(netlist, with_airbox=with_airbox),
+        "n_sheets": len(sheets),
+        "n_metal": sum(1 for s in sheets if not s["subtract"]),
+        "n_etch": sum(1 for s in sheets if s["subtract"]),
+        "unite_steps": steps,
+        "fillet_targets": {k: len(v) for k, v in targets.items()},
+        "fillet_pending": [p.get("class") for p in
+                           ((netlist.get("splice") or {}).get("fillet") or {}).get("pending") or []],
+        "n_ports": len(ports),
+        "n_bridges_expected": len(bridges),
+        "n_bridge_seeds": len({b["segment"] for b in bridges}),
+    }
+    if hfss is None and not cfg.get("connect"):
+        summary.update(live=False, failures=[], unite_ok=None, fillet_ok=None,
+                       bridges_ok=None)
+        print(f"[render] 离线：{summary['n_sheets']} 张构造片，unite {len(steps)} 步，"
+              f"倒角目标 {summary['fillet_targets']}，端口 {len(ports)}，"
+              f"桥 {len(bridges)} 座（{summary['n_bridge_seeds']} 颗种子）。"
+              "未连 AEDT（传 hfss= 或 cfg={'connect': True}）。")
+        return summary
+
+    own = hfss is None
+    if own:
+        _own_desktop_cfg(cfg)
+        hfss = connect(cfg)
+    else:
+        _patch_material_check(hfss.modeler)
+    failures = []
+    t0 = time.time()
+    chips = netlist.get("chips") or {}
+    name_of = {}                       # merge 成员名 → AEDT 对象名
+    metals = {c: [] for c in chips}
+    etches = {c: [] for c in chips}
+    etch_keep = []                     # --keep-etch：合并后的负片名（etch_C_chip / etch_Q_chip_i）
+    try:
+        # ---- 1) 地平面（Global） ----
+        _set_wcs(hfss, "Global")
+        for chip, info in chips.items():
+            gname = _draw_ground(hfss, chip, info)
+            name_of[f"ground_{chip}"] = gname
+        # ---- 2) 实例相对 CS + 构造（卫生已在 construct_sheets 里做） ----
+        by_inst = {}
+        for sh in sheets:
+            by_inst.setdefault(sh["inst"], []).append(sh)
+        insts = {i["name"]: i for i in netlist["instances"]}
+        for iname, group in by_inst.items():
+            inst = insts[iname]
+            z = float(inst.get("z_um", (chips.get(inst.get("chip")) or {}).get("z_um", 0.0)))
+            cs = _instance_cs(hfss, inst, z)
+            _set_wcs(hfss, cs)
+            for sh in group:
+                made = _draw_local_sheet(hfss, sh)
+                if not made:
+                    failures.append(f"construct {sh['name']}")
+                    continue
+                (etches if sh["subtract"] else metals).setdefault(sh["chip"], []).append(made)
+                if sh.get("member"):
+                    name_of[sh["member"]] = made
+            _set_wcs(hfss, "Global")
+        _PART_CS = "Global"
+        print(f"[render] 构造 {len(sheets)} 张，用时 {time.time() - t0:.1f}s", flush=True)
+        # ---- 3) 减负片：地 − (负片 ∪ 金属)，再删负片 ----
+        for chip in chips:
+            gnd = name_of[f"ground_{chip}"]
+            tools = etches.get(chip, []) + metals.get(chip, [])
+            if not tools:
+                continue
+            try:
+                hfss.modeler.subtract(gnd, tools, keep_originals=True)
+            except Exception as exc:                        # noqa: BLE001
+                failures.append(f"subtract {chip}: {type(exc).__name__}: {exc}")
+            if etches.get(chip) and not cfg.get("keep_etch"):
+                try:
+                    hfss.modeler.delete(etches[chip])
+                except Exception as exc:                    # noqa: BLE001
+                    failures.append(f"delete etches {chip}: {type(exc).__name__}")
+            elif etches.get(chip):
+                etch_keep += _merge_kept_etches(hfss, chip, etches[chip], failures)
+        # ---- 4) unite：按 merge_groups 成对 ----
+        unite_fail = 0
+        for blank, tool in steps:
+            a, b = name_of.get(blank), name_of.get(tool)
+            if not a or not b:
+                unite_fail += 1
+                failures.append(f"unite {blank}+{tool}: 对象缺失")
+                continue
+            try:
+                ok = hfss.modeler.unite([a, b])
+            except Exception as exc:                        # noqa: BLE001
+                ok = False
+                failures.append(f"unite {blank}+{tool}: {type(exc).__name__}: {exc}")
+            if not ok:
+                unite_fail += 1
+                continue
+            name_of[tool] = a
+        alive = set(_all_object_names(hfss))
+        unite_ok = unite_fail == 0
+        # ---- 5) 特征类倒角（unite 之后，地面上） ----
+        f_done = f_fail = 0
+        if fillet:
+            radius = float(((netlist.get("splice") or {}).get("fillet") or {})
+                           .get("radius_um", 1.5))
+            for gname_key, tl in targets.items():
+                obj = name_of.get(gname_key, gname_key)
+                if obj not in alive:
+                    f_fail += len(tl)
+                    failures.append(f"fillet: {obj} 不存在")
+                    continue
+                d, f = fillet_after_unite(hfss, obj, [t["xy"] for t in tl], radius_um=radius)
+                f_done += d
+                f_fail += f
+        fillet_ok = (f_fail == 0) if fillet else None
+        # ---- PEC：活着的地 + 金属 sheet ----
+        alive = set(_all_object_names(hfss))
+        pec = [n for n in dict.fromkeys(list(name_of.values())
+                                        + [m for ms in metals.values() for m in ms])
+               if n in alive]
+        _assign_pec_sheets(hfss, pec, boundary_name="Metal_PEC")
+        # ---- 6) 端口（公式） ----
+        made_ports = []
+        if with_ports and ports:
+            made_ports = add_ports({"ports": ports}, hfss, hfss.odesign.GetModule("BoundarySetup"),
+                                   cfg)
+            if len(made_ports) != len(ports):
+                failures.append(f"ports {len(made_ports)}/{len(ports)}")
+        # ---- 7) 种子桥 + DuplicateAlongLine ----
+        built = 0
+        if with_bridges and bridges:
+            built = build_bridges(hfss, {"bridges": bridges}, cfg)
+        bridges_ok = (built == len(bridges)) if with_bridges else None
+        if with_bridges and not bridges_ok:
+            failures.append(f"bridges {built}/{len(bridges)}")
+        # ---- 可选：衬底 / 空气盒（无辐射边界） ----
+        if with_substrate or with_airbox:
+            _render_boxes(hfss, netlist, with_substrate, with_airbox, failures, cfg)
+        # ---- 负片 non-model + 网格（几何全部建完后，与旧路径同序） ----
+        if etch_keep:
+            _alive = set(_all_object_names(hfss))
+            _ets = [n for n in etch_keep if n in _alive]
+            if _ets:
+                etch_nonmodel_and_mesh(hfss, _ets, f"{cfg.get('etch_mesh_um', 10.0):.0f}um")
+        # ---- 求解设置：Eigenmode Setup1（只建 setup，不 analyze） ----
+        solve_ok = None
+        if cfg.get("solve"):
+            solve_ok = _netlist_eigen_setup(hfss, netlist, cfg, failures)
+        if unite_fail:
+            failures.append(f"unite failed {unite_fail}/{len(steps)}")
+        if fillet and f_fail:
+            failures.append(f"fillet failed {f_fail}/{f_done + f_fail}")
+        summary.update(live=True, failures=failures, unite_ok=unite_ok,
+                       fillet_ok=fillet_ok, fillet_done=f_done, fillet_failed=f_fail,
+                       bridges_ok=bridges_ok, n_bridges_built=built, solve_ok=solve_ok,
+                       etch_kept=etch_keep,
+                       ports_made=made_ports, seconds=round(time.time() - t0, 1))
+        print(f"[render] 完成：failures={len(failures)} unite_ok={unite_ok} "
+              f"fillet {f_done}/{f_done + f_fail} bridges {built}/{len(bridges)} "
+              f"用时 {time.time() - t0:.1f}s", flush=True)
+        return summary
+    finally:
+        _PART_CS = "Global"
+        if own and cfg.get("release", False):
+            finish_session(hfss, cfg)
+
+
+def _render_boxes(hfss, netlist, with_substrate, with_airbox, failures, cfg=None):
+    """与旧路径同名同尺寸：Base_Silicon（C 片下方）、Flip_Silicon（Q 片上方）、airbox
+    （底面=Base 底面，顶面=Flip 顶面，vacuum，**不加任何边界**）。共 3 个实体。"""
+    cfg = cfg or {}
+    chips = netlist.get("chips") or {}
+    c, q = chips.get("C_chip") or {}, chips.get("Q_chip") or {}
+    t_base = float(cfg.get("substrate_t") or c.get("substrate_um", 500.0))
+    t_flip = float(cfg.get("flip_substrate_t") or q.get("substrate_um", 500.0))
+    z_flip = float(q.get("z_um", 0.0))
+    if with_substrate:
+        mat = make_si_material(hfss) or SUB_MATERIAL
+        for name, info, z0, dz in (("Base_Silicon", c, float(c.get("z_um", 0.0)) - t_base, t_base),
+                                   ("Flip_Silicon", q, z_flip, t_flip)):
+            if not info:
+                continue
+            x0, y0, x1, y1 = (float(v) for v in info["ground_plan_um"])
+            try:
+                b = hfss.modeler.create_box([f"{x0}um", f"{y0}um", f"{z0}um"],
+                                            [f"{x1 - x0}um", f"{y1 - y0}um", f"{dz}um"],
+                                            name=name)
+                _set_solid_material(hfss, name, mat)
+                set_color(hfss, b, *_color_for(name))
+                print(f"[基底] {name}: {x1 - x0:.0f}×{y1 - y0:.0f}×{dz:.0f} µm"
+                      f"（z {z0:.0f} → {z0 + dz:.0f}），材料请求={mat}")
+            except Exception as exc:                        # noqa: BLE001
+                failures.append(f"substrate {name}: {type(exc).__name__}: {exc}")
+    if with_airbox and c:
+        x0, y0, x1, y1 = (float(v) for v in c["ground_plan_um"])
+        z0 = float(c.get("z_um", 0.0)) - t_base
+        z1 = z_flip + t_flip
+        try:
+            box = hfss.modeler.create_box([f"{x0}um", f"{y0}um", f"{z0}um"],
+                                          [f"{x1 - x0}um", f"{y1 - y0}um", f"{z1 - z0}um"],
+                                          name="airbox", matname="vacuum")
+            set_color(hfss, box, *_color_for("airbox"))
+            print(f"[空气盒] {x1 - x0:.0f}×{y1 - y0:.0f}×{z1 - z0:.0f} um（z {z0:.0f} → {z1:.0f}），不加边界")
+        except Exception as exc:                            # noqa: BLE001
+            failures.append(f"airbox: {type(exc).__name__}: {exc}")
+
+
+def _merge_kept_etches(hfss, chip, names, failures) -> list:
+    """--keep-etch：负片按旧 JSON 的粒度合并——C 片一张 etch_C_chip，Q 片每单元一张
+    etch_Q_chip_{i}（u{i}_unit / u{i}_moat 的负片）。返回合并后的对象名。"""
+    groups = {}
+    for n in names:
+        m = re.search(r"_u(\d+)_", f"_{n}_")
+        key = f"etch_{chip}" if chip == "C_chip" or not m else f"etch_{chip}_{int(m.group(1))}"
+        groups.setdefault(key, []).append(n)
+    out = []
+    for key, members in sorted(groups.items()):
+        obj = members[0]
+        if len(members) > 1:
+            try:
+                ok = hfss.modeler.unite(list(members))
+            except Exception as exc:                        # noqa: BLE001
+                ok = False
+                failures.append(f"unite etches {key}: {type(exc).__name__}: {exc}")
+            if not ok:
+                failures.append(f"unite etches {key}: 失败")
+                continue
+        try:
+            hfss.modeler[obj].name = key
+            obj = key
+        except Exception:                                   # noqa: BLE001
+            pass                                            # 改名失败不影响几何
+        out.append(obj)
+    return out
+
+
+def _netlist_eigen_setup(hfss, netlist, cfg, failures) -> bool:
+    """Eigenmode Setup1（与旧路径 --solve 同参）：最低 6.5 GHz、模式数=比特数、99 passes、
+    ΔF 1%、仅收敛实频。只建 setup，不 analyze。"""
+    setup_initial_mesh(hfss)
+    n_units = sum(1 for i in netlist.get("instances") or []
+                  if str(i.get("name", "")).endswith("_res")) or 1
+    try:
+        for s_ in [s_ for s_ in list(getattr(hfss, "setups", []) or [])
+                   if getattr(s_, "name", "") == "Setup1"]:
+            try:
+                s_.delete()
+            except Exception:                               # noqa: BLE001
+                pass
+        try:
+            setup = hfss.create_setup("Setup1", setup_type="Eigenmode")
+        except Exception:                                   # noqa: BLE001
+            setup = hfss.create_setup("Setup1")
+        modes = int(cfg.get("eigen_modes") or n_units)
+        min_ghz = float(cfg.get("eigen_min_ghz") or 6.5)
+        passes = int(cfg.get("eigen_passes") or 99)
+        delta = float(cfg.get("eigen_delta") or 1.0)
+        setup.props["MinimumFrequency"] = f"{min_ghz:.3f}GHz"
+        setup.props["NumModes"] = modes
+        setup.props["MaximumPasses"] = passes
+        setup.props["MaxDeltaFreq"] = delta
+        try:
+            setup.props["ConvergeOnRealFreq"] = True
+        except Exception:                                   # noqa: BLE001
+            pass
+        setup.update()
+        print(f"[求解] Setup1 (Eigenmode): 最低 {min_ghz:.1f} GHz，{modes} 个模式，"
+              f"{passes} passes，ΔF {delta:g}%", flush=True)
+        return True
+    except Exception as exc:                                # noqa: BLE001
+        failures.append(f"eigen setup: {type(exc).__name__}: {exc}")
+        return False
+
+
 def setup_solve(hfss, start_ghz=4.0, stop_ghz=8.0, step_ghz=0.05, max_passes=20):
     # skill：不要 pokesetup.props["AdaptiveSettings"]（2024R2 gRPC 下会 KeyError），
     # 用专用 API
@@ -2251,6 +3309,15 @@ def check_api() -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="build HFSS from geometry JSON (no QM)")
     ap.add_argument("--json", default=str(DEFAULT_JSON))
+    ap.add_argument("--netlist", default=None,
+                    help="干净网表（如 out/u10_netlist.json）→ render_netlist 构造式建模")
+    ap.add_argument("--non-graphical", dest="non_graphical", action="store_true",
+                    default=CONFIG["non_graphical"],
+                    help=f"AEDT 无界面启动（也可设环境变量 {NON_GRAPHICAL_ENV}=1）")
+    ap.add_argument("--graphical", dest="non_graphical", action="store_false",
+                    help="强制带界面（覆盖环境变量）")
+    ap.add_argument("--no-fillet", action="store_true",
+                    help="仅 --netlist：跳过 unite 后的 1.5 µm 特征类倒角")
     ap.add_argument("--check", action="store_true", help="only validate the JSON")
     ap.add_argument("--check-api", action="store_true",
                     help="only check the local pyaedt API (no AEDT)")
@@ -2333,6 +3400,9 @@ def main(argv=None) -> int:
     if args.check_api:
         return check_api()
 
+    if args.netlist or is_netlist(_peek_json(args.json)):
+        return _main_netlist(args)
+
     path = Path(args.json)
     if not path.exists():
         raise SystemExit(f"JSON not found: {path}")
@@ -2365,7 +3435,8 @@ def main(argv=None) -> int:
                eigen_modes=args.eigen_modes,
                eigen_passes=args.eigen_passes,
                eigen_delta=args.eigen_delta,
-               close_desktop=args.close_desktop)
+               close_desktop=args.close_desktop,
+               non_graphical=bool(args.non_graphical))
     cfg.setdefault("substrate_t", chip_thickness_um(data, "C_chip", 500.0))
     cfg.setdefault("flip_substrate_t", chip_thickness_um(data, "Q_chip", 500.0))
     if args.solve:
@@ -2403,6 +3474,80 @@ def main(argv=None) -> int:
         return 0
     finally:
         release_session(hfss, close_desktop=bool(cfg.get("close_desktop")))
+
+
+def _peek_json(path) -> dict:
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:                                   # noqa: BLE001
+        return {}
+
+
+def _main_netlist(args) -> int:
+    """``--netlist`` 入口：干净网表 → render_netlist（相对 CS 构造 → 减 → unite → 倒角 → 端口 → 种子桥）。"""
+    path = Path(args.netlist or args.json)
+    if not path.exists():
+        raise SystemExit(f"netlist not found: {path}")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not is_netlist(data):
+        raise SystemExit(f"{path} 不是 qsim8 网表（用 --json 走旧的绝对坐标路径）")
+    errs = check_netlist(data)
+    if errs:
+        print(f"[check] {len(errs)} problem(s):")
+        for e in errs[:40]:
+            print("  -", e)
+        return 1
+    print(f"[check] netlist ok: {len(data['instances'])} instances")
+    if args.check:
+        return 0
+    if args.dry_run:
+        render_netlist(data, with_ports=bool(args.ports), with_bridges=bool(args.bridges),
+                       with_substrate=args.substrate, with_airbox=args.airbox,
+                       fillet=not args.no_fillet)
+        return 0
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    proj = args.project if args.reuse_project else f"{args.project}_{stamp}"
+    cfg = dict(CONFIG, project=proj, design=args.design, verbose=args.verbose,
+               project_dir=args.project_dir, aedt_version=args.aedt_version,
+               machine=args.machine, port=args.port, color=args.color,
+               port_termination=args.port_termination, port_ohm=args.port_ohm,
+               keep_etch=args.keep_etch, close_desktop=args.close_desktop,
+               non_graphical=bool(args.non_graphical), connect=True, release=False,
+               reuse_project=bool(args.reuse_project), solve=bool(args.solve), eigen_min_ghz=args.eigen_min_ghz,
+               eigen_modes=args.eigen_modes, eigen_passes=args.eigen_passes,
+               eigen_delta=args.eigen_delta)
+    if args.solve:
+        cfg["solution_type"] = "Eigenmode"
+    _own_desktop_cfg(cfg)
+    print(f"[main] 连接 AEDT（non_graphical={cfg['non_graphical']}，"
+          f"new_desktop={cfg['new_desktop']}）...", flush=True)
+    hfss = None
+    try:
+        hfss = connect(cfg)
+        if args.fresh:
+            try:
+                hfss.insert_design(cfg["design"], solution_type=cfg["solution_type"])
+            except TypeError:
+                hfss.insert_design(cfg["design"])
+        if args.solve and "eigen" not in str(hfss.solution_type).lower():
+            try:
+                hfss.solution_type = "Eigenmode"
+            except Exception as exc:                        # noqa: BLE001
+                print(f"[求解] 设 Eigenmode 失败 {type(exc).__name__}: {exc}", flush=True)
+        print(f"[求解] design solution_type = {hfss.solution_type}", flush=True)
+        out = render_netlist(data, cfg=cfg, hfss=hfss, with_ports=bool(args.ports),
+                             with_bridges=bool(args.bridges),
+                             with_substrate=args.substrate, with_airbox=args.airbox,
+                             fillet=not args.no_fillet)
+        failures = list(out.get("failures") or [])
+        print("=" * 72)
+        if failures:
+            print(f"[main] {len(failures)} 个关键步骤失败：")
+            for msg in failures:
+                print("  -", msg)
+        return exit_code_for(failures)
+    finally:
+        finish_session(hfss, cfg)
 
 
 if __name__ == "__main__":

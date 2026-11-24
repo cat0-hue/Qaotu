@@ -1124,6 +1124,35 @@ def has_edge_near(geom, length, tol=0.2) -> bool:
 # 脚本运行器（与现有 test_geometry.py 一样可直接 python 跑）
 # ---------------------------------------------------------------------------
 
+def _no_write(fn, kwargs: dict) -> dict:
+    """测试钩子绝不改写产品 out/*_netlist.json（Ex 复核 T4）：入口接受 write 就显式传 write=False。"""
+    import inspect
+    kw = dict(kwargs)
+    try:
+        if "write" in inspect.signature(fn).parameters:
+            kw.setdefault("write", False)
+    except (TypeError, ValueError):
+        pass
+    return kw
+
+
+def out_netlist_snapshot() -> dict:
+    """out/*_netlist.json 的 (mtime_ns, md5)，用于前后对照守卫。"""
+    import hashlib
+    snap = {}
+    for p in sorted(OUT_DIR.glob("*_netlist.json")):
+        try:
+            snap[p.name] = (p.stat().st_mtime_ns, hashlib.md5(p.read_bytes()).hexdigest())
+        except OSError:
+            pass
+    return snap
+
+
+def out_netlist_changes(before: dict, after: dict) -> list[str]:
+    return [f"{k}: {before.get(k)} → {after.get(k)}" for k in sorted(set(before) | set(after))
+            if before.get(k) != after.get(k)]
+
+
 def run_as_script(namespace: dict, title: str | None = None):
     tests = [
         v for k, v in namespace.items()
@@ -1132,21 +1161,30 @@ def run_as_script(namespace: dict, title: str | None = None):
     tests.sort(key=lambda f: f.__code__.co_firstlineno)
     if title:
         print(title)
-    failed = 0
+    failed = skipped = 0
+    before = out_netlist_snapshot()
     for fn in tests:
         try:
             fn()
         except HookSkip as exc:
+            skipped += 1
             print(f"SKIP  {fn.__name__}: {exc}")
         except Exception as exc:  # noqa: BLE001 — 脚本模式要打印每个失败
             failed += 1
             print(f"FAIL  {fn.__name__}: {type(exc).__name__}: {exc}")
         else:
             print(f"OK  {fn.__name__}")
+    changed = out_netlist_changes(before, out_netlist_snapshot())
+    if changed:
+        failed += 1
+        print("FAIL  out_netlist_guard: 测试运行改写了产品交付网表（测试不得写 out/）：" + "; ".join(changed))
     if failed:
         print(f"RESULT: FAIL ({failed}/{len(tests)})")
         raise SystemExit(1)
-    print("RESULT: PASS")
+    if tests and skipped == len(tests):
+        print(f"RESULT: SKIPPED ({skipped}/{len(tests)})")
+        return
+    print(f"RESULT: PASS ({len(tests) - skipped} ok, {skipped} skip)")
 
 
 # ---------------------------------------------------------------------------
@@ -1164,8 +1202,25 @@ U10_BRIDGE_GROUPS = {
     "stub": 56,          # 四根支节各 56
     "cavity": (4, 3, 4, 6),  # 每腔四段
 }
-U10_FILLET_TOTAL = 66  # 5N+4n, N=10, n=4
+U10_FILLET_TOTAL = 66  # 5N+4n, N=10, n=4（不含 PF A/B；步骤 1 / 旧 JSON 路径）
+# 步骤 2（用户 11-24 决定）：PF T 结 A/B 金属角（bus_pf y=±5，与旧路径同位置）也倒 1.5 µm，
+# 但在 AEDT 里按特征类沿边倒，不在导出端用 Shapely 预倒。每根支节 T 结 2 个角：
+#   step-2 总数 = 5N + 4n + 2n = 66 + 8 = 74（N=10, n=4）。
+# 8 由几何数出：fillet_check.ab_points(旧 JSON) 给出 8 个互不重合的 A/B 点
+# (±15000±10, +5)、(±19000±10, −5)，与网表 stub 段 (xj ± w_stub/2, sy·w/2) 逐点一致。
+U10_PF_AB_PER_STUB = 2
+U10_FILLET_TOTAL_STEP2 = 74
 U10_PORT_COUNT = 2
+# 对象数：三个数含义不同，不要混用
+U10_JSON_OBJECTS = 72              # 旧交付 JSON 的 objects 条数（C_chip 22 + Q_chip 50），不是 AEDT 数
+U10_JSON_UNITED_INTO_GROUND = 21   # C_chip 20 根并入地的金属 + bus_pf，在 AEDT 里并进 ground_C_chip
+U10_AEDT_OBJECTS_NOBRIDGE = 58     # 72 − 21 + 2 地面 + 2 端口面 + 3 实体（Base/Flip_Silicon、airbox）
+U10_AEDT_SOLIDS_NOBRIDGE = 3
+U10_AEDT_SHEETS_NOBRIDGE = 55
+U10_AEDT_PER_BRIDGE = 3            # 每座桥 2 个 AB_*_post 实体 + 1 个 AB_*_plate 面
+U10_AEDT_OBJECTS_BRIDGES = 1771    # 58 + 3×571
+U10_AEDT_SOLIDS_BRIDGES = 1145     # 3 + 1142 (AB_*_post)
+U10_AEDT_SHEETS_BRIDGES = 626      # 55 + 571 (AB_*_plate)
 U10_PORT_Z0 = 50.0
 MIN_CLEARANCE_UM = 1.0
 
@@ -1202,7 +1257,7 @@ def export_sample_netlist(**kwargs):
     from projects.qsim8 import export_ir
     fn = getattr(export_ir, "export_sample_netlist", None)
     if callable(fn):
-        return fn(**kwargs)
+        return fn(**_no_write(fn, kwargs))
     return export_netlist(build_sample(), **kwargs)
 
 
@@ -1218,7 +1273,7 @@ def export_u10_netlist(**kwargs):
     from projects.qsim8 import export_ir
     fn = getattr(export_ir, "export_u10_netlist", None)
     if callable(fn):
-        return fn(**kwargs)
+        return fn(**_no_write(fn, kwargs))
     build = getattr(assemble, "build_u10", None) or getattr(export_ir, "build_u10", None)
     if callable(build):
         return export_netlist(build(), **kwargs)
@@ -1248,7 +1303,7 @@ def export_swapped_netlist(**kwargs):
     from projects.qsim8 import export_ir
     fn = getattr(export_ir, "export_swapped_netlist", None)
     if callable(fn):
-        return fn(**kwargs)
+        return fn(**_no_write(fn, kwargs))
     return export_netlist(build_swapped(), **kwargs)
 
 
@@ -1331,7 +1386,9 @@ def _bridge_items(netlist: dict) -> list[dict]:
     if not bridges:
         bridges = (splice or {}).get("bridges")
     if isinstance(bridges, dict):
-        items = (bridges.get("groups") or bridges.get("runs")
+        # 网表把座数写在 bridges.seeds[].n（lib/netlist._bridge_seeds）；
+        # 不读 seeds 会得到 0 —— 假红。splice.seed_cs 是同一批种子的拼接视图，不重复计。
+        items = (bridges.get("seeds") or bridges.get("groups") or bridges.get("runs")
                  or bridges.get("items") or bridges.get("segments") or [])
         if not items and any(k in bridges for k in ("n", "count", "seed")):
             items = [bridges]
@@ -1366,54 +1423,90 @@ def bridge_total(netlist: dict) -> int:
     return sum(_bridge_n(it) for it in _bridge_items(netlist))
 
 
-def assert_u10_bridge_breakdown(netlist: dict):
-    total = bridge_total(netlist)
-    assert total == U10_BRIDGE_TOTAL, (
-        f"空气桥座数之和为 {total}，应为 {U10_BRIDGE_TOTAL}"
-    )
-    counts = bridge_group_counts(netlist)
-    blob = {k: v for k, v in counts.items()}
+def u10_expected_bridge_seats(n_units: int = 10, n_stubs: int = 4) -> dict[str, int]:
+    """571 的来源，按自由区间座数逐段列出（不是总数凑出来的）。"""
+    exp = {"feed_L": U10_BRIDGE_GROUPS["feed_L"], "feed_R": U10_BRIDGE_GROUPS["feed_R"],
+           "feed_M": U10_BRIDGE_GROUPS["feed_M"]}
+    for k in range(1, n_stubs + 1):
+        exp[f"stub{k}"] = U10_BRIDGE_GROUPS["stub"]
+    for u in range(n_units):
+        for j, n in enumerate(U10_BRIDGE_GROUPS["cavity"]):
+            exp[f"u{u}.run{j}"] = n
+    return exp
 
-    def _sum(pred):
-        return sum(v for k, v in counts.items() if pred(k))
 
-    left = _sum(lambda k: k in {"feed_l", "feed_left"} or k.endswith("feed_l")
-                or "feed_l" in k)
-    right = _sum(lambda k: k in {"feed_r", "feed_right"} or "feed_r" in k)
-    mid = _sum(lambda k: k in {"feed_m", "feed_mid", "feed_middle"} or "feed_m" in k)
-    stubs = [(k, v) for k, v in counts.items() if "stub" in k]
-    cavities = [(k, v) for k, v in counts.items()
-                if any(s in k for s in ("cav", "res", "trace", "arm", "u0", "unit"))]
-    # 宽松匹配：若实现用了标准名，按标准名核对；否则至少总和与 4 支节/10 腔结构对得上
-    if left:
-        assert left == 21, f"feed_L 座数为 {left}，应为 21；分组={blob}"
-    if right:
-        assert right == 21, f"feed_R 座数为 {right}，应为 21；分组={blob}"
-    if mid:
-        assert mid == 135, f"feed_M 座数为 {mid}，应为 135；分组={blob}"
-    if stubs:
-        # 四根各 56，或合计 224
-        if len(stubs) >= 4:
-            for k, v in stubs:
-                if v not in (0,) and "keep" not in k:
-                    assert v == 56 or v == 224, (
-                        f"支节桥分组 {k}={v}，期望每根 56（或合计 224）"
-                    )
+_RUN_RE = re.compile(r"(?:res_)?run(\d+)[^0-9]*u(\d+)|u(\d+)[^0-9]*(?:res_)?run(\d+)")
+
+
+def bridge_segment_key(name: str) -> str | None:
+    """把实现的分组名归一到 feed_L / feed_R / feed_M / stubK / uU.runJ。认不出返回 None。"""
+    low = str(name).lower()
+    m = _RUN_RE.search(low)
+    if m:
+        run, unit = (m.group(1), m.group(2)) if m.group(1) is not None else (m.group(4), m.group(3))
+        return f"u{int(unit)}.run{int(run)}"
+    m = re.search(r"stub_?(\d+)", low)
+    if m:
+        return f"stub{int(m.group(1))}"
+    for tag, key in (("feed_l", "feed_L"), ("feed_r", "feed_R"), ("feed_m", "feed_M")):
+        if tag in low:
+            return key
+    return None
+
+
+def bridge_segment_counts(netlist: dict) -> tuple[dict[str, int], dict[str, int]]:
+    """(按标准段汇总的座数, 认不出名字的分组)。同一段被切成几个种子（feed_M 绕开耦合区）时求和。"""
+    got: dict[str, int] = {}
+    unknown: dict[str, int] = {}
+    for it in _bridge_items(netlist):
+        raw = _bridge_group_name(it)
+        key = bridge_segment_key(raw)
+        if key is None:
+            unknown[raw] = unknown.get(raw, 0) + _bridge_n(it)
         else:
-            assert sum(v for _, v in stubs) == 56 * 4, (
-                f"支节桥合计 {sum(v for _, v in stubs)}，应为 224"
-            )
-    cav_sum = sum(v for _, v in cavities)
-    # 每腔 4+3+4+6=17，十腔 170。若腔段没单独命名，只要总分已是 571 且喂线/支节对得上即可。
-    if cav_sum and left and right and mid and stubs:
-        assert cav_sum == 170, (
-            f"腔上桥合计 {cav_sum}，应为 10×(4+3+4+6)=170；分组={blob}"
-        )
-    # 标准名都找不到时，仍要求总和 571，并给出分组便于实现对照
-    if not (left and right and mid):
-        assert total == U10_BRIDGE_TOTAL, (
-            f"未能按 feed_L/R/M 分项核对，且总和 {total} != 571；分组={blob}"
-        )
+            got[key] = got.get(key, 0) + _bridge_n(it)
+    return got, unknown
+
+
+def bridge_breakdown_report(netlist: dict) -> tuple[list[str], dict]:
+    """逐段对照 571，返回 (不符的行, 汇总)。失败信息据此给出缺口出在哪一段。"""
+    n_units, n_stubs = _netlist_n_units_stubs(netlist)
+    exp = u10_expected_bridge_seats(n_units or 10, n_stubs or 4)
+    got, unknown = bridge_segment_counts(netlist)
+    bad = []
+    for k, n in exp.items():
+        if got.get(k, 0) != n:
+            bad.append(f"{k}: 实际 {got.get(k, 0)}，应为 {n}（差 {got.get(k, 0) - n:+d}）")
+    for k, n in got.items():
+        if k not in exp and n:
+            bad.append(f"{k}: 多出的分组 {n} 座")
+    for k, n in unknown.items():
+        bad.append(f"{k!r}: 分组名认不出（{n} 座）；请用 feed_L/feed_R/feed_M/stubK/res_runJ_uU")
+    fam = lambda pred, src: sum(v for k, v in src.items() if pred(k))  # noqa: E731
+    summary = {
+        "feed_L": got.get("feed_L", 0), "feed_R": got.get("feed_R", 0),
+        "feed_M": got.get("feed_M", 0),
+        "stubs": fam(lambda k: k.startswith("stub"), got),
+        "cavities": fam(lambda k: k.startswith("u"), got),
+        "unknown": sum(unknown.values()),
+        "total": bridge_total(netlist),
+        "expected_total": sum(exp.values()),
+    }
+    return bad, summary
+
+
+def assert_u10_bridge_breakdown(netlist: dict):
+    """571 = feed_L 21 + feed_R 21 + feed_M 135 + 4×56 + 10×(4+3+4+6)，逐段严格核对。
+
+    不再"认得出才核、认不出就只看总数"：每一段都必须按标准名出现且座数相符。
+    """
+    bad, summary = bridge_breakdown_report(netlist)
+    assert summary["expected_total"] == U10_BRIDGE_TOTAL, summary
+    assert not bad and summary["total"] == U10_BRIDGE_TOTAL, (
+        f"空气桥座数 {summary['total']}，应为 {U10_BRIDGE_TOTAL}"
+        f"（缺 {U10_BRIDGE_TOTAL - summary['total']}）；分项 {summary}；逐段不符：\n  - "
+        + "\n  - ".join(bad[:40])
+    )
 
 
 def _netlist_n_units_stubs(netlist: dict) -> tuple[int, int]:
@@ -1488,6 +1581,278 @@ def assert_u10_fillet_count(netlist: dict):
         f"地面 1.5 µm 倒角按特征类计数为 {got}，应为 5N+4n={expect}；"
         "不核绝对点列，但不得漏类、不得把 already_radiused 边再倒一次。"
     )
+
+
+# ---------- 步骤 2：PF A/B 改为 AEDT 内按特征类倒 1.5 µm（用户 11-24 决定） ----------
+
+def _tokens(name: str) -> list[str]:
+    return [t for t in re.split(r"[^0-9a-z]+", str(name).lower()) if t]
+
+
+def is_pf_ab_class(name: str) -> bool:
+    """PF T 结 A/B 金属角的特征类名（不含 Cbit 颈部 A/B——那仍在几何侧）。"""
+    toks = _tokens(name)
+    low = str(name).lower()
+    if "cbit" in toks or "neck" in toks or "cbit" in low:
+        return False
+    ab = "ab" in toks or "t_junction" in low or "tjunction" in low
+    pf = any(t in toks for t in ("pf", "bus", "stub", "junction", "tjunction")) or "t_junction" in low
+    return ab and pf
+
+
+def _splice_fillet_entries(netlist: dict) -> tuple[list[dict], list[dict]]:
+    """(已声明的特征类, pending 列表)。"""
+    splice = splice_decl(netlist)
+    items = _feature_class_items(_first_key(splice, ("fillet_features", "fillet_classes", "fillet")))
+    fil = splice.get("fillet") if isinstance(splice.get("fillet"), dict) else {}
+    pending = [p for p in (fil.get("pending") or []) if isinstance(p, dict)]
+    return items, pending
+
+
+def netlist_pf_ab_points(netlist: dict) -> list[tuple[float, float]]:
+    """从网表 PF 构造段算 A/B：每根支节 (pos_x + xj ± w_stub/2, pos_y + sy·w/2)。"""
+    pts = []
+    for inst in netlist.get("instances") or []:
+        if not isinstance(inst, dict) or inst.get("kind") != "purcell_filter":
+            continue
+        assert abs(float(inst.get("orientation_deg") or 0.0)) < 1e-9, (
+            "PF 旋转后的 A/B 推算未实现（测试假定 orientation 0）")
+        ox, oy = float(inst.get("pos_x_um") or 0.0), float(inst.get("pos_y_um") or 0.0)
+        w = float(inst.get("w_um"))
+        for seg in inst.get("segments") or []:
+            if seg.get("role") != "stub":
+                continue
+            ws, xj, sy = float(seg["width_um"]), float(seg["xj_um"]), int(seg["sy"])
+            pts += [(ox + xj - ws / 2, oy + sy * w / 2), (ox + xj + ws / 2, oy + sy * w / 2)]
+    return pts
+
+
+_AB_PREFILLET_KEY = re.compile(
+    r"(prefillet|pre_fillet|fillet_vertices|ab_fillet|fillet_ab|filleted_ab|junction_(fillet|radius|r)\b|"
+    r"t_junction_(fillet|radius)|fillet_targets)", re.IGNORECASE)
+
+
+def assert_netlist_pf_ab_sharp(netlist: dict):
+    """导出端不预倒 A/B：A/B 是网表几何里的尖角真顶点。
+
+    * PF 以构造段给出（总线 + 支节 butt_join），A/B 点位 = (xj ± w_stub/2, sy·w/2)；
+      若 PF 另带多边形轮廓，每个 A/B 点必须是该轮廓上 ~90° 的真顶点（不是圆弧采样点）；
+    * 网表任何层级都不得出现 A/B 预倒角产物 / 交界圆角参数（全量遍历，不只前 80 项）。
+    """
+    pts = netlist_pf_ab_points(netlist)
+    _n_units, n_stubs = _netlist_n_units_stubs(netlist)
+    assert pts and len(pts) == U10_PF_AB_PER_STUB * (n_stubs or 4), (
+        f"网表 PF 构造段推不出 2×{n_stubs} 个 A/B 点：{pts}")
+    hits = []
+
+    def walk(obj, path=""):
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if _AB_PREFILLET_KEY.search(str(k)) and v not in (None, False, 0, [], {}):
+                    hits.append(f"{path}.{k}")
+                walk(v, f"{path}.{k}")
+        elif isinstance(obj, list):
+            for i, v in enumerate(obj):
+                walk(v, f"{path}[{i}]")
+
+    walk(netlist)
+    assert not hits, f"网表仍含 A/B 预倒角产物或交界圆角参数：{hits[:6]}"
+    for inst in netlist.get("instances") or []:
+        if not isinstance(inst, dict) or inst.get("kind") != "purcell_filter":
+            continue
+        segs = inst.get("segments") or []
+        stubs = [g for g in segs if g.get("role") == "stub"]
+        assert stubs and all(g.get("butt_join") for g in stubs), (
+            "PF 支节须是对接到总线边的构造段（butt_join），A/B 由渲染端 unite 后自然成尖角")
+        for g in stubs:
+            bad = [k for k in g if "fillet" in str(k).lower()]
+            assert not bad, f"{g.get('id')} 带交界倒角参数 {bad}（R_um 是支节弯折半径，不算）"
+        for cont in inst.get("local_contours") or []:
+            for ring in cont.get("local_rings") or []:
+                ext = [tuple(p) for p in ring.get("exterior") or []]
+                for p in pts:
+                    near = [i for i, q in enumerate(ext) if math.dist(p, q) < 1e-3]
+                    assert near, f"PF 轮廓上 A/B {p} 不是顶点（疑似已预倒）"
+
+
+def assert_step2_fillet_classes(netlist: dict, u10: bool = True):
+    """步骤 2 倒角特征类：5N+4n = 66 类目标 + PF A/B 2n = 8，共 74；A/B 不再 pending。
+
+    74 vs 66：66 是旧路径/步骤 1 的地面目标（每单元 短接端 2 + Cbit C/D 2 + 23° 尖角 1；
+    每根支节 末端 2 + 基部 C/D 2）。用户决定 PF A/B 也倒 1.5 µm、改在 AEDT 里沿边倒，
+    于是每根支节 T 结再加 2 个金属角：4 根 × 2 = 8（数自网表 stub 段 / fillet_check.ab_points）。
+    """
+    from projects.qsim8 import spec
+    n_units, n_stubs = _netlist_n_units_stubs(netlist)
+    if u10:
+        assert (n_units, n_stubs) == (int(spec.UNITS), int(spec.PF_OPTS.get("n_stubs", 4))), (
+            f"10 比特复刻网表的 N/n = {(n_units, n_stubs)}，应与 spec 一致")
+    items, pending = _splice_fillet_entries(netlist)
+    still = [p for p in pending if is_pf_ab_class(p.get("class") or p.get("name") or "")]
+    assert not still, f"PF A/B 已由用户定为 AEDT 内倒 1.5 µm，不得再标 pending：{still}"
+    ab = [it for it in items if is_pf_ab_class(it.get("class") or it.get("name") or "")]
+    assert ab or n_stubs == 0, (
+        "splice.fillet_features 缺 PF A/B 特征类（例如 class='pf_metal_AB', per='stub', "
+        f"count_per=2, radius_um=1.5）。当前类：{[it.get('class') for it in items]}")
+    for it in ab:
+        method = str(it.get("method") or it.get("by") or "").lower()
+        assert "shapely" not in method and "export" not in method, f"A/B 不得导出端预倒：{it}"
+        r = it.get("radius_um") or it.get("radius")
+        assert r is not None and abs(float(r) - 1.5) <= 1e-9, f"A/B 半径应为 1.5 µm：{it}"
+    n_ab_geom = len(netlist_pf_ab_points(netlist)) if n_stubs else 0
+    got = fillet_feature_total(netlist)
+    exp = 5 * n_units + 4 * n_stubs + U10_PF_AB_PER_STUB * n_stubs
+    assert n_ab_geom == U10_PF_AB_PER_STUB * n_stubs, (n_ab_geom, n_stubs)
+    assert got == exp, (
+        f"倒角特征类合计 {got}，应为 5N+4n+2n = {5 * n_units + 4 * n_stubs}+{n_ab_geom} = {exp}"
+        f"（N={n_units}, n={n_stubs}）")
+    if n_units == 10 and n_stubs == 4:
+        assert exp == U10_FILLET_TOTAL_STEP2 == U10_FILLET_TOTAL + 8
+
+
+def assert_plan_fillets_pf_ab(plan: dict):
+    """渲染计划的 fillet 步把 PF A/B 列为特征类，且未被 exclude / pending 掉。"""
+    fil = _first_key(plan, ("fillet", "fillets", "fillet_plan")) or {}
+    items = _feature_class_items(fil)
+    names = [str(it.get("class") or it.get("name") or "") for it in items]
+    assert any(is_pf_ab_class(n) for n in names), f"渲染计划 fillet 类里没有 PF A/B：{names}"
+    ex = fil.get("exclude") or fil.get("excluded") or []
+    ex = [ex] if isinstance(ex, str) else ex
+    assert not [e for e in ex if is_pf_ab_class(str(e))], f"PF A/B 不得在 exclude 里：{ex}"
+    pend = fil.get("pending") or []
+    assert not [p for p in pend if is_pf_ab_class(str(p.get("class") if isinstance(p, dict) else p))], (
+        f"计划里 PF A/B 仍 pending：{pend}")
+
+
+# 特征类 → 承载它的实例 kind / 段 role（类条目可用 owner/instance_kind/segment_role 覆盖）
+FILLET_CLASS_OWNERS = (
+    (re.compile(r"tip|23|line_arc"), ("meander_hanger",), ("coupling",)),
+    (re.compile(r"res|short|cavity"), ("meander_hanger",), ()),
+    (re.compile(r"cbit"), ("cbit",), ()),
+    (re.compile(r"stub"), ("purcell_filter",), ("stub",)),
+)
+
+
+def _owners_for(item: dict) -> tuple[tuple, tuple]:
+    if item.get("owner") or item.get("instance_kind"):
+        k = item.get("owner") or item.get("instance_kind")
+        return ((k,) if isinstance(k, str) else tuple(k)), tuple(item.get("segment_role") or ())
+    name = str(item.get("class") or item.get("name") or "").lower()
+    if is_pf_ab_class(name):
+        return ("purcell_filter",), ("bus", "stub")
+    for pat, kinds, roles in FILLET_CLASS_OWNERS:
+        if pat.search(name):
+            return kinds, roles
+    return (), ()
+
+
+def already_radiused_problems(netlist: dict) -> list[str]:
+    """already_radiused 须按角/特征判，不能整颗实例（或整段）一刀切标 True。
+
+    整颗 True + 计划里的 exclude 'already_radiused' 等于把这颗实例上所有边都排除，
+    其上的 1.5 µm 目标（短接端、23° 尖角、Cbit C/D、支节末端/基部、A/B）就会被一起跳过。
+    允许：False / None，或列出具体已带圆角的特征名（如 ['turn_fillet_25um']），
+    且该列表不得包含任何要倒的特征类名。
+    """
+    items, _ = _splice_fillet_entries(netlist)
+    class_names = {str(it.get("class") or "").lower() for it in items}
+    probs = []
+    insts = [i for i in netlist.get("instances") or [] if isinstance(i, dict)]
+    for it in items:
+        kinds, roles = _owners_for(it)
+        cname = it.get("class")
+        for inst in insts:
+            if inst.get("kind") not in kinds:
+                continue
+            ar = inst.get("already_radiused")
+            if ar is True:
+                probs.append(f"实例 {inst.get('name')}（{inst.get('kind')}）整颗 already_radiused=True，"
+                             f"但其上有要倒的类 {cname}")
+            elif isinstance(ar, (list, tuple, dict)):
+                listed = {str(x).lower() for x in (ar if not isinstance(ar, dict) else ar.keys())}
+                if listed & class_names:
+                    probs.append(f"实例 {inst.get('name')} 的 already_radiused 列了要倒的类 {listed & class_names}")
+            for seg in inst.get("segments") or []:
+                if seg.get("role") in roles and seg.get("already_radiused") is True:
+                    probs.append(f"段 {inst.get('name')}.{seg.get('id')}（{seg.get('role')}）整段 "
+                                 f"already_radiused=True，但承载要倒的类 {cname}")
+    splice = splice_decl(netlist)
+    listed = {str(x).lower() for x in (splice.get("already_radiused") or [])}
+    if listed & class_names or any(is_pf_ab_class(x) for x in listed):
+        probs.append(f"splice.already_radiused 列了要倒的类：{sorted(listed)}")
+    # 去重、保持顺序
+    seen, out = set(), []
+    for p in probs:
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def assert_already_radiused_per_feature(netlist: dict):
+    probs = already_radiused_problems(netlist)
+    assert not probs, (f"already_radiused 判得太宽（{len(probs)} 处）：\n  - "
+                       + "\n  - ".join(probs[:12]))
+
+
+def assert_real_tip_short_edges_kept():
+    """真实几何：10 个 23° 尖角（tip_23deg）处第一段 ≈3.46 µm 短边在卫生后仍在、尖角顶点仍在。
+
+    取交付 JSON 的 etch_C_chip 折线（--arc 关闭时 AEDT 就用它），在每个尖角 ±25 µm
+    窗口内跑同一个 collapse_pseudo_edges（阈值取 spec，keep_min_edge 取网表 hygiene 或 3.0）。
+    """
+    from shapely.geometry import Polygon, box
+    from projects.qsim8.tests import fillet_check as fc
+    js = fc.delivered_jsons()
+    if not js:
+        raise HookMissing("out/ 下没有交付 JSON，无法取真实 23° 尖角几何")
+    d = fc.load_json(js[0])
+    res = fc.resolve_targets(d)
+    tips = [r["corner"]["p"] for r in res["rows"]
+            if r["status"] == "resolved" and abs(r["corner"]["interior"] - 31.26) < 1.0]
+    assert len(tips) == 10, f"应有 10 个 23° 尖角，找到 {len(tips)}"
+    etch = next(o for o in d["objects"] if o["name"] == "etch_C_chip")
+    poly = Polygon(etch["rings"][0], etch["rings"][1:]).buffer(0)
+    lost = []
+    for t in tips:
+        loc = poly.intersection(box(t[0] - 25, t[1] - 25, t[0] + 25, t[1] + 25))
+        before = [L for L in boundary_edge_lengths(loc) if 3.0 <= L <= 4.0]
+        edges_b = _edges_at(loc, t)
+        assert edges_b and any(3.3 < L < 3.6 for L in edges_b), (t, edges_b)
+        after_geom = collapse_pseudo_edges(loc)
+        edges_a = _edges_at(after_geom, t)
+        if not edges_a:
+            lost.append((t, "尖角顶点被删"))
+        elif not any(abs(La - Lb) < 1e-6 for La in edges_a for Lb in edges_b if 3.3 < Lb < 3.6):
+            lost.append((t, f"短边 {edges_b} → {edges_a}"))
+        _ = before
+    assert not lost, f"卫生删/并了 23° 尖角短边：{lost[:4]}"
+
+
+def _edges_at(geom, p, tol=1e-6) -> list[float]:
+    out = []
+    for g in getattr(geom, "geoms", [geom]):
+        if g.geom_type != "Polygon":
+            continue
+        for ring in [g.exterior, *g.interiors]:
+            co = list(ring.coords)
+            for a, b in zip(co, co[1:]):
+                if math.dist(a, p) < tol or math.dist(b, p) < tol:
+                    out.append(math.dist(a, b))
+    return out
+
+
+def reference_clearance_um(include_ab: bool = True) -> dict:
+    """离线参考：按 fillet_check 精确切点真正倒角后，各目标 ±12 µm 内的最小缝宽。"""
+    from projects.qsim8.tests import fillet_check as fc
+    js = fc.delivered_jsons()
+    if not js:
+        raise HookMissing("out/ 下没有交付 JSON，无法算参考间隙")
+    res = fc.resolve_targets(fc.load_json(js[0]), include_ab=include_ab)
+    centers = [r["corner"]["p"] for r in res["rows"] if r["status"] == "resolved"]
+    before = fc.local_clearance_um(res["ground"], centers, step_um=0.1)
+    after = fc.local_clearance_um(fc.filleted_ground(res), centers, step_um=0.1)
+    return dict(before=before, after=after, n=len(centers))
 
 
 def assert_q_metal_not_united_with_ground(netlist: dict, plan: dict | None = None):

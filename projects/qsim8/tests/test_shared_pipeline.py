@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """步骤 2：小样、10 比特复刻、换组件走同一导出入口和同一渲染入口。
 
-差别只在网表实例，不另写导出或渲染器。不选定 A/B 倒角落点。
+差别只在网表实例，不另写导出或渲染器。PF A/B 按用户决定在 AEDT 内倒，三者处理一致。
 缺 build_sample / build_swapped / export_u10_netlist 时 skip，不 FAIL。
 
 用法（仓库根目录）::
@@ -13,6 +13,10 @@ from __future__ import annotations
 from projects.qsim8 import export_ir
 from projects.qsim8.tests.arch_hooks import (
     HookMissing,
+    _netlist_n_units_stubs,
+    assert_already_radiused_per_feature,
+    assert_netlist_pf_ab_sharp,
+    assert_plan_fillets_pf_ab,
     assert_clean_netlist_contract,
     assert_uses_export_netlist,
     export_sample_netlist,
@@ -62,6 +66,18 @@ def test_sample_u10_and_swapped_share_entry_points():
     assert name in {"render_netlist", "build_from_netlist", "plan_netlist"}
     bh2 = load_build_hfss()
     assert bh2.__file__ == bh.__file__
+    # 同一渲染器 ⇒ 三份计划的步骤顺序与倒角/空气桥方法一致，只是实例不同
+    orders = [tuple(p.get("order") or ()) for p in plans]
+    assert len(set(orders)) == 1, f"三份计划的步骤顺序不同：{orders}"
+    methods = {(str((p.get("fillet") or {}).get("method")),
+                str((p.get("bridges") or {}).get("method"))) for p in plans}
+    assert len(methods) == 1, f"三份计划的倒角/空气桥方法不同：{methods}"
+    for label, data, p in (("sample", sample, plans[0]), ("u10", u10, plans[1]),
+                           ("swapped", swapped, plans[2])):
+        assert_already_radiused_per_feature(data)
+        if _netlist_n_units_stubs(data)[1]:
+            assert_netlist_pf_ab_sharp(data)
+            assert_plan_fillets_pf_ab(p)
 
 
 if __name__ == "__main__":

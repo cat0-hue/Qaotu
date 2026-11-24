@@ -295,14 +295,59 @@ def is_ab_pending(t, abs_pts, tol: float = 1.0) -> bool:
     return any(math.dist(t, p) <= tol for p in abs_pts)
 
 
-def resolve_targets(data: dict, arc: bool = True) -> dict:
-    """把每个目标落到渲染地面的真顶点上，并判断能否倒 1.5 µm。"""
+# ---------------------------------------------------------------------------
+# 步骤 2 可选模式：PF A/B 在 AEDT 里按特征类倒 1.5 µm（用户 11-24 决定）
+# 默认（include_ab=False）行为不变：旧 JSON 路径的 A/B 仍只标 pending。
+# ---------------------------------------------------------------------------
+
+def ab_corners(data: dict) -> list[dict]:
+    """A/B 金属角及其朝向：p=角点，dx=沿总线背离支节轴的方向，sy=背离总线的方向。"""
+    pf = pf_dims()
+    out = []
+    pts = ab_points(data)
+    for k in range(0, len(pts) - 1, 2):
+        a, b = pts[k], pts[k + 1]
+        xc = 0.5 * (a[0] + b[0])
+        for p in (a, b):
+            out.append(dict(p=p, xc=xc, dx=(1.0 if p[0] > xc else -1.0),
+                            sy=(1.0 if p[1] > 0 else -1.0), w_stub=pf["w_stub"]))
+    return out
+
+
+def sharpen_ab(geom, data: dict, r: float = FILLET_R_UM):
+    """把旧 JSON 里导出端已预倒的 A/B（bus_pf 凹角上 r 的金属"腹板"）去掉，
+    还原成步骤 2 网表应有的尖角真顶点。腹板在 [x, x+dx·r]×[y, y+sy·r] 小方框内，
+    方框其余部分都是缝（无金属、无地），所以做差只去掉腹板。"""
+    from shapely.geometry import box
+    for c in ab_corners(data):
+        (x, y), dx, sy = c["p"], c["dx"], c["sy"]
+        geom = geom.difference(box(min(x, x + dx * r), min(y, y + sy * r),
+                                   max(x, x + dx * r), max(y, y + sy * r)))
+    return geom.simplify(1e-6)                 # 只去掉做差留下的共线/重合点
+
+
+def expected_fillet_count_with_ab(data: dict) -> int:
+    """步骤 2：5N + 4n（旧 66 类）+ A/B 角数（从几何数出，每根支节 T 结 2 个）。"""
+    return expected_fillet_count(data) + len(ab_points(data))
+
+
+def resolve_targets(data: dict, arc: bool = True, include_ab: bool = False) -> dict:
+    """把每个目标落到渲染地面的真顶点上，并判断能否倒 1.5 µm。
+
+    ``include_ab=True``（步骤 2 新渲染路径用）：地面几何里 A/B 还原为尖角
+    （``sharpen_ab``），A/B 角作为普通目标参与解算与断言，不再标 pending。
+    默认 ``False`` 与步骤 1 / 旧 JSON 路径完全一致。
+    """
     G = rendered_ground(data, arc=arc)
-    corners = true_corners(G)
     abp = ab_points(data)
+    targets = list(ground_targets(data))
+    if include_ab:
+        G = sharpen_ab(G, data)
+        targets = [t for t in targets if not is_ab_pending(t, abp)] + [list(p) for p in abp]
+    corners = true_corners(G)
     rows, by_pos = [], {}
-    for t in ground_targets(data):
-        if is_ab_pending(t, abp):
+    for t in targets:
+        if not include_ab and is_ab_pending(t, abp):
             rows.append(dict(target=t, status="pending_user_decision_AB"))
             continue
         near = [c for c in corners if math.dist(c["p"], t) <= PICK_TOL_UM]
@@ -346,7 +391,77 @@ def resolve_targets(data: dict, arc: bool = True) -> dict:
         if why:
             r["status"] = "not_blendable"
             r["why"] = "；".join(why)
-    return dict(rows=rows, ground=G, corners=corners, ab=abp)
+    return dict(rows=rows, ground=G, corners=corners, ab=abp, include_ab=include_ab)
+
+
+def filleted_ground(res: dict, r: float = FILLET_R_UM, n_arc: int = 24):
+    """按 resolve_targets 解出的倒角圆，在离线地面上真正倒角（参考几何，非实现）。
+
+    区域内角 > 180°（凹角，如 A/B）补上"角 − 圆"的腹板；< 180°（凸角）减去它。
+    角两侧沿真实边界（直线或圆弧）取到切点，所以线-弧尖角也是精确的。
+    """
+    from shapely.geometry import Point, Polygon
+    G = res["ground"]
+    for row in res["rows"]:
+        g = row.get("fillet")
+        if row["status"] != "resolved" or not g:
+            continue
+        c = row["corner"]
+        path = ([c["along"](-g["s_prev"] * (1 - k / n_arc)) for k in range(n_arc)]
+                + [c["p"]] + [c["along"](g["s_next"] * k / n_arc) for k in range(1, n_arc + 1)])
+        web = Polygon(path).buffer(0).difference(Point(g["center"]).buffer(r, 256))
+        web = web.buffer(1e-6)                 # 与原边界略交叠，避免发丝缝
+        G = G.union(web) if c["interior"] > 180.0 else G.difference(web)
+    # 圆弧侧按 0.5° 折线采样，做差会在切点处留下 < 1e-3 µm² 的碎屑；去掉
+    from shapely.ops import unary_union
+    G = unary_union([q for q in getattr(G, "geoms", [G]) if q.area > 1e-2])
+    return G.simplify(1e-6)
+
+
+def local_clearance_um(geom, centers, box_um: float = 12.0, step_um: float = 0.05,
+                       reach_um: float = 8.0) -> tuple[float, tuple]:
+    """目标角附近（±box_um）的最小缝宽：沿边界每 step_um 取点，沿外法线（指向缝）
+    射线找下一处边界。平行缝给出精确缝宽，转角处只会偏大，不会漏掉变窄。"""
+    from shapely.geometry import LineString, Point, box
+    from shapely.ops import unary_union
+    best, where = float("inf"), None
+    for (cx, cy) in centers:
+        win = box(cx - box_um, cy - box_um, cx + box_um, cy + box_um)
+        loc = geom.intersection(win.buffer(reach_um))
+        loc = unary_union([q for q in getattr(loc, "geoms", [loc])
+                           if q.geom_type in ("Polygon", "MultiPolygon")])
+        if loc.is_empty:
+            continue
+        bnd = loc.boundary
+        for ring in _rings(loc):
+            co = list(ring.coords)
+            for a, b in zip(co, co[1:]):
+                L = math.dist(a, b)
+                if L < 1e-3:
+                    continue
+                tx, ty = (b[0] - a[0]) / L, (b[1] - a[1]) / L
+                nx, ny = ty, -tx                      # 区域在左侧 → 右手法线指向缝
+                for k in range(max(1, int(L / step_um))):
+                    f = (k + 0.5) / max(1, int(L / step_um))
+                    p = (a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f)
+                    if not win.contains(Point(p)):
+                        continue
+                    ray = LineString([(p[0] + nx * 1e-4, p[1] + ny * 1e-4),
+                                      (p[0] + nx * reach_um, p[1] + ny * reach_um)])
+                    hit = ray.intersection(bnd)
+                    if hit.is_empty:
+                        continue
+                    pts = [hit] if hit.geom_type == "Point" else [
+                        q for q in getattr(hit, "geoms", []) if q.geom_type == "Point"]
+                    for q in pts:
+                        d = math.dist(p, (q.x, q.y))
+                        if not (1e-3 < d < best):
+                            continue
+                        mid = Point(0.5 * (p[0] + q.x), 0.5 * (p[1] + q.y))
+                        if loc.contains(mid):          # 射线穿的是金属/地，不是缝
+                            continue
+                        best, where = d, p
+    return best, where
 
 
 # ---------------------------------------------------------------------------

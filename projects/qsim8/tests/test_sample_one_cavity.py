@@ -3,8 +3,8 @@
 
 设计机可跑导出与合同；需要建模型的用例仅在设置 ``QSIM8_RUN_AEDT=1``
 时才连 AEDT。缺 build_sample / export_u10_netlist 等 hook 时 skip，不 FAIL。
-默认不启动 AEDT。A/B 可选取情况只做观察记录，
-不作为本步必过断言，也不在此选定落点方案。
+默认不启动 AEDT。PF A/B 已由用户 11-24 定为 AEDT 内按特征类倒 1.5 µm：
+小样若带对接支节，A/B 须在网表里是尖角、在计划里列为特征类，倒角数 = 5N+4n+2n。
 
 用法（仓库根目录）::
 
@@ -14,6 +14,13 @@ from __future__ import annotations
 
 from projects.qsim8.tests.arch_hooks import (
     MIN_CLEARANCE_UM,
+    _feature_class_items,
+    _netlist_n_units_stubs,
+    assert_already_radiused_per_feature,
+    assert_netlist_pf_ab_sharp,
+    assert_plan_fillets_pf_ab,
+    assert_real_tip_short_edges_kept,
+    assert_step2_fillet_classes,
     assert_butt_join_no_overlap,
     assert_clean_netlist_contract,
     assert_plan_feature_fillets,
@@ -62,6 +69,16 @@ def test_sample_exports_with_same_contract():
         f"sample={kinds(s_keys)} u10={kinds(u_keys)}"
     )
 
+    def classes(d):
+        sp = splice_decl(d)
+        return {str(it.get("class")) for it in _feature_class_items(
+            sp.get("fillet_features") or sp.get("fillet_classes") or sp.get("fillet"))}
+
+    extra = classes(sample) - classes(u10)
+    assert not extra, f"小样的倒角特征类须是 10 比特的子集（同一套类），多出 {extra}"
+    n_units, _ = _netlist_n_units_stubs(sample)
+    assert n_units == 1, f"小样应只有 1 个腔，网表 n_units={n_units}"
+
 
 def test_sample_butt_join_unites_in_aedt():
     """源层对头拼接后，渲染计划按声明 unite；建模机设置 QSIM8_RUN_AEDT=1 时再确认实际 unite。"""
@@ -87,6 +104,12 @@ def test_sample_fillet_along_edges_and_seed_bridges():
     plan = plan_netlist(data)
     assert_plan_feature_fillets(plan)
     assert_plan_seed_duplicate(plan)
+    # 计数与 10 比特同一公式 5N+4n+2n（N=1；n=小样里的支节数，可为 0）
+    assert_step2_fillet_classes(data, u10=False)
+    assert_already_radiused_per_feature(data)
+    if _netlist_n_units_stubs(data)[1]:
+        assert_netlist_pf_ab_sharp(data)
+        assert_plan_fillets_pf_ab(plan)
     if skip_live_aedt("小样沿边倒角与种子桥复制请在建模机上跑。"):
         return
     result = render_in_aedt(data)
@@ -103,6 +126,7 @@ def test_sample_hygiene_keeps_23deg_edge_and_clearance():
     assert has_edge_near(cleaned, length, tol=0.2), (
         "小样卫生不得删除约 3.5 µm 的 23° 短边"
     )
+    assert_real_tip_short_edges_kept()
     for stage in ("after_hygiene", "before_fillet"):
         gap = minimum_clearance_um(data, stage=stage)
         assert gap > MIN_CLEARANCE_UM, (
@@ -121,6 +145,53 @@ def test_sample_hygiene_keeps_23deg_edge_and_clearance():
         assert gap > MIN_CLEARANCE_UM, (
             f"after_fillet 的 minimum_clearance = {gap} µm，须 > {MIN_CLEARANCE_UM} µm"
         )
+
+
+
+def test_sample_render_corner_precision():
+    """小样（一个腔）：同 test_u10_render_corner_precision，在卫生后几何上查角点 ≤0.02、切点 ≤0.05 µm。
+    基准：u10 旧 JSON 里参数完全相同的实例 / 支节上的角点按放置平移；Cbit C/D 用 QM 构造按放置变换
+    （见 corner_precision.mapped_reference_rows / apply_cbit_reference）。"""
+    import json as _json
+    from projects.qsim8.tests import arch_hooks as _ah
+    from projects.qsim8.tests import corner_precision as cp
+    data = _ah.skip_if_missing(_ah.export_sample_netlist)
+    u10 = _ah.skip_if_missing(_ah.export_u10_netlist)
+    rows, missing = cp.mapped_reference_rows(data, u10)
+    assert not missing, f"这些实例/支节在 u10 基准里没有同参数的对应：{missing}"
+    res = cp.assert_corner_precision(cp.netlist_ground(data), rows,
+                                     f"小样（一个腔）（build_hfss {cp.renderer_md5()}）")
+    print("      " + cp.format_report(res).replace("\n", "\n      "))
+
+
+def test_sample_hygiene_keeps_straight_edge_endpoints():
+    """小样（一个腔）：卫生步骤后，相邻直边 ≥3 µm 的顶点一个不少。"""
+    from projects.qsim8.tests import arch_hooks as _ah
+    from projects.qsim8.tests import corner_precision as cp
+    data = _ah.skip_if_missing(_ah.export_sample_netlist)
+    probs, n_rings, n_anchor = cp.hygiene_anchor_problems(data)
+    assert not probs, (f"build_hfss {cp.renderer_md5()} 删了 {len(probs)} 个直边端点"
+                       f"（{n_rings} 环 / {n_anchor} 锚点）：" + "; ".join(probs[:5]))
+
+
+def test_sample_cd_corner_vs_analytic():
+    """[独立门禁] 小样（一个腔）：Cbit C/D 卫生后真顶点离解析点（u10 fillet_targets 按同参数实例平移，并与 QM 解析点核对）
+    ≤ 0.0212 + 0.005 µm。"""
+    from projects.qsim8.tests import arch_hooks as _ah
+    from projects.qsim8.tests import corner_precision as cp
+    data = _ah.skip_if_missing(_ah.export_sample_netlist)
+    u10 = _ah.skip_if_missing(_ah.export_u10_netlist)
+    rows, missing = cp.mapped_reference_rows(data, u10)
+    assert not missing, missing
+    cp.assert_analytic_cd(data, rows, f"小样（一个腔）（build_hfss {cp.renderer_md5()}）")
+
+
+def test_sample_cbit_hygiene_start_direction_invariance():
+    """小样（一个腔）：每颗 Cbit 负片环 40 起点 × 两向走卫生步骤，两两 Hausdorff ≤ 2e-3 µm。"""
+    from projects.qsim8.tests import arch_hooks as _ah
+    from projects.qsim8.tests import corner_precision as cp
+    data = _ah.skip_if_missing(_ah.export_sample_netlist)
+    cp.assert_start_invariance(data, f"小样（一个腔）（build_hfss {cp.renderer_md5()}）")
 
 
 if __name__ == "__main__":

@@ -43,16 +43,18 @@ from pathlib import Path
 
 from projects.qsim8.tests.arch_hooks import HookSkip, live_aedt_enabled, run_as_script
 from projects.qsim8.tests import fillet_check as fc
+from projects.qsim8.tests import live_checks as lc
 
 HERE = Path(__file__).resolve().parent
 BRIDGES = 571
 N_OBJ_NOBRIDGE = 58
 N_SOLID_NOBRIDGE, N_SHEET_NOBRIDGE = 3, 55
-TANGENT_TOL_UM = 0.05          # 读回切点与解析切点的最大偏差（11-24 实测最大 0.014）
-NONTARGET_TOL_UM = 0.1         # 非目标真角：读回里须有顶点离它 ≤ 此值
+# 共用断言与阈值在 live_checks（新渲染路径的联机测试也用）；这里保留同名别名
+TANGENT_TOL_UM = lc.TANGENT_TOL_UM      # 0.05 µm（11-24 实测最大 0.014）
+NONTARGET_TOL_UM = lc.NONTARGET_TOL_UM  # 0.1 µm
 PER_BRIDGE = 3                       # 2 桥墩（实体）+ 1 桥面（面）
-FAIL_PAT = re.compile(r"\[fillet\].*(跳过|未倒|FAILED|异常|失败|找不到)")
-AEDT_BAD = re.compile(r"PK_ERROR_cant_blend|cant_blend_vertex|[Ff]illet.*(fail|error)")
+FAIL_PAT = lc.FAIL_PAT
+AEDT_BAD = lc.AEDT_BAD
 
 _cache: dict = {}
 
@@ -146,48 +148,9 @@ def _run(bridges: bool) -> dict:
 
 
 def _assert_fillets(res):
-    assert res["rb"], f"没有读回报告（见 {res['dir']}/build.log）"
-    bad = [ln for ln in res["log"].splitlines() if FAIL_PAT.search(ln)]
-    assert not bad, f"{len(bad)} 条倒角失败/跳过：" + " | ".join(bad[:6])
-    msgs = [m for m in res["rb"].get("aedt_messages", []) if AEDT_BAD.search(m)]
-    assert not msgs, f"AEDT 消息有倒角错误：" + " | ".join(msgs[:6])
-    verts = [p for _, p in res["rb"].get("ground_vertices", [])]
-    assert verts, f"读不到 ground_C_chip 顶点：{res['rb'].get('ground_error')}"
-    res = fc.resolve_targets(fc.load_json(_json_path()))
-    rows = res["rows"]
-    # 除 A/B 待定外，每个目标都必须解出期望（找到真角、倒角圆牛顿迭代收敛），不许静默跳过
-    unsolved = [(tuple(r["target"]), r["status"], r.get("why", ""))
-                for r in rows if r["status"] not in ("resolved", "pending_user_decision_AB")]
-    assert not unsolved, f"{len(unsolved)} 个目标解不出期望切点：{unsolved[:6]}"
-    sharp, no_tan = [], []
-    done_corners = []
-    for r in rows:
-        if r["status"] != "resolved":
-            continue                      # 只剩 A/B 待定，不断言
-        c, t = r["corner"]["p"], r["tangent_um"]
-        done_corners.append((c, t))
-        ds = [math.dist(c, v) for v in verts]
-        if min(ds) < 0.3 * t:
-            sharp.append(tuple(r["target"]))
-            continue
-        # 两侧各一个切点：位置按真实边界（直线/圆弧）解倒角圆得到（fc.fillet_tangents），
-        # 不用直线公式 r·tan(φ/2)——线-弧角（23° 尖角）那样会算成 5.36 µm，实为 4.78/4.68
-        miss = [k for k, q in zip(("前", "后"), r["tangent_pts"])
-                if min(math.dist(q, v) for v in verts) > TANGENT_TOL_UM]
-        if miss:
-            no_tan.append((tuple(r["target"]), "/".join(miss)))
-    assert not sharp, f"{len(sharp)} 个目标处尖角仍在（未倒）：{sharp[:8]}"
-    assert not no_tan, f"{len(no_tan)} 个目标缺少一侧切点（应两侧各一）：{no_tan[:8]}"
-    # 非目标真角必须原样还在（没有被误倒）
-    gone = []
-    for k in res["corners"]:
-        p = k["p"]
-        if any(math.dist(p, c) < t + 0.2 for c, t in done_corners):
-            continue
-        if min(math.dist(p, v) for v in verts) > NONTARGET_TOL_UM:
-            gone.append(tuple(round(x, 3) for x in p))
-    assert not gone, (f"{len(gone)} 个非目标真角在读回中不见了（疑似误倒）："
-                      f"{gone[:8]}")
+    """旧 --json 路径：A/B 待定（include_ab=False），其余同 live_checks.assert_ground_fillets。"""
+    lc.assert_ground_fillets(res["log"], res["rb"],
+                             fc.resolve_targets(fc.load_json(_json_path())), where=res["dir"])
 
 
 def test_live_nobridge_exit_code_zero():
@@ -219,11 +182,7 @@ def test_live_nobridge_object_counts_58():
 
 def _assert_eigen_setup(rb):
     """正式命令应建 Eigenmode + Setup1，端口为 50 Ω 集总 RLC（不是 Driven 的 Lumped Port）。"""
-    st = str(rb.get("solution_type", ""))
-    assert "eigen" in st.lower(), f"设计类型 {st!r}，应为 Eigenmode"
-    assert rb.get("setups"), "没有求解 setup（缺 --solve？）"
-    ports = [b for b in rb.get("boundaries", []) if str(b[0]).startswith("Port_")]
-    assert len(ports) == 2 and all("RLC" in str(b[1]) for b in ports), f"端口边界 {ports}"
+    lc.assert_eigen_rlc(rb)
 
 
 def _bridges_on():
