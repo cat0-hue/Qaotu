@@ -1,0 +1,222 @@
+# -*- coding: utf-8 -*-
+"""cli/run.py —— PF 阵列五步入口。
+
+在仓库根目录运行::
+
+    python -m Qaotu.src.cli.run define
+    python -m Qaotu.src.cli.run assemble --units 8 --pitch 1.6mm
+    python -m Qaotu.src.cli.run export --units 8 --out out/u8_nb.json
+    python -m Qaotu.src.cli.run gui          # 图形建模助手
+
+``build`` / ``check`` 只在有 AEDT 的机器上跑：它们直接转调
+``out/build_hfss.py`` 和 ``out/check_model.py``。``gui`` 转调
+``out/panel.py``（双击 ``建模助手.bat`` 的效果一样）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import runpy
+import sys
+from pathlib import Path
+
+from .. import spec
+
+HERE = Path(__file__).resolve().parent
+OUT = HERE.parent / "out"
+
+
+def cmd_define(args) -> int:
+    print("=" * 68)
+    print("① spec")
+    print("=" * 68)
+    print(f"  units      = {spec.UNITS}")
+    print(f"  pitch      = {spec.PITCH}")
+    print(f"  bus w/g    = {spec.BUS_WIDTH} / {spec.BUS_GAP}")
+    print(f"  PF stubs   = {spec.PF_N_STUBS} 根，offset = {spec.PF_STUB_OFFSET}，"
+          f"总线外延余量 = {spec.PF_BUS_EXT_MARGIN}")
+    if (getattr(spec, "PF_FIRST_UNIT", None) is not None
+            and getattr(spec, "PF_FIRST_TURN_GAP", None) is not None):
+        print(f"  PF L_bus   = {spec.PF_L_BUS}，基准 u{spec.PF_FIRST_UNIT} "
+              f"第一转弯→最近枝节 = {spec.PF_FIRST_TURN_GAP}")
+    else:
+        print(f"  PF L_bus   = {spec.PF_L_BUS}，"
+              f"最后一颗第一转弯→最近枝节 = {spec.PF_LAST_TURN_GAP}")
+    print(f"  PF opts    = {spec.PF_OPTS}")
+    print(f"  bridges    = {spec.BRIDGES}")
+    print(f"  out json   = {spec.OUT_JSON}")
+    print("-" * 78)
+    print(f"  {'u':>2}  {'腔长 L_res/mm':>14}  {'耦合长度':>12}  "
+          f"{'等效 f/GHz':>10}  {'目标 f/GHz':>10}")
+    for r in spec.table():
+        print(f"  {r['unit']:>2}  {r['res_length_mm']:14.6f}  "
+              f"{r['coupling_length']:>12}  {r['freq_ghz']:10.4f}  "
+              f"{r['target_freq']:10.4f}")
+    _qc = [r for r in spec.table() if r["qc_target"] is not None]
+    if _qc:
+        print("  目标 Qc（参考，不参与几何）: "
+              + ", ".join(f"u{r['unit']}={r['qc_target']}" for r in _qc))
+    return 0
+
+
+def cmd_assemble(args) -> int:
+    from ..designs.assemble import build_array
+
+    print("=" * 68)
+    print(f"② 装配（units={args.units}, pitch={args.pitch}）")
+    print("=" * 68)
+    if args.freqs:
+        freqs = [float(x) for x in args.freqs.split(",")]
+        res_lengths = None
+    elif getattr(args, "lengths", None):
+        freqs = None
+        res_lengths = [x.strip() for x in args.lengths.split(",")]
+    elif args.units == 1:
+        freqs = [args.freq]
+        res_lengths = None
+    else:
+        freqs = None
+        res_lengths = spec.RES_LENGTHS
+    cls = ([x.strip() for x in args.coupling_lengths.split(",")]
+           if args.coupling_lengths else spec.COUPLING_LENGTHS)
+    design = build_array(args.units, unit_pitch=args.pitch, freqs=freqs,
+                         coupling_lengths=cls, res_lengths=res_lengths,
+                         bus_width=spec.BUS_WIDTH, bus_gap=spec.BUS_GAP,
+                         pf_opts=dict(spec.PF_OPTS),
+                         res_length_shorten=spec.RES_LENGTH_SHORTEN,
+                         res_end_extension=spec.RES_END_EXTENSION)
+    for i in range(args.units):
+        r = design.components[f"u{i}_res"]
+        u = design.components[f"u{i}_unit"]
+        print(f"  u{i}: cl={float(design.parse_value(r.options.coupling_length)) * 1e3:6.1f} µm  "
+              f"Q 圆心 x={float(design.parse_value(u.options.pos_x)) * 1e3:9.1f} µm")
+    return 0
+
+
+def cmd_export(args) -> int:
+    from ..exporters import export_ir
+    _suf = ""
+    if args.bridges:
+        _suf = "_bridges"
+        if getattr(args, "bridge_mode", "exact") == "template":
+            _suf += "_template"
+    out = args.out or str(OUT / f"u{args.units}_nb{_suf}.json")
+    argv = ["--units", str(args.units), "--pitch", args.pitch,
+            "--n", str(args.n), "--lbus", args.lbus,
+            "--l-stub", args.l_stub,
+            "--bridge-mode", getattr(args, "bridge_mode", "exact"),
+            "--out", out]
+    if args.freq is not None:
+        argv += ["--freq", str(args.freq)]
+    if args.freqs:
+        argv += ["--freqs", args.freqs]
+    if args.coupling_lengths:
+        argv += ["--coupling-lengths", args.coupling_lengths]
+    if getattr(args, "lengths", None):
+        argv += ["--lengths", args.lengths]
+    if getattr(args, "anchor_unit", None) is not None:
+        argv += ["--anchor-unit", str(args.anchor_unit)]
+    if getattr(args, "anchor_gap", None):
+        argv += ["--anchor-gap", args.anchor_gap]
+    if getattr(args, "no_anchor", False):
+        argv += ["--no-anchor"]
+    if args.bridges:
+        argv += ["--bridges"]
+    return export_ir.main(argv)
+
+
+def cmd_gui(args) -> int:
+    script = OUT / "panel.py"
+    if not script.exists():
+        print(f"[错误] 缺少 {script}")
+        return 2
+    sys.argv = [str(script)] + list(args.rest)
+    runpy.run_path(str(script), run_name="__main__")
+    return 0
+
+
+def cmd_build(args) -> int:
+    script = OUT / "build_hfss.py"
+    if not script.exists():
+        print(f"[错误] 缺少 {script}")
+        return 2
+    sys.argv = [str(script)] + list(args.rest)
+    runpy.run_path(str(script), run_name="__main__")
+    return 0
+
+
+def cmd_check(args) -> int:
+    script = OUT / "check_model.py"
+    if not script.exists():
+        print(f"[错误] 缺少 {script}")
+        return 2
+    sys.argv = [str(script)] + list(args.rest)
+    runpy.run_path(str(script), run_name="__main__")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="qsim8 五步流程")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("define", help="① 打印 spec")
+
+    p0 = sub.add_parser("gui", help="打开图形建模助手（out/panel.py）")
+    p0.add_argument("rest", nargs=argparse.REMAINDER,
+                    help="原样传给 out/panel.py，如 --menu / --selftest")
+
+    p2 = sub.add_parser("assemble", help="② 装配")
+    p2.add_argument("--units", type=int, default=spec.UNITS)
+    p2.add_argument("--pitch", default=spec.PITCH)
+    p2.add_argument("--freq", type=float, default=7.2, help="仅 units=1 时使用")
+    p2.add_argument("--freqs", default=None)
+    p2.add_argument("--coupling-lengths", default=None)
+    p2.add_argument("--lengths", default=None,
+                    help="逗号分隔的每单元腔长；缺省用 spec.RES_LENGTHS")
+
+    p3 = sub.add_parser("export", help="③ 导出 JSON")
+    p3.add_argument("--units", type=int, default=spec.UNITS)
+    p3.add_argument("--pitch", default=spec.PITCH)
+    p3.add_argument("--n", type=int, default=spec.PF_OPTS["n_stubs"])
+    p3.add_argument("--lbus", default=spec.PF_OPTS["L_bus"])
+    p3.add_argument("--l-stub", default=spec.PF_OPTS["L1"])
+    p3.add_argument("--freq", type=float, default=None)
+    p3.add_argument("--freqs", default=None)
+    p3.add_argument("--coupling-lengths", default=None)
+    p3.add_argument("--lengths", default=None,
+                    help="逗号分隔的每单元腔长；缺省用 spec.RES_LENGTHS")
+    p3.add_argument("--anchor-unit", type=int, default=None,
+                    help="阵列定位基准比特编号；须与 --anchor-gap 同时给")
+    p3.add_argument("--anchor-gap", default=None,
+                    help="基准比特第一转弯到最近支节的间距，如 4000um")
+    p3.add_argument("--no-anchor", action="store_true",
+                    help="关闭 spec 的 PF_FIRST_UNIT 基准")
+    p3.add_argument("--bridges", action="store_true", default=spec.BRIDGES)
+    p3.add_argument("--bridge-mode", choices=("exact", "template"),
+                    default=spec.BRIDGE_MODE,
+                    help="exact=逐单元布桥(0误差)；template=u0模板复制(快)")
+    p3.add_argument("--out", default=None,
+                    help="缺省 out/u<units>_nb[_bridges[_template]].json")
+
+    p4 = sub.add_parser("build", help="④ AEDT 建模（需 AEDT）")
+    p4.add_argument("rest", nargs=argparse.REMAINDER,
+                    help="原样传给 out/build_hfss.py")
+
+    p5 = sub.add_parser("check", help="⑤ 模型清点（需 AEDT）")
+    p5.add_argument("rest", nargs=argparse.REMAINDER,
+                    help="原样传给 out/check_model.py")
+
+    args, extra = ap.parse_known_args(argv)
+    if extra:
+        # argparse.REMAINDER 遇到 --flag 会漏掉它们；这里补回去。
+        if args.cmd in ("build", "check", "gui"):
+            args.rest = list(getattr(args, "rest", []) or []) + extra
+        else:
+            ap.error("unrecognized arguments: " + " ".join(extra))
+    return {"define": cmd_define, "assemble": cmd_assemble,
+            "export": cmd_export, "build": cmd_build,
+            "check": cmd_check, "gui": cmd_gui}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
