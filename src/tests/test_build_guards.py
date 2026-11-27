@@ -26,6 +26,7 @@ class _Obj:
     def __init__(self, name, faces=4):
         self.name = name
         self.faces = [object()] * faces
+        self.edges = [object()] * faces
         self.material_name = None
 
 
@@ -218,14 +219,27 @@ def test_bridge_replicate_is_rejected_explicitly():
 
 # ---------------- 5) subtract / unite 验证 ----------------
 
-def test_subtract_verification_uses_faces_and_survival():
-    """subtract 成功不能只看没抛异常：地消失或面数没变都要报错。"""
+def test_subtract_verification_prefers_area_then_edges():
+    """subtract 成功不能只看没抛异常：面积或边数必须变，地必须还在。"""
+    before = {"faces": 1, "edges": 4, "area": 100.0}
+    assert BH._subtract_failure(before, {"faces": 1, "edges": 8, "area": 80.0}) is None
+    assert "面积" in BH._subtract_failure(
+        before, {"faces": 1, "edges": 4, "area": 100.0})
+    # 2D sheet 挖孔后面数仍是 1；面积读不到时退回边数。
+    flat = {"faces": 1, "edges": 4, "area": None}
+    assert BH._subtract_failure(flat, {"faces": 1, "edges": 8, "area": None}) is None
+    assert "边数" in BH._subtract_failure(
+        flat, {"faces": 1, "edges": 4, "area": None})
+    assert "消失" in BH._subtract_failure(before, None)
+
+
+def test_bool_shape_reads_faces_and_edges():
+    """形状指纹逐项读取；读不到的项留 None，不整体失败。"""
     m = _Modeler()
     m._add("gnd")
-    assert BH._subtract_failure(_HFSS(m), "gnd", 4) is not None  # 面数 4 -> 4
-    m.objs["gnd"].faces = [object()] * 6
-    assert BH._subtract_failure(_HFSS(m), "gnd", 4) is None
-    assert "消失" in BH._subtract_failure(_HFSS(m), "missing", 4)
+    shape = BH._bool_shape(_HFSS(m), "gnd")
+    assert shape == {"faces": 4, "edges": 4, "area": None}, shape
+    assert BH._bool_shape(_HFSS(m), "missing") is None
 
 
 def test_unite_verification_detects_surviving_tools():

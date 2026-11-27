@@ -1071,12 +1071,30 @@ def _all_object_names(hfss):
         return []
 
 
-def _face_count(hfss, name):
-    """对象面数；对象不存在或 API 不支持时返回 None（布尔验证用旁证）。"""
+def _bool_shape(hfss, name):
+    """布尔前的形状指纹：面数、边数、面积；读不到的项为 None。
+
+    2D sheet 挖孔后面数仍是 1（一个面带内环），所以面数不能单独当判据；
+    面积和边数才会变。对象不存在时返回 None。
+    """
     try:
-        return len(hfss.modeler[name].faces)
+        obj = hfss.modeler[name]
     except Exception:                                   # noqa: BLE001
         return None
+    out: dict[str, float | int | None] = {"faces": None, "edges": None, "area": None}
+    try:
+        out["faces"] = len(obj.faces)
+    except Exception:                                   # noqa: BLE001
+        pass
+    try:
+        out["edges"] = len(obj.edges)
+    except Exception:                                   # noqa: BLE001
+        pass
+    try:
+        out["area"] = sum(float(f.area) for f in obj.faces)
+    except Exception:                                   # noqa: BLE001
+        pass
+    return out
 
 
 def _unite_leftovers(united_tools, alive):
@@ -1084,17 +1102,31 @@ def _unite_leftovers(united_tools, alive):
     return [t for t in united_tools if t in alive]
 
 
-def _subtract_failure(hfss, gnd, faces_before):
+def _subtract_failure(before, after):
     """subtract 之后的地面校验；返回错误文本，正常返回 None。
 
-    布尔成功不能从"没抛异常"推断：地必须还在，面数必须有变化。
+    布尔成功不能从"没抛异常"推断。优先比面积，其次边数，最后面数；
+    三项都读不到时不做臆断。
     """
-    if gnd not in _all_object_names(hfss):
-        return f"ground {gnd} 消失"
-    faces_after = _face_count(hfss, gnd)
-    if (faces_before is not None and faces_after is not None
-            and faces_after == faces_before):
-        return f"地面数未变 ({faces_before}->{faces_after})，布尔可能未生效"
+    if after is None:
+        return "ground 消失或无法读取"
+    if before is None:
+        return None
+    if before["area"] is not None and after["area"] is not None:
+        if not after["area"] < before["area"] * (1 - 1e-12):
+            return (f"地面积未减小 ({before['area']:.6g}->{after['area']:.6g})，"
+                    "布尔可能未生效")
+        return None
+    if before["edges"] is not None and after["edges"] is not None:
+        if after["edges"] == before["edges"]:
+            return (f"地面/边数未变 (edges {before['edges']}->{after['edges']})，"
+                    "布尔可能未生效")
+        return None
+    if before["faces"] is not None and after["faces"] is not None:
+        if after["faces"] == before["faces"]:
+            return (f"地面数未变 ({before['faces']}->{after['faces']})，"
+                    "且读不到面积/边数，无法确认布尔生效")
+        return None
     return None
 
 
@@ -2552,14 +2584,14 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
             if not tools:
                 continue
             t = time.perf_counter()
-            faces_before = _face_count(hfss, gnd)
+            sig_before = _bool_shape(hfss, gnd)
             try:
                 hfss.modeler.subtract(gnd, tools, keep_originals=True)
             except Exception as exc:                        # noqa: BLE001
                 failures.append(f"subtract {chip}: {type(exc).__name__}: {exc}")
             else:
-                # 成功不能靠"没抛异常"推断：地还在、面数有变化才算布尔生效。
-                msg = _subtract_failure(hfss, gnd, faces_before)
+                # 成功不能靠"没抛异常"推断：地还在、面积或边数变了才算布尔生效。
+                msg = _subtract_failure(sig_before, _bool_shape(hfss, gnd))
                 if msg:
                     failures.append(f"subtract {chip}: {msg}")
             dt_sub = time.perf_counter() - t
