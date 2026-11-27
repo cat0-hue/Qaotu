@@ -65,7 +65,13 @@ python build_hfss.py --netlist sample_netlist.json --fresh --substrate --airbox 
 
 sample 是 5 个实例、19 张构造片、2 个端口；不带 `--bridges`、`--solve`、`--keep-etch`。它验证合同、构造、subtract、unite、端口和失败计数，不是几何验收。完整 10 单元、74 倒角、571 桥仍按下面的门禁和验收跑。
 
-离线门禁，改完先跑，每条都要 `RESULT: PASS`：
+离线门禁，改完先跑，每条都要 `RESULT: PASS`。并行跑整套：
+
+```bat
+.venv\Scripts\python.exe projects\Qaotu\src\tests\run_all.py --quick
+```
+
+逐个跑：
 
 ```bat
 .venv\Scripts\python.exe src\tests\test_netlist_contract.py
