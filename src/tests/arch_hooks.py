@@ -67,6 +67,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import hashlib
 import inspect
 import io
 import json
@@ -214,10 +215,74 @@ def assembled_design():
     return _ad()
 
 
+CACHE_DIR = OUT_DIR / "_verify" / "tests_cache"
+
+
+def _export_fingerprint() -> str:
+    """导出输入的指纹：spec/器件/装配/导出端的源码内容。
+
+    只覆盖 Qaotu 自己的源码，不含 ``tests/`` 与 ``out/``。上游
+    ``qiskit_metal`` 按项目规则不改，所以不参与哈希。
+    """
+    h = hashlib.sha256()
+    for p in sorted(QSIM8.rglob("*.py")):
+        rel = p.relative_to(QSIM8).as_posix()
+        if rel.startswith(("tests/", "out/")):
+            continue
+        h.update(rel.encode())
+        h.update(p.read_bytes())
+    # 测试夹具会影响装配参数，单独计入。
+    fixture = QSIM8 / "tests" / "netlist_fixtures.py"
+    if fixture.is_file():
+        h.update(fixture.read_bytes())
+    return h.hexdigest()[:16]
+
+
+def _cached_export(key: str, build):
+    """同一份源码指纹下复用导出结果；写盘失败或环境禁用时直接导出。"""
+    if os.environ.get("QAOTU_TEST_NO_CACHE"):
+        return build()
+    path = None
+    try:
+        path = CACHE_DIR / f"{key}_{_export_fingerprint()}.json"
+        if path.is_file():
+            return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:                                   # noqa: BLE001
+        path = None
+    data = build()
+    if path is not None:
+        try:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, path)
+            for old in CACHE_DIR.glob(f"{key}_*.json"):
+                if old != path:
+                    old.unlink(missing_ok=True)
+        except Exception:                               # noqa: BLE001
+            pass
+    return data
+
+
+def cached_export(name: str = "u10") -> dict:
+    """按 hook 名导出并缓存：u10 / sample / swapped。"""
+    from Qaotu.src.exporters import export_ir
+    fn = {
+        "u10": export_ir.export_u10_netlist,
+        "sample": export_ir.export_sample_netlist,
+        "swapped": export_ir.export_swapped_netlist,
+    }[name]
+    return _cached_export(name, lambda: fn(write=False))
+
+
 def export_netlist(design=None, **kwargs):
-    if design is None:
-        design = assembled_design()
-    return require_export_netlist()(design, **kwargs)
+    if design is not None:
+        return require_export_netlist()(design, **kwargs)
+    key = "assembled_" + hashlib.sha256(
+        repr(sorted(kwargs.items())).encode()).hexdigest()[:8]
+    # 装配本身也要 10 秒左右；缓存命中时连 design 都不建。
+    return _cached_export(
+        key, lambda: require_export_netlist()(assembled_design(), **kwargs))
 
 
 def require_plan_netlist():

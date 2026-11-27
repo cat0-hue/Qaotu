@@ -61,6 +61,12 @@ def _run(name: str) -> tuple[str, float, int, str]:
 
 
 def main(argv=None) -> int:
+    # 失败日志可能含 GBK 编不出的字符；父进程自己也要能打印。
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:                               # noqa: BLE001
+            pass
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--quick", action="store_true",
                     help="只跑 8 个快套件（合同/计划/回归/合并负片/守卫）")

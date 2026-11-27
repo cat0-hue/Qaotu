@@ -22,11 +22,7 @@ from shapely.geometry import Polygon
 from shapely.ops import unary_union
 
 from Qaotu.src.exporters import netlist as NL
-from Qaotu.src.exporters.export_ir import (
-    export_sample_netlist,
-    export_swapped_netlist,
-    export_u10_netlist,
-)
+from Qaotu.src.tests.arch_hooks import cached_export
 
 QSIM8 = Path(__file__).resolve().parents[1]
 BUILD_HFSS = QSIM8 / "out" / "build_hfss.py"
@@ -43,16 +39,11 @@ def load_build_hfss():
 
 BH = load_build_hfss()
 _CACHE: dict[str, dict] = {}
-_EXPORTERS = {
-    "u10": export_u10_netlist,
-    "sample": export_sample_netlist,
-    "swapped": export_swapped_netlist,
-}
 
 
 def _netlist(name: str) -> dict:
     if name not in _CACHE:
-        _CACHE[name] = _EXPORTERS[name](write=False)
+        _CACHE[name] = cached_export(name)
     return _CACHE[name]
 
 
@@ -252,7 +243,8 @@ def test_merged_etch_contract_rejects_broken_group():
 
 def test_merged_etch_absent_when_disabled():
     """merge_etches=False：v1 网表不带附加块，读端仍走原始路径。"""
-    data = _EXPORTERS["sample"](write=False, merge_etches=False)
+    from Qaotu.src.exporters.export_ir import export_sample_netlist
+    data = export_sample_netlist(write=False, merge_etches=False)
     assert "merged_etches" not in data
     assert NL.check_netlist_contract(data) == []
     use, merged, drop, _ = BH.merged_etch_plan(data)
