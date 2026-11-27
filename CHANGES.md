@@ -23,6 +23,8 @@
   `VARIABLES.md` 的哈希已更新。
 - 已知边界：`--raw-etch --keep-etch` 下复制出的负片名字不含 `_uN_`，
   `_merge_kept_etches` 可能并入 `etch_Q_chip`；默认合并负片路径不受影响。
+- 内网全量实测：total 511.8 → **409.8 s**，construct 84.0 → **44.2 s**（100 张，
+  复制 36 张，回退 0）；`failures=0`、74/74、571/571。
 
 ## 2026-11-27 subtract 形状校验改为可选
 
