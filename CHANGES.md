@@ -1,5 +1,14 @@
 # 变更说明
 
+## 2026-11-27 批量倒角与 unite 默认开启
+
+- 内网 sample 验证通过：`unite steps=5 calls=4 failed=0`、`fillet targets=17
+  calls=3 done=17 failed=0`、桥 158/158、`failures=0`，总 23.1 s（逐点/逐对时
+  26.8 s）。
+- 默认改为 `fillet_batch=6`、`unite_batch=True`；`--fillet-batch 1` 与
+  `--no-unite-batch` 可回到逐点/逐对。`--fillet-fast-table` 仍默认关闭。
+- 崩溃根因已排除批量本身（是 `_object_alive` 的 pyaedt 解析）。
+
 ## 2026-11-27 subtract 校验改 raw 查询
 
 - `_bool_shape` 不再用 `hfss.modeler[name]`（会触发 pyaedt 整模型解析，复杂

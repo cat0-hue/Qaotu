@@ -94,9 +94,9 @@ CONFIG = {
     "fillet": False,
     "fillet_after_unite": False,
     "fillet_um": 1.5,
-    "fillet_batch": 1,
+    "fillet_batch": 6,
     "fillet_fast_table": False,
-    "unite_batch": False,
+    "unite_batch": True,
     "fillet_probe": False,
     "color": True,
 }
@@ -2847,7 +2847,7 @@ def _pairwise_unite_batches(steps):
 
 
 def _unite_batch_plan(netlist: dict, steps, batch: bool):
-    """默认逐对；``--unite-batch`` 才按组/blank 合并连续对。"""
+    """默认按组/blank 合并连续对；``--no-unite-batch`` 回到逐对。"""
     return unite_batches(netlist) if batch else _pairwise_unite_batches(steps)
 
 
@@ -3069,7 +3069,7 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
             t_clean += time.perf_counter() - t
         _perf_record(timings, "subtract", t_sub, chips=len(chips))
         _perf_record(timings, "etch_cleanup", t_clean, kept=len(etch_keep))
-        # ---- 4) unite：默认逐对（ac4217d 语义），--unite-batch 才合并连续对 ----
+        # ---- 4) unite：默认批量（失败逐对回退）；--no-unite-batch 走逐对 ----
         t = time.perf_counter()
         batches = _unite_batch_plan(netlist, steps, bool(cfg.get("unite_batch")))
         unite_fail, united_tools, unite_calls = _apply_unite_batches(
@@ -3408,10 +3408,10 @@ def main(argv=None) -> int:
                     default=CONFIG["fillet_fast_table"],
                     help="用 GetVertexIDsFromObject + vertex_positions 批量读顶点表"
                          "（默认逐点 _vertex_table，便于二分定位端口崩溃）")
-    ap.add_argument("--unite-batch", action="store_true",
+    ap.add_argument("--unite-batch", action=argparse.BooleanOptionalAction,
                     default=CONFIG["unite_batch"],
-                    help="按 merge group / blank 合并连续 unite 对（默认逐对，"
-                         "与 ac4217d 一致）")
+                    help="按 merge group / blank 合并连续 unite 对；"
+                         "--no-unite-batch 回到逐对")
     ap.add_argument("--fillet-probe", action="store_true",
                     help="只打印每个倒角目标附近的候选顶点，不建倒角（用于定位选点）")
     ap.add_argument("--unite-all", action="store_true",

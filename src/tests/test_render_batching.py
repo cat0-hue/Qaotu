@@ -482,7 +482,7 @@ def test_fillet_default_batch_is_one():
 
 
 def test_fillet_batch_flag_reaches_cfg():
-    """CLI 开关写进 cfg；默认逐点 / 慢表 / 逐对 unite。"""
+    """CLI 开关写进 cfg；默认每批 6 / 慢表 / 批量 unite。"""
     import json
     seen = {}
     orig = BH.render_netlist
@@ -497,9 +497,9 @@ def test_fillet_batch_flag_reaches_cfg():
                         "--fillet-batch", "6"]) == 0
         assert seen["cfg"]["fillet_batch"] == 6, seen
         assert BH.main(["--netlist", str(SAMPLE), "--dry-run"]) == 0
-        assert seen["cfg"]["fillet_batch"] == 1, seen
+        assert seen["cfg"]["fillet_batch"] == 6, seen
         assert seen["cfg"]["fillet_fast_table"] is False, seen
-        assert seen["cfg"]["unite_batch"] is False, seen
+        assert seen["cfg"]["unite_batch"] is True, seen
         assert BH.main(["--netlist", str(SAMPLE), "--dry-run",
                         "--fillet-fast-table", "--unite-batch"]) == 0
         assert seen["cfg"]["fillet_fast_table"] is True, seen
