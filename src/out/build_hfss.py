@@ -1767,7 +1767,12 @@ def etch_nonmodel_and_mesh(hfss, names, mesh="10um"):
 
 
 def _set_solid_material(hfss, object_name: str, material_name: str) -> bool:
-    """给三维实体赋材料并回读验证；不把材料赋值成功仅凭日志推断。"""
+    """给三维实体赋材料，失败返回 False。
+
+    这里只写属性，不回读；需要验证时在调用处回读 ``material_name``。
+    注意 pyaedt 1.9 的 ``create_box`` 参数名是 ``material=``，不是 ``matname=``；
+    后者会落进 ``**kwargs`` 并被忽略，对象仍是 vacuum。
+    """
     try:
         obj = hfss.modeler[object_name]
         obj.material_name = material_name
@@ -1803,6 +1808,45 @@ def _boundary_module(hfss, attempts: int = BOUNDARY_MODULE_ATTEMPTS,
     raise RuntimeError(
         f"取不到 BoundarySetup：GetModule 连续 {n} 次失败 "
         f"({type(last).__name__}: {last})") from last
+
+# ---- 桥种子图元：raw oeditor 创建，失败逐调用退回 pyaedt ----
+#
+# pyaedt 1.9 的 create_rectangle / create_box 在 oeditor.Create* 之外还会：
+#   1) _create_object -> line_names -> oeditor.GetObjectsInGroup("Lines")
+#   2) Object3d.id -> oeditor.GetObjectIDByName
+# 每颗种子 3 个图元就是 6 次与几何无关的往返。raw 直接调 oeditor，参数与
+# pyaedt builder 逐项相同：字符串单位原样透传，属性记录复用
+# _object_attributes，所以几何、命名、材料记录都不变。返回的对象名可直接
+# 交给 DuplicateAlongLine 和删除。任一调用失败只退回该次调用的 pyaedt。
+
+
+def _raw_create_rectangle(modeler, origin, sizes, name, material=None):
+    arg_1 = ["NAME:RectangleParameters", "IsCovered:=", True,
+             "XStart:=", origin[0], "YStart:=", origin[1], "ZStart:=", origin[2],
+             "Width:=", sizes[0], "Height:=", sizes[1], "WhichAxis:=", "Z"]
+    return modeler.oeditor.CreateRectangle(arg_1, _object_attributes(name, material))
+
+
+def _raw_create_box(modeler, origin, sizes, name, material):
+    arg_1 = ["NAME:BoxParameters",
+             "XPosition:=", origin[0], "YPosition:=", origin[1], "ZPosition:=", origin[2],
+             "XSize:=", sizes[0], "YSize:=", sizes[1], "ZSize:=", sizes[2]]
+    return modeler.oeditor.CreateBox(arg_1, _object_attributes(name, material))
+
+
+def _read_solid_material(modeler, name: str) -> str:
+    """回读实体材料名；raw 一次 GetPropertyValue，读不到再退回 pyaedt 句柄。"""
+    try:
+        value = modeler.oeditor.GetPropertyValue(
+            "Geometry3DAttributeTab", name, "Material")
+        if value:
+            return str(value).strip().strip('"').lower()
+    except Exception:                                   # noqa: BLE001
+        pass
+    try:
+        return str(modeler[name].material_name).strip().strip('"').lower()
+    except Exception:                                   # noqa: BLE001
+        return ""
 
 
 def _assign_pec_sheets(hfss, names, boundary_name="Metal_PEC") -> bool:
@@ -1855,9 +1899,47 @@ def build_bridges(hfss, data, cfg, failures=None):
     # 子阶段计时：只打印 [perf] bridges.<sub> 行，不并进 render_netlist 的
     # timings 表——聚合 bridges 已覆盖这一段，重复计入会让分项百分比失真。
     sub_t: dict[str, float] = {}
+    sub_n: dict[str, int] = {}
 
     def _add_sub(name: str, seconds: float) -> None:
         sub_t[name] = sub_t.get(name, 0.0) + seconds
+
+    def _add_n(name: str, n: int = 1) -> None:
+        sub_n[name] = sub_n.get(name, 0) + n
+
+    raw_create = (hasattr(hfss.modeler.oeditor, "CreateRectangle")
+                  and hasattr(hfss.modeler.oeditor, "CreateBox"))
+
+    def _make_rectangle(origin, sizes, name):
+        if raw_create:
+            try:
+                made = _raw_create_rectangle(hfss.modeler, origin, sizes, name)
+                if isinstance(made, str) and made:
+                    return made
+                raise RuntimeError(f"raw CreateRectangle 返回 {made!r}")
+            except Exception as exc:                    # noqa: BLE001
+                print(f"[bridge] raw CreateRectangle 失败 {type(exc).__name__}: {exc}；"
+                      "本次调用退回 pyaedt")
+        obj = hfss.modeler.create_rectangle(
+            orientation="XY", origin=origin, sizes=sizes, name=name)
+        if obj is False or obj is None:
+            raise RuntimeError(f"pyaedt create_rectangle 返回 {obj!r}")
+        return getattr(obj, "name", obj)
+
+    def _make_box(origin, sizes, name, material):
+        if raw_create:
+            try:
+                made = _raw_create_box(hfss.modeler, origin, sizes, name, material)
+                if isinstance(made, str) and made:
+                    return made
+                raise RuntimeError(f"raw CreateBox 返回 {made!r}")
+            except Exception as exc:                    # noqa: BLE001
+                print(f"[bridge] raw CreateBox 失败 {type(exc).__name__}: {exc}；"
+                      "本次调用退回 pyaedt")
+        obj = hfss.modeler.create_box(origin, sizes, name=name, material=material)
+        if obj is False or obj is None:
+            raise RuntimeError(f"pyaedt create_box 返回 {obj!r}")
+        return getattr(obj, "name", obj)
 
     # 模板条目（replicate）从未在网表路径生成；保留分支只会是一条死路径。
     # 遇到旧网表就显式报错，不静默少建桥。
@@ -1872,26 +1954,44 @@ def build_bridges(hfss, data, cfg, failures=None):
             return 0
     items = all_items
     def _one_bridge(b, base):
-        """建一座桥：1 张顶板 + 2 个桥墩。返回对象列表。"""
+        """建一座桥：1 张顶板 + 2 个桥墩。返回对象名列表。
+
+        材料在建体属性记录里一次写入（pec），不再额外调
+        ``_set_solid_material`` 写第二遍。建完只回读一个桥墩：两个桥墩走同一
+        创建路径、同一材料，回读一个即可代表；读回不是 pec 就让本颗种子
+        失败（删掉半成品、记 failure、抛错），不静默留错材料。
+        """
         a, bb, c, d, h = b["a"], b["b"], b["c"], b["d"], b["h"]
         z = b.get("z_um", 0.0)
-        outs = []
-        plate = hfss.modeler.create_rectangle(
-            orientation="XY",
-            origin=[f"{b['xc'] - a / 2}um", f"{b['yc'] - bb / 2}um", f"{z + h}um"],
-            sizes=[f"{a}um", f"{bb}um"], name=f"{base}_plate")
+        t = time.perf_counter()
+        plate = _make_rectangle(
+            [f"{b['xc'] - a / 2}um", f"{b['yc'] - bb / 2}um", f"{z + h}um"],
+            [f"{a}um", f"{bb}um"], f"{base}_plate")
+        _add_sub("seed.create", time.perf_counter() - t)
+        _add_n("seed.create")
         # 颜色由渲染入口统一处理，这里少 3 次 RPC/桥。
-        # 材料已由属性记录写入（pec）
-        outs.append(plate)
+        posts = []
         for k, sgn in enumerate((-1, +1)):
             y0 = b["yc"] + sgn * (b["s"] / 2 + c / 2) - c / 2
-            post = hfss.modeler.create_box(
+            t = time.perf_counter()
+            post = _make_box(
                 [f"{b['xc'] - d / 2}um", f"{y0}um", f"{z}um"],
-                [f"{d}um", f"{c}um", f"{h}um"], name=f"{base}_post{k}",
-                matname="pec")
-            # 桥墩是 3D Solid：赋 PEC 材料，而不是对整个实体误用 Sheet 边界接口。
-            _set_solid_material(hfss, post.name, "pec")
-            outs.append(post)
+                [f"{d}um", f"{c}um", f"{h}um"], f"{base}_post{k}", "pec")
+            _add_sub("seed.create", time.perf_counter() - t)
+            _add_n("seed.create")
+            # 桥墩是 3D Solid：材料已由创建属性记录写入（pec）。
+            posts.append(post)
+        outs = [plate, *posts]
+        t = time.perf_counter()
+        got = _read_solid_material(hfss.modeler, posts[0])
+        _add_sub("seed.material", time.perf_counter() - t)
+        _add_n("seed.material")
+        if got != "pec":
+            msg = f"bridge {base}: 回读材料 {got!r} != 'pec'"
+            print(f"[bridge] FAILED {msg}", flush=True)
+            failures.append(msg)
+            _delete_quietly(hfss.modeler, outs)
+            raise RuntimeError(msg)
         return outs
 
     segs = {}
@@ -1989,9 +2089,10 @@ def build_bridges(hfss, data, cfg, failures=None):
         failures.append(f"bridges selfcheck: {type(exc).__name__}: {exc}")
     finally:
         _add_sub("selfcheck", time.perf_counter() - t)
-    for _name in ("seed", "duplicate", "pec", "selfcheck"):
+    for _name in ("seed", "seed.create", "seed.material", "duplicate", "pec", "selfcheck"):
         if _name in sub_t:
-            print(f"[perf] bridges.{_name:<12} {sub_t[_name]:8.1f}s", flush=True)
+            _tail = f"  n={sub_n[_name]}" if _name in sub_n else ""
+            print(f"[perf] bridges.{_name:<12} {sub_t[_name]:8.1f}s{_tail}", flush=True)
     print(f"[bridge] 共 {built} 座桥，种子 {len(seeds)} 段")
     return built
 

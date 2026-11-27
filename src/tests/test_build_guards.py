@@ -10,7 +10,9 @@
 """
 from __future__ import annotations
 
+import contextlib
 import fnmatch
+import io
 import json
 from pathlib import Path
 
@@ -53,9 +55,9 @@ class _Modeler:
     def create_rectangle(self, orientation=None, origin=None, sizes=None, name=None):
         return self._add(name)
 
-    def create_box(self, pos, sizes, name=None, matname=None):
+    def create_box(self, origin, sizes, name=None, material=None):
         obj = self._add(name)
-        obj.material_name = matname
+        obj.material_name = material
         return obj
 
     def create_polyline(self, pts, close_surface=False, cover_surface=False, name=None):
@@ -117,6 +119,146 @@ class _LiarModeler(_Modeler):
 
     def duplicate_along_line(self, names, vector, clones=0, duplicate_assignment=True):
         return ["AB_phantom"]
+
+
+# ---------------- 桥墩材料：创建时一次赋值 + 一次回读 ----------------
+
+class _MatObj:
+    """记录材料写入/回读次数、创建参数；``readback`` 可覆盖回读值。"""
+
+    def __init__(self, name, material=None, origin=None, sizes=None):
+        self.name = name
+        self._material = material
+        self.material_sets = 1 if material is not None else 0   # create_* 时写一次
+        self.material_reads = 0
+        self.readback = None
+        self.origin = list(origin) if origin is not None else None
+        self.sizes = list(sizes) if sizes is not None else None
+
+    @property
+    def material_name(self):
+        self.material_reads += 1
+        return self.readback if self.readback is not None else self._material
+
+    @material_name.setter
+    def material_name(self, value):
+        self.material_sets += 1
+        self._material = value
+
+
+class _MatOEditor:
+    def __init__(self, modeler):
+        self.modeler = modeler
+
+    def GetMatchedObjectName(self, pattern):
+        return [n for n in self.modeler.objs if fnmatch.fnmatch(n, pattern)]
+
+
+class _MatModeler:
+    """pyaedt 路径：create_*(material=) 在创建时写材料；额外 setter 即重复赋值。"""
+
+    def __init__(self):
+        self.objs: dict[str, _MatObj] = {}
+        self.oeditor = _MatOEditor(self)
+
+    def _add(self, name, material=None, origin=None, sizes=None):
+        obj = _MatObj(name, material, origin, sizes)
+        self.objs[name] = obj
+        return obj
+
+    def create_rectangle(self, orientation=None, origin=None, sizes=None, name=None):
+        return self._add(name, None, origin, sizes)
+
+    def create_box(self, origin, sizes, name=None, material=None):
+        return self._add(name, material, origin, sizes)
+
+    def duplicate_along_line(self, names, vector, clones=0, duplicate_assignment=True):
+        return False                    # 单座 run 不走到这里
+
+    def delete(self, names):
+        if isinstance(names, str):
+            names = [names]
+        for n in names:
+            self.objs.pop(n, None)
+
+    def __getitem__(self, name):
+        return self.objs[name]
+
+
+def _attr_value(args, key):
+    """属性记录是扁平 [key, value, ...] 列表；取 key 后的值。"""
+    try:
+        return args[args.index(key) + 1]
+    except (ValueError, IndexError):
+        return None
+
+
+class _RawOEditor:
+    """raw oeditor.CreateRectangle/CreateBox；记录参数与调用次数。"""
+
+    def __init__(self, modeler):
+        self.modeler = modeler
+        self.calls = []
+        self.fail = set()
+        self.readback = {}
+
+    def GetMatchedObjectName(self, pattern):
+        return [n for n in self.modeler.objs if fnmatch.fnmatch(n, pattern)]
+
+    def GetPropertyValue(self, tab, name, prop):
+        self.calls.append(("GetPropertyValue", name, prop))
+        if name in self.readback:
+            return self.readback[name]
+        return self.modeler.objs[name].material_name
+
+    def _create(self, kind, arg1, arg2, origin_keys, size_keys):
+        self.calls.append((kind, arg1, arg2))
+        if kind in self.fail:
+            raise RuntimeError(f"injected raw {kind} failure")
+        name = _attr_value(arg2, "Name:=")
+        mat = _attr_value(arg2, "MaterialValue:=")
+        mat = mat.strip('"') if isinstance(mat, str) else mat
+        origin = [_attr_value(arg1, k) for k in origin_keys]
+        sizes = [_attr_value(arg1, k) for k in size_keys]
+        self.modeler._add(name, mat, origin, sizes)
+        return name
+
+    def CreateRectangle(self, arg1, arg2):
+        return self._create("CreateRectangle", arg1, arg2,
+                            ("XStart:=", "YStart:=", "ZStart:="),
+                            ("Width:=", "Height:="))
+
+    def CreateBox(self, arg1, arg2):
+        return self._create("CreateBox", arg1, arg2,
+                            ("XPosition:=", "YPosition:=", "ZPosition:="),
+                            ("XSize:=", "YSize:=", "ZSize:="))
+
+
+class _RawModeler(_MatModeler):
+    """pyaedt 路径可回退；raw 成功时不应调用它们。"""
+
+    def __init__(self):
+        super().__init__()
+        self.raw = _RawOEditor(self)
+        self.oeditor = self.raw
+        self.pyaedt_creates = []
+
+    def create_rectangle(self, orientation=None, origin=None, sizes=None, name=None):
+        self.pyaedt_creates.append(("rect", name))
+        return super().create_rectangle(orientation=orientation, origin=origin,
+                                        sizes=sizes, name=name)
+
+    def create_box(self, origin, sizes, name=None, material=None):
+        self.pyaedt_creates.append(("box", name))
+        return super().create_box(origin, sizes, name=name, material=material)
+
+
+def _run_bridges(modeler, bridges):
+    failures = []
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        built = BH.build_bridges(_HFSS(modeler), {"bridges": bridges}, {}, failures)
+    return built, failures, out.getvalue()
 
 
 def _square(x0=0.0, y0=0.0, s=1.0):
@@ -215,6 +357,115 @@ def test_bridge_replicate_is_rejected_explicitly():
     built = BH.build_bridges(_HFSS(_NoCloneModeler()), {"bridges": [item]}, {}, failures)
     assert built == 0
     assert any("replicate" in f for f in failures), failures
+
+
+# ---------------- 4b) 桥墩材料：只赋一次、回读失败可见 ----------------
+
+def test_bridge_post_material_assigned_once_and_read_once():
+    """create_box 已写材料：不再重复赋值；每颗种子只回读一次。"""
+    m = _MatModeler()
+    built, failures, out = _run_bridges(m, [_bridge(0, "a")])
+    assert built == 1, built
+    assert failures == [], failures
+    post0 = m.objs["AB_bus_pf_post0"]
+    post1 = m.objs["AB_bus_pf_post1"]
+    # 每个桥墩在创建时只写一次材料，没有 _set_solid_material 的第二次写。
+    assert post0.material_sets == 1, post0.material_sets
+    assert post1.material_sets == 1, post1.material_sets
+    # 每颗种子只回读第一个桥墩一次；第二个不读。
+    assert post0.material_reads == 1, post0.material_reads
+    assert post1.material_reads == 0, post1.material_reads
+    create = next(l for l in out.splitlines() if "bridges.seed.create" in l)
+    material = next(l for l in out.splitlines() if "bridges.seed.material" in l)
+    assert "n=3" in create, create       # 1 rectangle + 2 box
+    assert "n=1" in material, material   # 每颗种子一次回读
+
+
+def test_bridge_material_mismatch_fails_loudly_and_removes_partial_seed():
+    """回读不是 pec：记 failure、打印 FAILED、删掉半成品、built 不计。"""
+    m = _MatModeler()
+    orig = m.create_box
+
+    def bad_create_box(origin, sizes, name=None, material=None):
+        obj = orig(origin, sizes, name=name, material=material)
+        if name.endswith("_post0"):
+            obj.readback = "vacuum"
+        return obj
+
+    m.create_box = bad_create_box
+    built, failures, out = _run_bridges(m, [_bridge(0, "a")])
+    assert built == 0, built
+    assert any("材料" in f and "pec" in f for f in failures), failures
+    assert "FAILED" in out, out
+    # 半成品连同顶板一起删掉，模型不留孤儿对象。
+    assert m.objs == {}, m.objs
+
+
+def test_material_failure_does_not_break_other_segments():
+    """一段材料坏：该段不建，其他段照建，自检仍按实际片数核对。"""
+    m = _MatModeler()
+    orig = m.create_box
+
+    def bad_create_box(origin, sizes, name=None, material=None):
+        obj = orig(origin, sizes, name=name, material=material)
+        if name == "AB_bus_pf_post0":
+            obj.readback = "vacuum"
+        return obj
+
+    m.create_box = bad_create_box
+    bridges = [_bridge(0, "a"), dict(_bridge(0, "b"), segment="other")]
+    built, failures, out = _run_bridges(m, bridges)
+    assert built == 1, built
+    assert sorted(n for n in m.objs if n.endswith("_plate")) == ["AB_other_plate"]
+    assert any("材料" in f for f in failures), failures
+    assert "[bridge] 自检：桥面 1 片（期望 1）" in out, out
+
+
+def test_bridge_uses_raw_create_without_pyaedt_wrapper():
+    """raw 可用时每颗种子只调 3 次 Create*，几何/命名与 pyaedt 路径逐项相同。"""
+    m = _RawModeler()
+    built, failures, out = _run_bridges(m, [_bridge(0, "a")])
+    assert built == 1, built
+    assert failures == [], failures
+    assert m.pyaedt_creates == [], m.pyaedt_creates
+    kinds = [c[0] for c in m.raw.calls]
+    assert kinds.count("CreateRectangle") == 1, kinds
+    assert kinds.count("CreateBox") == 2, kinds
+    assert kinds.count("GetPropertyValue") == 1, kinds
+    create = next(l for l in out.splitlines() if "bridges.seed.create" in l)
+    material = next(l for l in out.splitlines() if "bridges.seed.material" in l)
+    assert "n=3" in create, create
+    assert "n=1" in material, material
+    # 与 pyaedt 路径同一输入：位置、尺寸、名字完全一致。
+    ref = _MatModeler()
+    _run_bridges(ref, [_bridge(0, "a")])
+    for name in ("AB_bus_pf_plate", "AB_bus_pf_post0", "AB_bus_pf_post1"):
+        assert m.objs[name].origin == ref.objs[name].origin, name
+        assert m.objs[name].sizes == ref.objs[name].sizes, name
+
+
+def test_bridge_raw_failure_falls_back_per_call():
+    """raw CreateBox 失败只影响该次调用：顶板仍 raw，桥墩逐次退回 pyaedt。"""
+    m = _RawModeler()
+    m.raw.fail.add("CreateBox")
+    built, failures, _ = _run_bridges(m, [_bridge(0, "a")])
+    assert built == 1, built
+    assert failures == [], failures
+    assert [c for c in m.pyaedt_creates if c[0] == "rect"] == [], m.pyaedt_creates
+    assert [c for c in m.pyaedt_creates if c[0] == "box"] == [
+        ("box", "AB_bus_pf_post0"), ("box", "AB_bus_pf_post1")], m.pyaedt_creates
+    assert m.objs["AB_bus_pf_post0"].material_sets == 1
+
+
+def test_bridge_raw_material_mismatch_fails_loudly_and_removes_seed():
+    """raw 回读不是 pec：记 failure、打印 FAILED、删光半成品、built 不计。"""
+    m = _RawModeler()
+    m.raw.readback["AB_bus_pf_post0"] = "vacuum"
+    built, failures, out = _run_bridges(m, [_bridge(0, "a")])
+    assert built == 0, built
+    assert any("材料" in f and "pec" in f for f in failures), failures
+    assert "FAILED" in out, out
+    assert m.objs == {}, m.objs
 
 
 # ---------------- 5) subtract / unite 验证 ----------------
