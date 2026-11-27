@@ -1,5 +1,16 @@
 # 变更说明
 
+## 2026-11-27 倒角批量默认关闭（内网回归）
+
+- 内网全量在 P8b 版本上于端口阶段崩：`GetModule("BoundarySetup")` 抛
+  `GrpcApiError`。现场只有多顶点批量倒角、没有单点版本复现，默认批大小改回
+  1（逐点），批量路径保留为 `--fillet-batch N`（cfg `fillet_batch`）。
+- 顶点 id 与坐标的批量配对改为首/中/末三点探针，任一不符就退回逐点读表。
+- `GetModule("BoundarySetup")` 抽成 `_boundary_module()`，3 次短重试；PEC 与
+  端口都走它，最终失败带上下文抛出，不吞。
+- `test_render_batching.py` 扩到 19 项（默认逐点、显式批量、配对污染回退、
+  重试成功/失败）。
+
 ## 2026-11-27 倒角与 unite 批量化（P8b）
 
 - unite：按 merge group 把同 blank 的连续对合成一次 `modeler.unite`。u10 的

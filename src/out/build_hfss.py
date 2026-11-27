@@ -94,6 +94,7 @@ CONFIG = {
     "fillet": False,
     "fillet_after_unite": False,
     "fillet_um": 1.5,
+    "fillet_batch": 1,
     "fillet_probe": False,
     "color": True,
 }
@@ -781,25 +782,31 @@ def _fresh_position(obj, vid):
 
 
 def _pair_ids_positions(obj, ids, pos):
-    """id 列与坐标列配对；用一个锚点探测 id 是否相对坐标倒序。
+    """id 列与坐标列配对；核对首/中/末 3 个 id 的实时坐标后才采用。
 
-    探测失败（两边都不符、或都符但顶点多于一个）返回 None，由调用方退回
-    逐顶点 ``_vertex_table``。
+    先按正序与倒序两种假设各核对一次；任一探针的实时坐标缺失或与坐标列
+    不符就判定该假设失败。两种假设都不成立返回 None，由调用方退回逐顶点
+    ``_vertex_table``（不再相信 bulk 读取的顺序）。
     """
     def dist(a, b):
         return math.hypot(a[0] - b[0], a[1] - b[1])
 
-    if len(ids) == 1:
+    n = len(ids)
+    if n == 1:
         return [(ids[0], [float(c) for c in pos[0]])]
-    anchor = _fresh_position(obj, ids[0])
-    if anchor is None:
-        return None
     tol_probe = 1e-3                 # 坐标 4 位小数，恰好等于某一端
-    forward = dist(anchor, pos[0])
-    reverse = dist(anchor, pos[-1])
-    if forward <= tol_probe and reverse > tol_probe:
+    probes = sorted({0, n // 2, n - 1})
+
+    def matches(seq):
+        for k in probes:
+            fp = _fresh_position(obj, seq[k])
+            if fp is None or dist(fp, pos[k]) > tol_probe:
+                return False
+        return True
+
+    if matches(ids):
         seq = ids
-    elif reverse <= tol_probe and forward > tol_probe:
+    elif matches(ids[::-1]):
         seq = ids[::-1]
     else:
         return None
@@ -810,7 +817,7 @@ def _vertex_table_fast(obj):
     """一次取全部顶点 id 与坐标；探测 id 顺序失败则退回逐顶点 ``_vertex_table``。
 
     ``obj.vertex_positions`` 不倒序，``GetVertexIDsFromObject`` 在旧版本上可能
-    倒序；锚点探测把两种都接住。批量失败不回退几何，只回退读法。
+    倒序；首/中/末三点探测把两种都接住。批量失败不回退几何，只回退读法。
     """
     name = getattr(obj, "name", None)
     try:
@@ -907,19 +914,32 @@ def _fillet_single(obj, obj_name, entry, radius_um, tol_um):
     return (1 if ok else 0), (0 if ok else 1), n_stale, 1
 
 
-FILLET_BATCH_SIZE = 6           # 每批 4–8 个目标；默认 6
+# 默认逐点：多顶点 fillet 在内网 AEDT 2024.2 / pyaedt 1.9 GUI 会话上崩溃
+# （随后 GetModule("BoundarySetup") 也失败）。代码路径保留，验证后再改默认。
+FILLET_BATCH_SIZE = 1
 
 
 def _apply_fillet_plan(obj, obj_name, plan, radius_um, tol_um, batch_size):
     """按批倒角；批内任一 id stale 就整表重读重选，批量失败退回逐点。
 
-    返回 ``(done, failed, stale, calls)``。
+    ``batch_size=1``（默认）时每个目标直接走 ``_fillet_single``，即旧的逐点
+    路径，调用数严格等于目标数（失败的也不会重复尝试）。返回
+    ``(done, failed, stale, calls)``。
     """
     done = failed = n_stale = n_calls = 0
     i = 0
     replanned = False
     while i < len(plan):
         wave = plan[i:i + batch_size]
+        if len(wave) == 1:
+            d1, f1, s1, c1 = _fillet_single(obj, obj_name, wave[0], radius_um, tol_um)
+            done += d1
+            failed += f1
+            n_stale += s1
+            n_calls += c1
+            i += 1
+            replanned = False
+            continue
         stale_entry = None
         for e in wave:
             vid, p = e[1], e[2]
@@ -982,11 +1002,14 @@ def fillet_after_unite(hfss, obj_name: str, targets, radius_um: float = 1.5,
     """unite 之后，对地面上指定特征角的顶点倒角。
 
     用 AEDT 的顶点倒角 API：``Object3d.fillet(vertices=[...], radius=...)``
-    （2D sheet 只能用 vertices）。按 4–8 个目标一批调用；批量失败退回逐点。
+    （2D sheet 只能用 vertices）。``batch_size`` 由 ``--fillet-batch`` 控制，
+    **默认 1（逐点）**：多顶点批在内网 AEDT 2024.2 / pyaedt 1.9 GUI 会话上
+    崩溃过，验证后再调大。批量调用失败仍退回逐点。
 
     顶点选择：
       1. 顶点表用一次批量读取（``GetVertexIDsFromObject`` +
-         ``vertex_positions``，锚点探测倒序），探测失败退回逐顶点 ``_vertex_table``；
+         ``vertex_positions``，首/中/末三点探测倒序），探测失败退回逐顶点
+         ``_vertex_table``；
       2. 只接受距目标 ≤ tol 且夹角 < 170° 的真尖角；
       3. 每批倒之前核对批内每个 id 的实时坐标，不符就整表重读重选；
       4. 批量失败时逐点重试，保留原有的 stale 重读与夹角核对语义。
@@ -1731,6 +1754,34 @@ def _set_solid_material(hfss, object_name: str, material_name: str) -> bool:
         return False
 
 
+BOUNDARY_MODULE_ATTEMPTS = 3
+BOUNDARY_MODULE_DELAY_S = 0.5
+
+
+def _boundary_module(hfss, attempts: int = BOUNDARY_MODULE_ATTEMPTS,
+                     delay_s: float = BOUNDARY_MODULE_DELAY_S):
+    """取 ``oDesign.GetModule("BoundarySetup")``，短间隔重试后仍失败就抛错。
+
+    gRPC 会话在前一个 API 失败后会进入“GetVariables 级联”，GetModule 跟着
+    失败；这里重试几次，把瞬时的会话抖动吃掉。最终失败必须带上下文抛出，
+    不能吞掉——吞掉只会让后面的端口/求解以更难读的方式失败。
+    """
+    last = None
+    n = max(1, int(attempts))
+    for k in range(n):
+        try:
+            return hfss.odesign.GetModule("BoundarySetup")
+        except Exception as exc:                        # noqa: BLE001
+            last = exc
+            if k + 1 < n:
+                print(f"[boundary] GetModule 第 {k + 1}/{n} 次失败 "
+                      f"({type(exc).__name__})，{delay_s:g}s 后重试", flush=True)
+                time.sleep(delay_s)
+    raise RuntimeError(
+        f"取不到 BoundarySetup：GetModule 连续 {n} 次失败 "
+        f"({type(last).__name__}: {last})") from last
+
+
 def _assign_pec_sheets(hfss, names, boundary_name="Metal_PEC") -> bool:
     """对 Sheet 赋 Perfect E：**优先 raw 一次调用**（传名字），再退回 pyaedt。
 
@@ -1743,8 +1794,10 @@ def _assign_pec_sheets(hfss, names, boundary_name="Metal_PEC") -> bool:
         print(f"[PEC] {boundary_name}: 没有可赋值的存活 Sheet")
         return False
     print(f"[PEC] {boundary_name}: {len(names)} 张 -> raw AssignPerfectE ...", flush=True)
+    # 取 BoundarySetup 的失败不能吞：重试后仍失败就带上下文抛出。
+    boundary = _boundary_module(hfss)
     try:
-        hfss.odesign.GetModule("BoundarySetup").AssignPerfectE(
+        boundary.AssignPerfectE(
             ["NAME:" + boundary_name, "Objects:=", names, "InfGroundPlane:=", False])
         print(f"[PEC] {boundary_name}: {len(names)} 张（raw 完成）")
         return True
@@ -2909,6 +2962,7 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         if fillet:
             radius = float(((netlist.get("splice") or {}).get("fillet") or {})
                            .get("radius_um", 1.5))
+            batch_size = max(1, int(cfg.get("fillet_batch", FILLET_BATCH_SIZE)))
             for gname_key, tl in targets.items():
                 obj = name_of.get(gname_key, gname_key)
                 if obj not in alive:
@@ -2917,7 +2971,8 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                     continue
                 stats = {}
                 d, f = fillet_after_unite(hfss, obj, [t["xy"] for t in tl],
-                                          radius_um=radius, stats=stats)
+                                          radius_um=radius, batch_size=batch_size,
+                                          stats=stats)
                 f_done += d
                 f_fail += f
                 f_calls += int(stats.get("calls") or 0)
@@ -2937,8 +2992,7 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         t = time.perf_counter()
         made_ports = []
         if with_ports and ports:
-            made_ports = add_ports({"ports": ports}, hfss, hfss.odesign.GetModule("BoundarySetup"),
-                                   cfg)
+            made_ports = add_ports({"ports": ports}, hfss, _boundary_module(hfss), cfg)
             if len(made_ports) != len(ports):
                 failures.append(f"ports {len(made_ports)}/{len(ports)}")
         _perf_record(timings, "ports", time.perf_counter() - t, made=len(made_ports))
@@ -3217,6 +3271,9 @@ def main(argv=None) -> int:
                     help="建模后对地平面顶点倒角（2D 用 vertices）")
     ap.add_argument("--fillet-um", type=float, default=1.5,
                     help="unite 后顶点倒角半径 µm，默认 1.5（上限 2.5=缝宽/2）")
+    ap.add_argument("--fillet-batch", type=int, default=CONFIG["fillet_batch"],
+                    help="每次 fillet 调用处理的顶点数；默认 1（逐点）。"
+                         "多顶点批在内网 AEDT 2024.2/pyaedt 1.9 上崩溃，验证后再调大")
     ap.add_argument("--fillet-probe", action="store_true",
                     help="只打印每个倒角目标附近的候选顶点，不建倒角（用于定位选点）")
     ap.add_argument("--unite-all", action="store_true",
@@ -3293,7 +3350,8 @@ def _main_netlist(args) -> int:
     if args.check:
         return 0
     if args.dry_run:
-        render_netlist(data, cfg={"raw_etch": args.raw_etch},
+        render_netlist(data, cfg={"raw_etch": args.raw_etch,
+                                  "fillet_batch": args.fillet_batch},
                        with_ports=bool(args.ports), with_bridges=bool(args.bridges),
                        with_substrate=args.substrate, with_airbox=args.airbox,
                        fillet=not args.no_fillet)
@@ -3310,7 +3368,7 @@ def _main_netlist(args) -> int:
                non_graphical=bool(args.non_graphical), connect=True, release=False,
                reuse_project=bool(args.reuse_project), solve=bool(args.solve), eigen_min_ghz=args.eigen_min_ghz,
                eigen_modes=args.eigen_modes, eigen_passes=args.eigen_passes,
-               eigen_delta=args.eigen_delta)
+               eigen_delta=args.eigen_delta, fillet_batch=args.fillet_batch)
     if args.solve:
         cfg["solution_type"] = "Eigenmode"
     _own_desktop_cfg(cfg)

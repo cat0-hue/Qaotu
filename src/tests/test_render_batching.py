@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import fnmatch
 import math
+from pathlib import Path
 
 from Qaotu.src.tests.arch_hooks import load_build_hfss, run_as_script
 
 BH = load_build_hfss()
+SAMPLE = Path(__file__).resolve().parents[1] / "out" / "sample_netlist.json"
 
 STUBS = ["stub1", "stub2", "stub3", "stub4"]
 RES = ["u0_res", "u1_res", "u2_res"]
@@ -288,16 +290,23 @@ class _E:
 
 
 class _Editor:
-    def __init__(self, sheet, ids_reversed=False, with_ids=True):
+    def __init__(self, sheet, ids_reversed=False, with_ids=True,
+                 poison_middle=False):
         self._s = sheet
         self._ids_reversed = ids_reversed
         self._with_ids = with_ids
+        self._poison_middle = poison_middle
         if with_ids:
             self.GetVertexIDsFromObject = self._get_ids  # noqa: N815
 
     def _get_ids(self, name):
         ids = self._s.id_order()
-        return ids[::-1] if self._ids_reversed else ids
+        if self._ids_reversed:
+            ids = ids[::-1]
+        if self._poison_middle:
+            # 首项刻意对上、其余倒序：旧版只看锚点会误判为正序。
+            ids = [ids[0]] + ids[:0:-1]
+        return ids
 
     def GetVertexPosition(self, vid):  # noqa: N802
         p = self._s._pos.get(vid)
@@ -315,7 +324,7 @@ class _Sheet:
     """一张地 sheet。fillet 支持多顶点；stable / renumber 两种 id 变化。"""
 
     def __init__(self, pts, blendable=None, reverse_ids=True, id_mode="stable",
-                 ids_reversed=False, with_ids=True):
+                 ids_reversed=False, with_ids=True, poison_middle=False):
         self.name = "ground"
         self._pos = {1000 + i: tuple(p) for i, p in enumerate(pts)}
         self._ring = list(self._pos)
@@ -326,7 +335,8 @@ class _Sheet:
         self.fillet_calls: list[list[int]] = []
         self.batch_fail = False
         self.raise_batch = False
-        self._primitives = _Prims(_Editor(self, ids_reversed, with_ids))
+        self._primitives = _Prims(_Editor(self, ids_reversed, with_ids,
+                                          poison_middle))
 
     def id_order(self):
         return list(self._ring)
@@ -417,6 +427,42 @@ def test_fillet_batches_reduce_calls():
     assert stats["calls"] == 2, stats
 
 
+def test_fillet_default_batch_is_one():
+    """默认逐点：调用数 = 目标数，每批 1 个。"""
+    pts, targets = _corner_targets()
+    sheet = _Sheet(pts)
+    stats = {}
+    done, failed = BH.fillet_after_unite(
+        _modeler_with(sheet), "ground", targets, radius_um=1.5, stats=stats)
+    assert done == len(targets) and failed == 0, (done, failed)
+    assert len(sheet.fillet_calls) == len(targets), sheet.fillet_calls
+    assert all(len(c) == 1 for c in sheet.fillet_calls), sheet.fillet_calls
+    assert stats["batch_size"] == 1 and stats["calls"] == len(targets), stats
+
+
+def test_fillet_batch_flag_reaches_cfg():
+    """CLI --fillet-batch 写进 cfg；缺省是 1。"""
+    import json
+    seen = {}
+    orig = BH.render_netlist
+
+    def fake(data, cfg=None, **kw):
+        seen["cfg"] = dict(cfg or {})
+        return {}
+
+    BH.render_netlist = fake
+    try:
+        assert BH.main(["--netlist", str(SAMPLE), "--dry-run",
+                        "--fillet-batch", "6"]) == 0
+        assert seen["cfg"]["fillet_batch"] == 6, seen
+        assert BH.main(["--netlist", str(SAMPLE), "--dry-run"]) == 0
+        assert seen["cfg"]["fillet_batch"] == 1, seen
+    finally:
+        BH.render_netlist = orig
+    # 顺带确认样例网表确实存在且可读，避免上面的门禁被空文件骗过。
+    assert json.loads(SAMPLE.read_text(encoding="utf-8"))["format"] == "qaotu-netlist"
+
+
 # ---------------- 5) 倒角批量失败逐点回退 ----------------
 
 def test_fillet_batch_failure_falls_back_to_single():
@@ -473,6 +519,75 @@ def test_vertex_table_falls_back_when_bulk_ids_missing():
     got = {vid: p for vid, p in table}
     want = {vid: [*p, 0.0] for vid, p in sheet._pos.items()}
     assert got == want, (got, want)
+
+
+def test_vertex_table_rejects_poisoned_bulk_order():
+    """首项对、中/末错：只看锚点会误配，三点核对必须退回逐顶点表。"""
+    pts, _ = _corner_targets()
+    sheet = _Sheet(pts, poison_middle=True)
+    table = BH._vertex_table_fast(sheet)
+    got = {vid: p for vid, p in table}
+    want = {vid: [*p, 0.0] for vid, p in sheet._pos.items()}
+    assert got == want, (got, want)
+
+
+# ---------------- 8) BoundarySetup 重试 ----------------
+
+class _OdesignRetry:
+    def __init__(self, fails, sentinel):
+        self.fails = fails
+        self.calls = 0
+        self.sentinel = sentinel
+
+    def GetModule(self, name):
+        self.calls += 1
+        if self.calls <= self.fails:
+            raise RuntimeError("grpc GetModule boom")
+        return self.sentinel
+
+
+class _HfssRetry:
+    def __init__(self, odesign):
+        self.odesign = odesign
+
+
+def test_boundary_module_retries_then_succeeds():
+    sentinel = object()
+    od = _OdesignRetry(fails=2, sentinel=sentinel)
+    got = BH._boundary_module(_HfssRetry(od), attempts=3, delay_s=0)
+    assert got is sentinel
+    assert od.calls == 3, od.calls
+
+
+class _Boundary:
+    def __init__(self):
+        self.calls = []
+
+    def AssignPerfectE(self, args):
+        self.calls.append(args)
+
+
+def test_pec_uses_boundary_retry():
+    """_assign_pec_sheets 走 _boundary_module：前两次失败也能赋上 PEC。"""
+    boundary = _Boundary()
+    od = _OdesignRetry(fails=2, sentinel=boundary)
+    hfss = _hfss(_BatchModeler(["gnd"]))
+    hfss.odesign = od
+    assert BH._assign_pec_sheets(hfss, ["gnd"], boundary_name="Metal_PEC") is True
+    assert od.calls == 3, od.calls
+    assert len(boundary.calls) == 1, boundary.calls
+
+
+def test_boundary_module_raises_after_retries():
+    od = _OdesignRetry(fails=5, sentinel=object())
+    try:
+        BH._boundary_module(_HfssRetry(od), attempts=3, delay_s=0)
+    except RuntimeError as exc:
+        assert "BoundarySetup" in str(exc), exc
+        assert "3" in str(exc), exc
+    else:
+        raise AssertionError("GetModule 连续失败必须抛错，不能吞")
+    assert od.calls == 3, od.calls
 
 
 if __name__ == "__main__":
