@@ -1,5 +1,17 @@
 # 变更说明
 
+## 2026-11-27 渲染端正确性守卫（C1）
+
+- 颜色：`cfg["color"]` 在渲染入口写入 `_COLOR_ON`；`--no-color` 不再是死开关。
+- 桥：`DuplicateAlongLine` 返回空/失败时逐个回退；自检以实际 `AB_*_plate*` 片数为准，
+  与乐观累加数不一致时记 `failures` 并把计数改成实际值。
+- 桥模板：网表路径从未生成 `replicate` 条目；遇到时显式报“未实现”，不再静默少桥。
+- `subtract`：地对象必须存活且面数有变化，否则记 `failures`。
+- `unite`：工具对象必须消失，否则记 `failures`。
+- PF：`check_netlist` 要求 `purcell_filter` 实例；内部取 PF 抛 `ValueError`，不再 `StopIteration`。
+- `add_sheet`：任一孔建不出或孔减法失败时删除整张面并返回 `None`，不留孤儿孔/实心孔。
+- 新增 `tests/test_build_guards.py`（9 项），本地全绿。
+
 ## 2026-11-27 合并负片（P1）
 
 - 网表新增附加块 `merged_etches`：把 `local_contours` 的 subtract 轮廓负片按芯片/单元分组，

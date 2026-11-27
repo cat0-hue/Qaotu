@@ -207,6 +207,9 @@ def check_netlist(data: dict) -> list[str]:
         errs.append("missing ports")
     if "bridges" not in data:
         errs.append("missing bridges")
+    kinds = {i.get("kind") for i in data.get("instances") or []}
+    if "purcell_filter" not in kinds:
+        errs.append("missing purcell_filter instance")
     if "fillet_targets" in data:
         errs.append("absolute fillet_targets must not be the contract")
     for name, info in (data.get("chips") or {}).items():
@@ -585,17 +588,41 @@ def add_sheet(modeler, name: str, rings: list, z_um: float):
     for i, ring in enumerate(rings[1:]):
         ring_pts = ring[:-1] if ring and ring[0] == ring[-1] else ring
         hobj = _make_ring(ring_pts, f"{name}_h{i}")
-        if hobj:
-            holes.append(hobj.name)
+        if not hobj:
+            # 少一个孔就是错几何：整张面不要，也不留未赋 PEC 的孤儿孔。
+            print(f"[warn] hole {i} failed: {name} -> sheet dropped")
+            _delete_quietly(modeler, holes + [made])
+            return None
+        holes.append(hobj.name)
     if holes:
+        ok = False
         try:
             modeler.subtract(made, holes, keep_originals=False)
+            ok = True
         except TypeError:
-            modeler.subtract(made, holes)
+            try:
+                modeler.subtract(made, holes)
+                ok = True
+            except Exception as exc:  # noqa: BLE001
+                print(f"[warn] batched hole subtract failed ({type(exc).__name__}): {name}")
         except Exception as exc:  # noqa: BLE001
             print(f"[warn] batched hole subtract failed ({type(exc).__name__}): {name}")
-            # 失败时保留孔对象供人工排查，不静默删除。
+        if not ok:
+            # 孔没减成，面就带着实心孔；删掉整张面并让调用方记 failure。
+            _delete_quietly(modeler, holes + [made])
+            return None
     return made
+
+
+def _delete_quietly(modeler, names) -> None:
+    """尽力删除一组对象；对象已被布尔消耗或不存在时忽略。"""
+    names = [n for n in names if n]
+    if not names:
+        return
+    try:
+        modeler.delete(names)
+    except Exception:                                   # noqa: BLE001
+        pass
 
 
 
@@ -1044,6 +1071,33 @@ def _all_object_names(hfss):
         return []
 
 
+def _face_count(hfss, name):
+    """对象面数；对象不存在或 API 不支持时返回 None（布尔验证用旁证）。"""
+    try:
+        return len(hfss.modeler[name].faces)
+    except Exception:                                   # noqa: BLE001
+        return None
+
+
+def _unite_leftovers(united_tools, alive):
+    """unite 之后仍存活的工具对象名；非空说明布尔没生效。"""
+    return [t for t in united_tools if t in alive]
+
+
+def _subtract_failure(hfss, gnd, faces_before):
+    """subtract 之后的地面校验；返回错误文本，正常返回 None。
+
+    布尔成功不能从"没抛异常"推断：地必须还在，面数必须有变化。
+    """
+    if gnd not in _all_object_names(hfss):
+        return f"ground {gnd} 消失"
+    faces_after = _face_count(hfss, gnd)
+    if (faces_before is not None and faces_after is not None
+            and faces_after == faces_before):
+        return f"地面数未变 ({faces_before}->{faces_after})，布尔可能未生效"
+    return None
+
+
 
 # 各类对象的颜色（R,G,B）和透明度
 _COLOR_ON = False      # 由 cfg['color'] 在渲染入口设置
@@ -1427,17 +1481,22 @@ def _assign_pec_sheets(hfss, names, boundary_name="Metal_PEC") -> bool:
         return False
 
 
-def build_bridges(hfss, data, cfg):
+def build_bridges(hfss, data, cfg, failures=None):
     """空气桥：种子 + 整段复制 + 批量 PEC（照参考实现的做法）。
 
     每座桥 = 1 张顶板 sheet（z=h）+ 2 个桥墩 box（z=0→h）。
     每段只建 1 座，再 DuplicateAlongLine 复制 n-1 份（带边界继承），
     最后一次性给所有 AB_* 赋 PEC —— 272 座桥只需十余次 AEDT 调用。
+
+    自检以实际 `AB_*_plate*` 片数为准，不用乐观累加数；不一致进
+    ``failures``（传入时）。
     """
     all_items = data.get("bridges") or []
     if not all_items:
         print("[bridge] JSON 里没有桥，跳过")
         return 0
+    if failures is None:
+        failures = []
     # 子阶段计时：只打印 [perf] bridges.<sub> 行，不并进 render_netlist 的
     # timings 表——聚合 bridges 已覆盖这一段，重复计入会让分项百分比失真。
     sub_t: dict[str, float] = {}
@@ -1445,9 +1504,18 @@ def build_bridges(hfss, data, cfg):
     def _add_sub(name: str, seconds: float) -> None:
         sub_t[name] = sub_t.get(name, 0.0) + seconds
 
-    # 带 replicate 的是"谐振器模板"：只建 u0 这一套，再整组按 pitch 复制。
+    # 模板条目（replicate）从未在网表路径生成；保留分支只会是一条死路径。
+    # 遇到旧网表就显式报错，不静默少建桥。
     reps = [b for b in all_items if b.get("replicate")]
-    items = [b for b in all_items if not b.get("replicate")]
+    if reps:
+        msg = (f"bridge replicate/template 未实现：{len(reps)} 条模板条目被跳过；"
+               "网表应给 exact 逐座桥")
+        print(f"[bridge] {msg}")
+        failures.append(msg)
+        all_items = [b for b in all_items if not b.get("replicate")]
+        if not all_items:
+            return 0
+    items = all_items
     def _one_bridge(b, base):
         """建一座桥：1 张顶板 + 2 个桥墩。返回对象列表。"""
         a, bb, c, d, h = b["a"], b["b"], b["c"], b["d"], b["h"]
@@ -1520,9 +1588,11 @@ def build_bridges(hfss, data, cfg):
                 # 要 3 座必须传 clones=3；传 2 只会得到 2 座。
                 # duplicate_assignment=False：桥上还没有边界/网格赋值，
                 # 让 AEDT 逐份复制赋值记录是几百次多余 RPC，桥阶段会慢一个量级。
-                hfss.modeler.duplicate_along_line(
+                made = hfss.modeler.duplicate_along_line(
                     names, [f"{dx:.6f}um", "0um", "0um"],
                     clones=len(run), duplicate_assignment=False)
+                if not made:
+                    raise RuntimeError("DuplicateAlongLine 返回空")
                 built += len(run) - 1
                 print(f"[bridge] {seg:<14} g{gi} {len(run):4d} 座"
                       f"（新增 {len(run) - 1} 份，间距 {dx:.1f} µm）")
@@ -1536,43 +1606,6 @@ def build_bridges(hfss, data, cfg):
                         pass
             finally:
                 _add_sub("duplicate", time.perf_counter() - t)
-
-    # ---- 谐振器模板：只建 u0 这一套，再整组按 pitch 复制到其他单元 ----
-    if reps:
-        t_tpl = time.perf_counter()
-        r0 = reps[0]["replicate"]
-        dx = float(r0.get("dx_um", 0.0))
-        clones = int(r0.get("clones", 0))
-        names = []
-        for j, b in enumerate(reps):
-            try:
-                names += _one_bridge(b, f"AB_rep_{j}")
-                built += 1
-            except Exception as exc:                    # noqa: BLE001
-                print(f"[bridge] 模板 {j} 失败 {type(exc).__name__}: {exc}")
-        if names:
-            seeds.append(("res_replica", reps, names))
-        if names and clones > 0 and dx > 0:
-            try:
-                # 同上：clones 是总数（含 u0 原始那一套），要 units 套就传 units
-                hfss.modeler.duplicate_along_line(
-                    names, [f"{dx:.6f}um", "0um", "0um"],
-                    clones=clones + 1, duplicate_assignment=False)
-                built += len(reps) * clones
-                print(f"[bridge] 谐振器模板 {len(reps)} 座 ×{clones + 1} 份 "
-                      f"-> {len(reps) * (clones + 1)} 座（一次复制）")
-            except Exception as exc:                    # noqa: BLE001
-                print(f"[bridge] 模板复制失败 {type(exc).__name__}，逐个复制")
-                for i in range(1, clones + 1):
-                    for j, b in enumerate(reps):
-                        bb = dict(b)
-                        bb["xc"] = b["xc"] + i * dx
-                        try:
-                            _one_bridge(bb, f"AB_rep_{j}_{i}")
-                            built += 1
-                        except Exception:               # noqa: BLE001
-                            pass
-        _add_sub("template", time.perf_counter() - t_tpl)
 
     # ---- 桥面是二维 Sheet：施加 Perfect E 边界；桥墩是三维 Solid：上面已赋 pec 材料 ----
     t = time.perf_counter()
@@ -1589,13 +1622,19 @@ def build_bridges(hfss, data, cfg):
     # 不再对全部 500+ 个桥墩逐个赋值+回读（那是 1000+ 次 gRPC，纯浪费）。
     t = time.perf_counter()
     try:
-        _plates = list(hfss.modeler.oeditor.GetMatchedObjectName("AB_*_plate*"))
+        _plates = [n for n in hfss.modeler.oeditor.GetMatchedObjectName("AB_*_plate*")
+                   if n.startswith("AB_")]
         print(f"[bridge] 自检：桥面 {len(_plates)} 片（期望 {built}）")
-    except Exception:                                   # noqa: BLE001
-        pass
+        if len(_plates) != built:
+            # 实际片数是唯一真相；乐观累加数不能盖过它。
+            failures.append(f"bridges selfcheck: 桥面 {len(_plates)} != built {built}")
+            built = len(_plates)
+    except Exception as exc:                            # noqa: BLE001
+        print(f"[bridge] 自检失败 {type(exc).__name__}: {exc}")
+        failures.append(f"bridges selfcheck: {type(exc).__name__}: {exc}")
     finally:
         _add_sub("selfcheck", time.perf_counter() - t)
-    for _name in ("seed", "duplicate", "template", "pec", "selfcheck"):
+    for _name in ("seed", "duplicate", "pec", "selfcheck"):
         if _name in sub_t:
             print(f"[perf] bridges.{_name:<12} {sub_t[_name]:8.1f}s", flush=True)
     print(f"[bridge] 共 {built} 座桥，种子 {len(seeds)} 段")
@@ -2145,6 +2184,14 @@ def sheet_global_rings(sheet: dict, sagitta_um: float = NETLIST_ARC_SAGITTA_UM):
 
 # ---------------- 特征类倒角目标（由参数算，不读烤熟坐标） ----------------
 
+def _purcell_filter(netlist: dict) -> dict:
+    """唯一的 PF 实例；缺失是网表合同错误，不抛 StopIteration。"""
+    for i in netlist.get("instances") or []:
+        if i.get("kind") == "purcell_filter":
+            return i
+    raise ValueError("netlist contract: 缺 purcell_filter 实例")
+
+
 def feature_fillet_targets(netlist: dict):
     """按 splice.fillet.classes 由参数算出每个特征角的全局坐标。
 
@@ -2156,7 +2203,7 @@ def feature_fillet_targets(netlist: dict):
     classes = {c["class"] for c in ((splice.get("fillet") or {}).get("classes")
                                     or splice.get("fillet_feature_classes") or [])}
     inst = {i["name"]: i for i in netlist.get("instances") or []}
-    pf = next(i for i in inst.values() if i.get("kind") == "purcell_filter")
+    pf = _purcell_filter(netlist)
     out = {}
 
     def add(chip, cls, owner, xy):
@@ -2230,7 +2277,7 @@ def feature_fillet_targets(netlist: dict):
 
 def netlist_ports(netlist: dict):
     """按 PF 参数与端口公式算端口 sheet + 积分线（全局坐标）。"""
-    pf = next(i for i in netlist["instances"] if i.get("kind") == "purcell_filter")
+    pf = _purcell_filter(netlist)
     ang, ox, oy = _inst_frame(pf)
     chips = netlist.get("chips") or {}
     lb, le = float(pf["L_bus_um"]), float(pf["L_ext_um"])
@@ -2388,6 +2435,9 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
     if errs:
         raise ValueError("netlist contract failed: " + "; ".join(errs))
     cfg = dict(CONFIG, **(cfg or {}))
+    # 颜色开关是模块级状态：每次渲染入口按本次 cfg 重置，--no-color 才真正生效。
+    global _COLOR_ON
+    _COLOR_ON = bool(cfg.get("color", True))
     # 计时从构造计划开始：之前的 t_all 在 construct_sheets 之后才起，
     # 纯 Python 的计划阶段（构造片/倒角目标/端口/桥/成对 unite/渲染计划）
     # 整段时间都不在 [perf] 表里。现在统一归入 plan 阶段。
@@ -2502,10 +2552,16 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
             if not tools:
                 continue
             t = time.perf_counter()
+            faces_before = _face_count(hfss, gnd)
             try:
                 hfss.modeler.subtract(gnd, tools, keep_originals=True)
             except Exception as exc:                        # noqa: BLE001
                 failures.append(f"subtract {chip}: {type(exc).__name__}: {exc}")
+            else:
+                # 成功不能靠"没抛异常"推断：地还在、面数有变化才算布尔生效。
+                msg = _subtract_failure(hfss, gnd, faces_before)
+                if msg:
+                    failures.append(f"subtract {chip}: {msg}")
             dt_sub = time.perf_counter() - t
             t_sub += dt_sub
             print(f"[perf] subtract chip={chip} {dt_sub:.1f}s "
@@ -2527,6 +2583,7 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         # ---- 4) unite：按 merge_groups 成对 ----
         t = time.perf_counter()
         unite_fail = 0
+        united_tools = []
         for blank, tool in steps:
             a, b = name_of.get(blank), name_of.get(tool)
             if not a or not b:
@@ -2542,7 +2599,14 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                 unite_fail += 1
                 continue
             name_of[tool] = a
+            united_tools.append(b)
         alive = set(_all_object_names(hfss))
+        # 真正的成功判据是工具对象消失，不是返回值：
+        # 返回 True 但两个对象还在，说明 unite 没生效。
+        leftovers = _unite_leftovers(united_tools, alive)
+        if leftovers:
+            unite_fail += len(leftovers)
+            failures.append(f"unite: 工具对象未消失 {leftovers[:3]}")
         unite_ok = unite_fail == 0
         _perf_record(timings, "unite", time.perf_counter() - t,
                      steps=len(steps), failed=unite_fail)
@@ -2586,7 +2650,7 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         t = time.perf_counter()
         built = 0
         if with_bridges and bridges:
-            built = build_bridges(hfss, {"bridges": bridges}, cfg)
+            built = build_bridges(hfss, {"bridges": bridges}, cfg, failures)
         bridges_ok = (built == len(bridges)) if with_bridges else None
         _perf_record(timings, "bridges", time.perf_counter() - t,
                      built=built, expected=len(bridges))
