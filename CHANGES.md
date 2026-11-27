@@ -1,5 +1,15 @@
 # 变更说明
 
+## 2026-11-27 桥种子减少 AEDT 往返
+
+- 桥种子图元改用 raw `oeditor.CreateRectangle` / `CreateBox`，逐一调用失败时
+  回退 pyaedt；几何参数、命名和 `_object_attributes` 与 pyaedt builder 相同。
+- 桥墩材料在创建属性记录里写一次，不再在 `create_box` 之后二次赋值；每颗
+  种子回读一次，读回不是 `pec` 时打印 FAILED、删除半成品、记 failure。
+- 新增 `[perf] bridges.seed.create` / `bridges.seed.material` 子计时与调用数。
+- 默认路径未变：桥数、对象数、执行顺序不变；raw 路径未在实机验证，靠逐调用
+  回退兜底。
+
 ## 2026-11-27 unite 批量与快表改为显式开启
 
 - 崩溃根因：`_object_alive` 用 `hfss.modeler[name]` 探测，触发 pyaedt 整模型
