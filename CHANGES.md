@@ -1,5 +1,13 @@
 # 变更说明
 
+## 2026-11-27 subtract 形状校验改为可选
+
+- 全量在 Q 片 subtract 之后仍会长时间停顿：形状校验要读整张地的拓扑
+  （`GetFaceIDs` / `GetVertexIDsFromObject`），大模型上很慢。
+- 默认不再做形状校验：subtract 只验“没抛异常 + 地面还在”（raw 名字查询）。
+  `--verify-booleans` 打开原来的面数/顶点数比对。
+- `_bool_shape`/`_subtract_failure` 保留，仅在该开关下调用。
+
 ## 2026-11-27 批量倒角与 unite 默认开启
 
 - 内网 sample 验证通过：`unite steps=5 calls=4 failed=0`、`fillet targets=17

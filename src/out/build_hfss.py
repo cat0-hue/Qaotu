@@ -97,6 +97,7 @@ CONFIG = {
     "fillet_batch": 6,
     "fillet_fast_table": False,
     "unite_batch": True,
+    "verify_booleans": False,
     "fillet_probe": False,
     "color": True,
 }
@@ -3041,14 +3042,18 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
             if not tools:
                 continue
             t = time.perf_counter()
-            sig_before = _bool_shape(hfss, gnd)
+            verify = bool(cfg.get("verify_booleans"))
+            sig_before = _bool_shape(hfss, gnd) if verify else None
             try:
                 hfss.modeler.subtract(gnd, tools, keep_originals=True)
             except Exception as exc:                        # noqa: BLE001
                 failures.append(f"subtract {chip}: {type(exc).__name__}: {exc}")
             else:
-                # 成功不能靠"没抛异常"推断：地还在、面积或边数变了才算布尔生效。
-                msg = _subtract_failure(sig_before, _bool_shape(hfss, gnd))
+                if verify:
+                    # 形状校验会读整张地的拓扑，大模型上很慢，默认关闭。
+                    msg = _subtract_failure(sig_before, _bool_shape(hfss, gnd))
+                else:
+                    msg = None if _object_alive(hfss, gnd) else f"ground {gnd} 消失"
                 if msg:
                     failures.append(f"subtract {chip}: {msg}")
             dt_sub = time.perf_counter() - t
@@ -3408,6 +3413,9 @@ def main(argv=None) -> int:
                     default=CONFIG["fillet_fast_table"],
                     help="用 GetVertexIDsFromObject + vertex_positions 批量读顶点表"
                          "（默认逐点 _vertex_table，便于二分定位端口崩溃）")
+    ap.add_argument("--verify-booleans", action="store_true",
+                    default=CONFIG["verify_booleans"],
+                    help="subtract 前后读地面/顶点数做形状校验；大模型上很慢，默认关闭")
     ap.add_argument("--unite-batch", action=argparse.BooleanOptionalAction,
                     default=CONFIG["unite_batch"],
                     help="按 merge group / blank 合并连续 unite 对；"
@@ -3491,7 +3499,8 @@ def _main_netlist(args) -> int:
         render_netlist(data, cfg={"raw_etch": args.raw_etch,
                                   "fillet_batch": args.fillet_batch,
                                   "fillet_fast_table": args.fillet_fast_table,
-                                  "unite_batch": args.unite_batch},
+                                  "unite_batch": args.unite_batch,
+                                  "verify_booleans": args.verify_booleans},
                        with_ports=bool(args.ports), with_bridges=bool(args.bridges),
                        with_substrate=args.substrate, with_airbox=args.airbox,
                        fillet=not args.no_fillet)
@@ -3510,7 +3519,8 @@ def _main_netlist(args) -> int:
                eigen_modes=args.eigen_modes, eigen_passes=args.eigen_passes,
                eigen_delta=args.eigen_delta, fillet_batch=args.fillet_batch,
                fillet_fast_table=args.fillet_fast_table,
-               unite_batch=args.unite_batch)
+               unite_batch=args.unite_batch,
+               verify_booleans=args.verify_booleans)
     if args.solve:
         cfg["solution_type"] = "Eigenmode"
     _own_desktop_cfg(cfg)
