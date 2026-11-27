@@ -16,6 +16,10 @@
 - 默认改为 `fillet_batch=6`、`unite_batch=True`；`--fillet-batch 1` 与
   `--no-unite-batch` 可回到逐点/逐对。`--fillet-fast-table` 仍默认关闭。
 - 崩溃根因已排除批量本身（是 `_object_alive` 的 pyaedt 解析）。
+- 全量实测（u10，2026-11-27）：**511.8 s**（上一版 777.5，原始 1108.7）。
+  bridges 203.8（seed 124.6、duplicate 76.9）、subtract 114.6、construct 84.0、
+  fillet 37.8（13 次调用，74/74）、unite 15.3（4 次调用，25 对）、
+  `failures=0`、桥 571/571。
 
 ## 2026-11-27 subtract 校验改 raw 查询
 
