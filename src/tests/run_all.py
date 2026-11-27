@@ -35,6 +35,7 @@ QUICK = [
     "test_regressions",
     "test_merged_etch",
     "test_build_guards",
+    "test_render_batching",
 ]
 SLOW = [
     "test_step2_gaps",

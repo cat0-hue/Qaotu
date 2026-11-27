@@ -779,35 +779,72 @@ def _fresh_position(obj, vid):
         return None
     return None
 
-def fillet_after_unite(hfss, obj_name: str, targets, radius_um: float = 1.5,
-                       tol_um: float = FILLET_PICK_TOL_UM):
-    """unite 之后，对地面上指定特征角的顶点逐个倒角。
 
-    用 AEDT 的顶点倒角 API：``Object3d.fillet(vertices=[id], radius=...)``
-    （2D sheet 只能用 vertices）。
+def _pair_ids_positions(obj, ids, pos):
+    """id 列与坐标列配对；用一个锚点探测 id 是否相对坐标倒序。
 
-    顶点选择：
-      1. id 与坐标按 ``_vertex_table`` 一一配对（不再按下标 zip）；
-      2. 只接受距目标 ≤ tol 的真尖角（夹角 < 170°），取最近者；
-      3. 每倒完一个，重新列一次顶点 id（倒角会删旧顶点、生成新顶点），
-         已知 id 沿用缓存坐标，新 id 才查坐标；倒之前再核对一次所选 id
-         的实时坐标，不符就整表重读。
+    探测失败（两边都不符、或都符但顶点多于一个）返回 None，由调用方退回
+    逐顶点 ``_vertex_table``。
     """
+    def dist(a, b):
+        return math.hypot(a[0] - b[0], a[1] - b[1])
+
+    if len(ids) == 1:
+        return [(ids[0], [float(c) for c in pos[0]])]
+    anchor = _fresh_position(obj, ids[0])
+    if anchor is None:
+        return None
+    tol_probe = 1e-3                 # 坐标 4 位小数，恰好等于某一端
+    forward = dist(anchor, pos[0])
+    reverse = dist(anchor, pos[-1])
+    if forward <= tol_probe and reverse > tol_probe:
+        seq = ids
+    elif reverse <= tol_probe and forward > tol_probe:
+        seq = ids[::-1]
+    else:
+        return None
+    return [(int(vid), [float(c) for c in p]) for vid, p in zip(seq, pos)]
+
+
+def _vertex_table_fast(obj):
+    """一次取全部顶点 id 与坐标；探测 id 顺序失败则退回逐顶点 ``_vertex_table``。
+
+    ``obj.vertex_positions`` 不倒序，``GetVertexIDsFromObject`` 在旧版本上可能
+    倒序；锚点探测把两种都接住。批量失败不回退几何，只回退读法。
+    """
+    name = getattr(obj, "name", None)
     try:
-        obj = hfss.modeler[obj_name]
-    except Exception:                                       # noqa: BLE001
-        print(f"[fillet] 找不到 {obj_name}")
-        return 0, len(targets)
-    try:
-        table = _vertex_table(obj)
-    except Exception as exc:                                # noqa: BLE001
-        print(f"[fillet] 读取 {obj_name} 顶点失败 ({type(exc).__name__})")
-        return 0, len(targets)
-    angles = _vertex_angles(obj, table)
-    # 先全部选点、核对夹角，再逐个倒；选点时用的是 unite 后、倒角前的拓扑
+        ed = obj._primitives.oeditor if hasattr(obj, "_primitives") else None
+    except Exception:                                   # noqa: BLE001
+        ed = None
+    getter = getattr(ed, "GetVertexIDsFromObject", None) if ed is not None else None
+    if getter is not None and name:
+        try:
+            ids = [int(v) for v in getter(name)]
+            pos = list(obj.vertex_positions)
+        except Exception:                               # noqa: BLE001
+            ids, pos = [], []
+        if ids and len(ids) == len(pos):
+            paired = _pair_ids_positions(obj, ids, pos)
+            if paired is not None:
+                return paired
+    return _vertex_table(obj)
+
+
+def _select_fillet_plan(obj, obj_name, table, targets, tol_um):
+    """为每个目标选顶点，返回 (plan, failed)。
+
+    夹角表整表算一次（保留日志里的夹角和真尖角检查），逐目标调
+    ``pick_fillet_vertex``。plan 项为 ``(target, vid, pos, dist, angle)``。
+    """
     plan = []
     failed = 0
     seen = set()
+    # 夹角表一次算完：日志要保留每个目标的夹角，真尖角检查也不能省。
+    angles = _vertex_angles(obj, table)
+    if not angles:
+        print(f"[fillet] WARN {obj_name}: 读不到边-顶点邻接，"
+              f"夹角未知，只按 {tol_um} µm 容差选点")
     for t in targets:
         got, why = pick_fillet_vertex(table, angles, t, tol_um)
         if got is None:
@@ -816,57 +853,168 @@ def fillet_after_unite(hfss, obj_name: str, targets, radius_um: float = 1.5,
             continue
         vid, p, d, a = got
         if vid in seen:
-            print(f"[fillet] {obj_name}: 目标 {tuple(t)} 与其他目标落在同一顶点 id={vid}，未倒")
+            print(f"[fillet] {obj_name}: 目标 {tuple(t)} 与其他目标落在同一顶点 "
+                  f"id={vid}，未倒")
             failed += 1
             continue
         seen.add(vid)
         plan.append((t, vid, p, d, a))
-    if not angles:
-        print(f"[fillet] WARN {obj_name}: 读不到边-顶点邻接，夹角未知，"
-              f"只按 {tol_um} µm 容差选点")
-    done = 0
+    return plan, failed
+
+
+def _fillet_log(obj_name, t, vid, p, d, a, ok):
+    a_txt = f"{a:.1f}°" if a is not None else "?"
+    print(f"[fillet] {obj_name} 目标 {tuple(t)} -> 顶点 id={vid}"
+          f"@({p[0]:.3f},{p[1]:.3f}) 夹角 {a_txt} "
+          f"距目标 {d:.3f} µm -> {'OK' if ok else 'FAILED'}")
+
+
+def _fillet_single(obj, obj_name, entry, radius_um, tol_um):
+    """逐点倒角（批量失败回退 / 批量后仍 stale 的路径）。
+
+    保留原有的 stale 语义：倒之前核对所选 id 的实时坐标，不符就整表重读、
+    重选该目标，再核对一次；仍不符则记失败。返回
+    ``(done, failed, stale, calls)``。
+    """
+    t, vid, p, d, a = entry
     n_stale = 0
-    for t, vid, p, d, a in plan:
-        # 前一次倒角可能删掉/改编号了 id：用实时坐标核对；不符就整表实时重读
-        fp = _fresh_position(obj, vid)
-        stale = fp is None or math.hypot(fp[0] - p[0], fp[1] - p[1]) > 1e-6
-        if stale:
-            n_stale += 1
-            old_vid = vid
-            # 不用任何缓存坐标：AEDT 可能把同一批 id 分给别的顶点
-            table = _vertex_table(obj)
-            angles2 = _vertex_angles(obj, table)
-            got, why = pick_fillet_vertex(table, angles2, t, tol_um)
-            if got is not None:
-                vid, p, d, a = got
-                fp2 = _fresh_position(obj, vid)
-                if fp2 is not None and math.hypot(fp2[0] - p[0], fp2[1] - p[1]) > 1e-6:
-                    got, why = None, f"重选 id={vid} 实时坐标 {fp2[:2]} 与表中 {p[:2]} 不符"
-            if got is None:
-                print(f"[fillet] stale id={old_vid} 目标 {tuple(t)} -> 重读后重选失败（{why}）")
-                failed += 1
-                continue
-            a_txt = f"{a:.1f}°" if a is not None else "?"
-            print(f"[fillet] stale id={old_vid} 目标 {tuple(t)} -> 重读后重选 id={vid}"
-                  f"@({p[0]:.3f},{p[1]:.3f}) 夹角 {a_txt} 距目标 {d:.3f} µm")
-        if a is None:
-            print(f"[fillet] WARN {obj_name} 目标 {tuple(t)} id={vid} 夹角未知（非两边顶点），按最近点处理")
-        try:
-            ok = obj.fillet(vertices=[vid], radius=f"{radius_um}um")
-        except Exception as exc:                        # noqa: BLE001
-            print(f"[fillet] {obj_name} 目标 {tuple(t)} id={vid} 异常 "
-                  f"{type(exc).__name__}")
-            failed += 1
-            continue
+    fp = _fresh_position(obj, vid)
+    if fp is None or math.hypot(fp[0] - p[0], fp[1] - p[1]) > 1e-6:
+        n_stale += 1
+        old_vid = vid
+        table = _vertex_table_fast(obj)
+        fresh_plan, _ = _select_fillet_plan(obj, obj_name, table, [t], tol_um)
+        if not fresh_plan:
+            print(f"[fillet] stale id={old_vid} 目标 {tuple(t)} -> 重读后重选失败")
+            return 0, 1, n_stale, 0
+        t, vid, p, d, a = fresh_plan[0]
+        fp2 = _fresh_position(obj, vid)
+        if fp2 is None or math.hypot(fp2[0] - p[0], fp2[1] - p[1]) > 1e-6:
+            where = "id 已不存在" if fp2 is None else f"实时坐标 {fp2[:2]}"
+            print(f"[fillet] stale id={old_vid} 目标 {tuple(t)} -> 重选 id={vid} "
+                  f"{where} 与表中 {p[:2]} 不符")
+            return 0, 1, n_stale, 0
         a_txt = f"{a:.1f}°" if a is not None else "?"
-        print(f"[fillet] {obj_name} 目标 {tuple(t)} -> 顶点 id={vid}"
-              f"@({p[0]:.3f},{p[1]:.3f}) 夹角 {a_txt} "
-              f"距目标 {d:.3f} µm -> {'OK' if ok else 'FAILED'}")
+        print(f"[fillet] stale id={old_vid} 目标 {tuple(t)} -> 重读后重选 id={vid}"
+              f"@({p[0]:.3f},{p[1]:.3f}) 夹角 {a_txt} 距目标 {d:.3f} µm")
+    try:
+        ok = bool(obj.fillet(vertices=[vid], radius=f"{radius_um}um"))
+    except Exception as exc:                            # noqa: BLE001
+        print(f"[fillet] {obj_name} 目标 {tuple(t)} id={vid} 异常 "
+              f"{type(exc).__name__}")
+        return 0, 1, n_stale, 1
+    _fillet_log(obj_name, t, vid, p, d, a, ok)
+    return (1 if ok else 0), (0 if ok else 1), n_stale, 1
+
+
+FILLET_BATCH_SIZE = 6           # 每批 4–8 个目标；默认 6
+
+
+def _apply_fillet_plan(obj, obj_name, plan, radius_um, tol_um, batch_size):
+    """按批倒角；批内任一 id stale 就整表重读重选，批量失败退回逐点。
+
+    返回 ``(done, failed, stale, calls)``。
+    """
+    done = failed = n_stale = n_calls = 0
+    i = 0
+    replanned = False
+    while i < len(plan):
+        wave = plan[i:i + batch_size]
+        stale_entry = None
+        for e in wave:
+            vid, p = e[1], e[2]
+            fp = _fresh_position(obj, vid)
+            if fp is None or math.hypot(fp[0] - p[0], fp[1] - p[1]) > 1e-6:
+                stale_entry = e
+                break
+        if stale_entry is not None:
+            n_stale += 1
+            if not replanned:
+                # 整表重读，重选本批及之后的所有目标。
+                table = _vertex_table_fast(obj)
+                new_plan, nf = _select_fillet_plan(
+                    obj, obj_name, table, [entry[0] for entry in plan[i:]], tol_um)
+                failed += nf
+                plan = plan[:i] + new_plan
+                replanned = True
+                continue
+            # 重读后仍 stale：本批退回逐点（逐点自带 stale 重读）。
+            for e in wave:
+                d1, f1, s1, c1 = _fillet_single(obj, obj_name, e, radius_um, tol_um)
+                done += d1
+                failed += f1
+                n_stale += s1
+                n_calls += c1
+            i += len(wave)
+            replanned = False
+            continue
+        ids = [e[1] for e in wave]
+        n_calls += 1
+        try:
+            ok = bool(obj.fillet(vertices=ids, radius=f"{radius_um}um"))
+            err = None
+        except Exception as exc:                        # noqa: BLE001
+            ok, err = False, type(exc).__name__
         if ok:
-            done += 1
-        else:
-            failed += 1
-    print(f"[fillet] {obj_name}: stale 重读 {n_stale} 次")
+            for e in wave:
+                _fillet_log(obj_name, e[0], e[1], e[2], e[3], e[4], True)
+            done += len(wave)
+            i += len(wave)
+            replanned = False
+            continue
+        # 批量失败：同一批退回逐点，不放弃整段倒角。
+        why = f"异常 {err}" if err else "未成功"
+        print(f"[fillet] {obj_name} 批量 {len(ids)} 个{why}，退回逐点")
+        for e in wave:
+            d1, f1, s1, c1 = _fillet_single(obj, obj_name, e, radius_um, tol_um)
+            done += d1
+            failed += f1
+            n_stale += s1
+            n_calls += c1
+        i += len(wave)
+        replanned = False
+    return done, failed, n_stale, n_calls
+
+
+def fillet_after_unite(hfss, obj_name: str, targets, radius_um: float = 1.5,
+                       tol_um: float = FILLET_PICK_TOL_UM,
+                       batch_size: int = FILLET_BATCH_SIZE, stats: dict | None = None):
+    """unite 之后，对地面上指定特征角的顶点倒角。
+
+    用 AEDT 的顶点倒角 API：``Object3d.fillet(vertices=[...], radius=...)``
+    （2D sheet 只能用 vertices）。按 4–8 个目标一批调用；批量失败退回逐点。
+
+    顶点选择：
+      1. 顶点表用一次批量读取（``GetVertexIDsFromObject`` +
+         ``vertex_positions``，锚点探测倒序），探测失败退回逐顶点 ``_vertex_table``；
+      2. 只接受距目标 ≤ tol 且夹角 < 170° 的真尖角；
+      3. 每批倒之前核对批内每个 id 的实时坐标，不符就整表重读重选；
+      4. 批量失败时逐点重试，保留原有的 stale 重读与夹角核对语义。
+
+    ``stats`` 非空时写入 ``calls`` / ``stale`` / ``batch_size``，供 ``[perf]``
+    行报告调用次数；返回值仍是 ``(done, failed)``。
+    """
+    try:
+        obj = hfss.modeler[obj_name]
+    except Exception:                                       # noqa: BLE001
+        print(f"[fillet] 找不到 {obj_name}")
+        return 0, len(targets)
+    try:
+        table = _vertex_table_fast(obj)
+    except Exception as exc:                                # noqa: BLE001
+        print(f"[fillet] 读取 {obj_name} 顶点失败 ({type(exc).__name__})")
+        return 0, len(targets)
+    if not table:
+        print(f"[fillet] 读取 {obj_name} 顶点失败（空表）")
+        return 0, len(targets)
+    plan, failed = _select_fillet_plan(obj, obj_name, table, targets, tol_um)
+    done, more_failed, n_stale, n_calls = _apply_fillet_plan(
+        obj, obj_name, plan, radius_um, tol_um, batch_size)
+    failed += more_failed
+    print(f"[fillet] {obj_name}: stale 重读 {n_stale} 次，fillet 调用 {n_calls} 次"
+          f"（每批 {batch_size}）")
+    if stats is not None:
+        stats.update(calls=n_calls, stale=n_stale, batch_size=batch_size)
     return done, failed
 
 
@@ -1100,6 +1248,105 @@ def _bool_shape(hfss, name):
 def _unite_leftovers(united_tools, alive):
     """unite 之后仍存活的工具对象名；非空说明布尔没生效。"""
     return [t for t in united_tools if t in alive]
+
+
+def _object_alive(hfss, name: str) -> bool:
+    """对象是否还在模型里。用 modeler[name] 探测，不依赖整模型列表。"""
+    try:
+        hfss.modeler[name]
+        return True
+    except Exception:                                   # noqa: BLE001
+        return False
+
+
+def _unite_call(hfss, names):
+    """一次 ``modeler.unite(names)``；返回 (ok, 异常类型名或 None)。"""
+    try:
+        return bool(hfss.modeler.unite(list(names))), None
+    except Exception as exc:                            # noqa: BLE001
+        return False, type(exc).__name__
+
+
+def _apply_unite_batches(hfss, batches, name_of, failures):
+    """按批 unite，失败退回到同一批的逐对执行。
+
+    ``batches`` 来自 ``unite_batches``（或把成对序列包成单工具批）。返回
+    ``(unite_fail, united_tools, n_calls)``。语义与逐对一致：
+    ``name_of[tool]`` 在成功后指向 blank 的对象名，工具名进 ``united_tools``
+    供最后的存活校验；缺对象记失败。批量返回 False / 抛错 / 结果对象缺失时，
+    只对**仍存活**的工具逐对重试，不重复 union 已经并掉的对象。批量失败但
+    逐对回退全部成功时只打 warn，不进 ``failures``，失败计数与逐对路径一致。
+    """
+    unite_fail = 0
+    united_tools = []
+    n_calls = 0
+    for batch in batches:
+        blank = batch["blank"]
+        tools = list(batch["tools"])
+        label = f"{blank}+{'/'.join(tools)}"
+        a = name_of.get(blank)
+        if not a:
+            unite_fail += len(tools)
+            failures.append(f"unite {label}: 对象缺失")
+            continue
+        pending = []
+        for t in tools:
+            b = name_of.get(t)
+            if not b:
+                unite_fail += 1
+                failures.append(f"unite {blank}+{t}: 对象缺失")
+                continue
+            pending.append((t, b))
+        if not pending:
+            continue
+        if len(pending) == 1:
+            t, b = pending[0]
+            n_calls += 1
+            ok, err = _unite_call(hfss, [a, b])
+            if ok:
+                name_of[t] = a
+                united_tools.append(b)
+            else:
+                unite_fail += 1
+                failures.append(f"unite {blank}+{t}: {err or '失败'}")
+            continue
+        # 多工具批量：成功判据是 blank 还在、所有工具都不在了。
+        bs = [b for _, b in pending]
+        alive_before = {b for b in bs if _object_alive(hfss, b)}
+        n_calls += 1
+        ok, err = _unite_call(hfss, [a] + bs)
+        if ok and _object_alive(hfss, a) and not any(_object_alive(hfss, b) for b in bs):
+            for t, b in pending:
+                name_of[t] = a
+                united_tools.append(b)
+            continue
+        # 批量失败或结果不完整：退回逐对，只处理仍存活的工具。
+        if not _object_alive(hfss, a):
+            unite_fail += len(pending)
+            failures.append(f"unite {label}: 合并后 {a} 消失，无法逐对回退")
+            continue
+        print(f"[unite] 批量 {len(pending)} 个"
+              f"{('异常 ' + err) if err else '未生效'}，退回逐对")
+        for t, b in pending:
+            if not _object_alive(hfss, b):
+                if b in alive_before:
+                    # 批量已经把它并掉（部分成功），不重复 union。
+                    name_of[t] = a
+                    united_tools.append(b)
+                else:
+                    # 批量之前就不在了：与逐对路径一致，记失败。
+                    unite_fail += 1
+                    failures.append(f"unite {blank}+{t}: 对象缺失")
+                continue
+            n_calls += 1
+            ok2, err2 = _unite_call(hfss, [a, b])
+            if ok2:
+                name_of[t] = a
+                united_tools.append(b)
+            else:
+                unite_fail += 1
+                failures.append(f"unite {blank}+{t}: {err2 or '失败'}")
+    return unite_fail, united_tools, n_calls
 
 
 def _subtract_failure(before, after):
@@ -2367,14 +2614,16 @@ def netlist_bridge_items(netlist: dict):
     return items
 
 
-def unite_steps(netlist: dict):
-    """splice.merge_groups → 成对 unite 序列 [(blank, tool), ...]（成员名）。
+def _merge_group_pairs(netlist: dict):
+    """splice.merge_groups → [(group_key, blank, tool), ...]（成员名）。
 
+    这是成对 unite 顺序的唯一来源：``unite_steps`` 与 ``unite_batches`` 都从
+    它派生，保证批量视图展平后与逐对序列完全一致。
     pf_metal：stub_i 先并进 bus，bus 再并进地；res_short_ground：每根 trace 并进地。
     unite_with=None 的组（Q 层、Cbit 岛）不出步骤。
     """
-    steps = []
-    for g in (netlist.get("splice") or {}).get("merge_groups") or []:
+    pairs = []
+    for idx, g in enumerate((netlist.get("splice") or {}).get("merge_groups") or []):
         if not g.get("pairwise_unite"):
             continue
         order = list(g.get("order") or g.get("members") or [])
@@ -2383,15 +2632,43 @@ def unite_steps(netlist: dict):
         if len(grounds) != 1:
             raise ValueError(f"merge group {g.get('name')}: 须恰有一个地成员")
         gnd = grounds[0]
+        # 组键带序号：组名缺失或重名时也不会让两个组的批跨组融合。
+        name = f"{idx}:{g.get('name') or ''}"
         if "bus" in rest:
             for m in rest:
                 if m != "bus":
-                    steps.append(("bus", m))
-            steps.append((gnd, "bus"))
+                    pairs.append((name, "bus", m))
+            pairs.append((name, gnd, "bus"))
         else:
             for m in rest:
-                steps.append((gnd, m))
-    return steps
+                pairs.append((name, gnd, m))
+    return pairs
+
+
+def unite_steps(netlist: dict):
+    """splice.merge_groups → 成对 unite 序列 [(blank, tool), ...]（成员名）。
+
+    顺序合同不变；渲染端可用 ``unite_batches`` 把同组、同 blank 的连续对
+    合成一次 ``modeler.unite([...])``，失败再退回本序列逐对执行。
+    """
+    return [(blank, tool) for _, blank, tool in _merge_group_pairs(netlist)]
+
+
+def unite_batches(netlist: dict):
+    """把成对序列按「同 merge group、同 blank、连续」分组为可批量 unite 的批。
+
+    返回 ``[{"group": str, "blank": str, "tools": [str, ...]}, ...]``；
+    展平后的 (blank, tool) 序列与 ``unite_steps`` 逐项相同。组边界始终断开，
+    所以 PF 的 bus 批、地批和谐振器/Cbit 批不会跨组融合。
+    """
+    batches = []
+    for group, blank, tool in _merge_group_pairs(netlist):
+        last = batches[-1] if batches else None
+        if last and last["group"] == group and last["blank"] == blank:
+            last["tools"].append(tool)
+        else:
+            batches.append({"group": group, "blank": blank, "tools": [tool]})
+    return batches
 
 
 # =====================================================================
@@ -2612,26 +2889,10 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
             t_clean += time.perf_counter() - t
         _perf_record(timings, "subtract", t_sub, chips=len(chips))
         _perf_record(timings, "etch_cleanup", t_clean, kept=len(etch_keep))
-        # ---- 4) unite：按 merge_groups 成对 ----
+        # ---- 4) unite：按 merge_groups 批量化，失败退回逐对 ----
         t = time.perf_counter()
-        unite_fail = 0
-        united_tools = []
-        for blank, tool in steps:
-            a, b = name_of.get(blank), name_of.get(tool)
-            if not a or not b:
-                unite_fail += 1
-                failures.append(f"unite {blank}+{tool}: 对象缺失")
-                continue
-            try:
-                ok = hfss.modeler.unite([a, b])
-            except Exception as exc:                        # noqa: BLE001
-                ok = False
-                failures.append(f"unite {blank}+{tool}: {type(exc).__name__}: {exc}")
-            if not ok:
-                unite_fail += 1
-                continue
-            name_of[tool] = a
-            united_tools.append(b)
+        unite_fail, united_tools, unite_calls = _apply_unite_batches(
+            hfss, unite_batches(netlist), name_of, failures)
         alive = set(_all_object_names(hfss))
         # 真正的成功判据是工具对象消失，不是返回值：
         # 返回 True 但两个对象还在，说明 unite 没生效。
@@ -2641,10 +2902,10 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
             failures.append(f"unite: 工具对象未消失 {leftovers[:3]}")
         unite_ok = unite_fail == 0
         _perf_record(timings, "unite", time.perf_counter() - t,
-                     steps=len(steps), failed=unite_fail)
+                     steps=len(steps), calls=unite_calls, failed=unite_fail)
         # ---- 5) 特征类倒角（unite 之后，地面上） ----
         t = time.perf_counter()
-        f_done = f_fail = 0
+        f_done = f_fail = f_calls = 0
         if fillet:
             radius = float(((netlist.get("splice") or {}).get("fillet") or {})
                            .get("radius_um", 1.5))
@@ -2654,13 +2915,16 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                     f_fail += len(tl)
                     failures.append(f"fillet: {obj} 不存在")
                     continue
-                d, f = fillet_after_unite(hfss, obj, [t["xy"] for t in tl], radius_um=radius)
+                stats = {}
+                d, f = fillet_after_unite(hfss, obj, [t["xy"] for t in tl],
+                                          radius_um=radius, stats=stats)
                 f_done += d
                 f_fail += f
+                f_calls += int(stats.get("calls") or 0)
         fillet_ok = (f_fail == 0) if fillet else None
         _perf_record(timings, "fillet", time.perf_counter() - t,
                      targets=sum(len(v) for v in targets.values()),
-                     done=f_done, failed=f_fail)
+                     calls=f_calls, done=f_done, failed=f_fail)
         # ---- PEC：活着的地 + 金属 sheet ----
         t = time.perf_counter()
         alive = set(_all_object_names(hfss))

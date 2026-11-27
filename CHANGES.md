@@ -1,5 +1,19 @@
 # 变更说明
 
+## 2026-11-27 倒角与 unite 批量化（P8b）
+
+- unite：按 merge group 把同 blank 的连续对合成一次 `modeler.unite`。u10 的
+  25 次成对调用降到 4 次（PF bus 一次、地与 bus 一次、谐振器 10 根一次、
+  Cbit 10 个焊盘一次）。批量失败只对仍存活的工具退回逐对，不重复合并。
+- 倒角：74 次单点 `fillet` 按 6 个一批（约 13 次）。批前核对批内每个 id 的
+  实时坐标，stale 时整表重读重选；批次失败退回逐点，夹角日志和真尖角检查保留。
+- 顶点表改为一次 `GetVertexIDsFromObject` + `vertex_positions`，锚点探测 id
+  倒序，探测失败退回逐点读法。
+- `[perf] unite` 增加 `calls=`，`[perf] fillet` 增加 `calls=`；新增
+  `tests/test_render_batching.py`（13 项）。
+- 内网复核：74/74、571、58/1771 不变；比较 `[perf] fillet`/`unite` 的 `calls`
+  与秒数。
+
 ## 2026-11-27 渲染端正确性守卫（C1）
 
 - 颜色：`cfg["color"]` 在渲染入口写入 `_COLOR_ON`；`--no-color` 不再是死开关。

@@ -82,6 +82,7 @@ sample 是 5 个实例、19 张构造片、2 个端口；不带 `--bridges`、`-
 .venv\Scripts\python.exe src\tests\test_regressions.py
 .venv\Scripts\python.exe src\tests\test_merged_etch.py
 .venv\Scripts\python.exe src\tests\test_build_guards.py
+.venv\Scripts\python.exe src\tests\test_render_batching.py
 ```
 
 GUI 由 agent 驱动无头自检：
