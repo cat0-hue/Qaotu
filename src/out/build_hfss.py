@@ -1259,26 +1259,25 @@ def _all_object_names(hfss):
 
 
 def _bool_shape(hfss, name):
-    """布尔前的形状指纹：面数、边数、面积；读不到的项为 None。
+    """布尔前的形状指纹：raw 取面数与顶点数，不触发 pyaedt 整模型解析。
 
-    2D sheet 挖孔后面数仍是 1（一个面带内环），所以面数不能单独当判据；
-    面积和边数才会变。对象不存在时返回 None。
+    2D sheet 挖孔后面数仍是 1（一个面带内环），顶点数才会变，所以以顶点数
+    为主判据。``hfss.modeler[name]`` 会走 ``_parse_objs``，在复杂模型上可能
+    要几分钟，这里一律用 oeditor 的 raw 查询。对象不存在时返回 None。
     """
+    ed = hfss.modeler.oeditor
     try:
-        obj = hfss.modeler[name]
+        if not ed.GetMatchedObjectName(name):
+            return None
     except Exception:                                   # noqa: BLE001
         return None
-    out: dict[str, float | int | None] = {"faces": None, "edges": None, "area": None}
+    out: dict[str, int | None] = {"faces": None, "vertices": None}
     try:
-        out["faces"] = len(obj.faces)
+        out["faces"] = len(ed.GetFaceIDs(name))
     except Exception:                                   # noqa: BLE001
         pass
     try:
-        out["edges"] = len(obj.edges)
-    except Exception:                                   # noqa: BLE001
-        pass
-    try:
-        out["area"] = sum(float(f.area) for f in obj.faces)
+        out["vertices"] = len(ed.GetVertexIDsFromObject(name))
     except Exception:                                   # noqa: BLE001
         pass
     return out
@@ -1398,27 +1397,21 @@ def _apply_unite_batches(hfss, batches, name_of, failures):
 def _subtract_failure(before, after):
     """subtract 之后的地面校验；返回错误文本，正常返回 None。
 
-    布尔成功不能从"没抛异常"推断。优先比面积，其次边数，最后面数；
-    三项都读不到时不做臆断。
+    布尔成功不能从"没抛异常"推断。优先比顶点数（挖孔必增点），
+    其次面数；两项都读不到时不做臆断。
     """
     if after is None:
         return "ground 消失或无法读取"
     if before is None:
         return None
-    if before["area"] is not None and after["area"] is not None:
-        if not after["area"] < before["area"] * (1 - 1e-12):
-            return (f"地面积未减小 ({before['area']:.6g}->{after['area']:.6g})，"
-                    "布尔可能未生效")
-        return None
-    if before["edges"] is not None and after["edges"] is not None:
-        if after["edges"] == before["edges"]:
-            return (f"地面/边数未变 (edges {before['edges']}->{after['edges']})，"
-                    "布尔可能未生效")
-        return None
+    if before["vertices"] is not None and after["vertices"] is not None:
+        if after["vertices"] != before["vertices"]:
+            return None
+        return f"地顶点数未变 ({before['vertices']})，布尔可能未生效"
     if before["faces"] is not None and after["faces"] is not None:
         if after["faces"] == before["faces"]:
             return (f"地面数未变 ({before['faces']}->{after['faces']})，"
-                    "且读不到面积/边数，无法确认布尔生效")
+                    "且读不到顶点数，无法确认布尔生效")
         return None
     return None
 

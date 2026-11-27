@@ -39,6 +39,12 @@ class _OEditor:
     def GetMatchedObjectName(self, pattern):
         return [n for n in self.modeler.objs if fnmatch.fnmatch(n, pattern)]
 
+    def GetFaceIDs(self, name):
+        return list(range(len(self.modeler.objs[name].faces)))
+
+    def GetVertexIDsFromObject(self, name):
+        return list(range(len(self.modeler.objs[name].edges)))
+
 
 class _Modeler:
     def __init__(self):
@@ -153,6 +159,12 @@ class _MatOEditor:
     def GetMatchedObjectName(self, pattern):
         return [n for n in self.modeler.objs if fnmatch.fnmatch(n, pattern)]
 
+    def GetFaceIDs(self, name):
+        return list(range(len(self.modeler.objs[name].faces)))
+
+    def GetVertexIDsFromObject(self, name):
+        return list(range(len(self.modeler.objs[name].edges)))
+
 
 class _MatModeler:
     """pyaedt 路径：create_*(material=) 在创建时写材料；额外 setter 即重复赋值。"""
@@ -204,6 +216,12 @@ class _RawOEditor:
 
     def GetMatchedObjectName(self, pattern):
         return [n for n in self.modeler.objs if fnmatch.fnmatch(n, pattern)]
+
+    def GetFaceIDs(self, name):
+        return list(range(len(self.modeler.objs[name].faces)))
+
+    def GetVertexIDsFromObject(self, name):
+        return list(range(len(self.modeler.objs[name].edges)))
 
     def GetPropertyValue(self, tab, name, prop):
         self.calls.append(("GetPropertyValue", name, prop))
@@ -470,26 +488,26 @@ def test_bridge_raw_material_mismatch_fails_loudly_and_removes_seed():
 
 # ---------------- 5) subtract / unite 验证 ----------------
 
-def test_subtract_verification_prefers_area_then_edges():
-    """subtract 成功不能只看没抛异常：面积或边数必须变，地必须还在。"""
-    before = {"faces": 1, "edges": 4, "area": 100.0}
-    assert BH._subtract_failure(before, {"faces": 1, "edges": 8, "area": 80.0}) is None
-    assert "面积" in BH._subtract_failure(
-        before, {"faces": 1, "edges": 4, "area": 100.0})
-    # 2D sheet 挖孔后面数仍是 1；面积读不到时退回边数。
-    flat = {"faces": 1, "edges": 4, "area": None}
-    assert BH._subtract_failure(flat, {"faces": 1, "edges": 8, "area": None}) is None
-    assert "边数" in BH._subtract_failure(
-        flat, {"faces": 1, "edges": 4, "area": None})
+def test_subtract_verification_prefers_vertices():
+    """subtract 成功不能只看没抛异常：顶点数必须变，地必须还在。"""
+    before = {"faces": 1, "vertices": 4}
+    assert BH._subtract_failure(before, {"faces": 1, "vertices": 8}) is None
+    assert "顶点数" in BH._subtract_failure(
+        before, {"faces": 1, "vertices": 4})
+    # 读不到顶点数时退回面数。
+    assert BH._subtract_failure(
+        {"faces": 1, "vertices": None}, {"faces": 2, "vertices": None}) is None
+    assert "面数" in BH._subtract_failure(
+        {"faces": 1, "vertices": None}, {"faces": 1, "vertices": None})
     assert "消失" in BH._subtract_failure(before, None)
 
 
-def test_bool_shape_reads_faces_and_edges():
-    """形状指纹逐项读取；读不到的项留 None，不整体失败。"""
+def test_bool_shape_uses_raw_queries():
+    """形状指纹走 raw oeditor 查询，不碰 hfss.modeler[name]。"""
     m = _Modeler()
     m._add("gnd")
     shape = BH._bool_shape(_HFSS(m), "gnd")
-    assert shape == {"faces": 4, "edges": 4, "area": None}, shape
+    assert shape == {"faces": 4, "vertices": 4}, shape
     assert BH._bool_shape(_HFSS(m), "missing") is None
 
 

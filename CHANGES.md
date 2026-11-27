@@ -1,5 +1,11 @@
 # 变更说明
 
+## 2026-11-27 subtract 校验改 raw 查询
+
+- `_bool_shape` 不再用 `hfss.modeler[name]`（会触发 pyaedt 整模型解析，复杂
+  模型上可能耗时数分钟），改为 `GetFaceIDs` + `GetVertexIDsFromObject`。
+- 判定改以顶点数为主（2D sheet 挖孔后顶点必增，面数仍是 1），面数只做兜底。
+
 ## 2026-11-27 桥种子减少 AEDT 往返
 
 - 桥种子图元改用 raw `oeditor.CreateRectangle` / `CreateBox`，逐一调用失败时
