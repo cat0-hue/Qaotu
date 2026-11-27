@@ -63,8 +63,10 @@ class _Obj:
 class _OEditor:
     def __init__(self, modeler):
         self.modeler = modeler
+        self.calls = 0
 
     def GetMatchedObjectName(self, pattern):
+        self.calls += 1
         return [n for n in self.modeler.objs if fnmatch.fnmatch(n, pattern)]
 
 
@@ -79,8 +81,10 @@ class _BatchModeler:
         self.raise_batch = False
         self.partial_merge = 0       # 多参数批先并掉 N 个工具再返回 False
         self.fail_pairs: set[tuple[str, str]] = set()
+        self.getitem_calls = 0
 
     def __getitem__(self, name):
+        self.getitem_calls += 1
         return self.objs[name]
 
     def unite(self, names):
@@ -205,6 +209,22 @@ def test_unite_batch_failure_falls_back_pairwise():
         assert len(call) == len(set(call)), call
 
 
+def test_batch_fallback_never_touches_modeler_getitem():
+    """批量失败回退只走 raw 名字查询：不触发 modeler[name]（会 parse 整模型）。"""
+    data = _netlist()
+    names = ["ground_C_chip", "PF_bus"] + [f"PF_{s}" for s in STUBS] \
+        + [f"{r}_obj" for r in RES] + [f"{p}_obj" for p in PADS]
+    m = _BatchModeler(names)
+    m.fail_batch = True
+    failures = []
+    fail, _tools, _calls = BH._apply_unite_batches(
+        _hfss(m), BH.unite_batches(data), _member_objects(), failures)
+    assert fail == 0 and failures == [], (fail, failures)
+    assert m.getitem_calls == 0, m.getitem_calls
+    assert m.oeditor.calls > 0, m.oeditor.calls
+    assert set(m.objs) == {"ground_C_chip"}, m.objs
+
+
 def test_unite_batch_exception_falls_back_pairwise():
     data = _netlist()
     names = ["ground_C_chip", "PF_bus"] + [f"PF_{s}" for s in STUBS] \
@@ -270,6 +290,27 @@ def test_unite_failure_count_matches_pairwise():
     assert n1 == n2
     # 失败的工具留在模型里，供 render 的存活校验发现。
     assert "u1_res_obj" in m1.objs
+
+
+def test_unite_default_is_pairwise_and_flag_batches():
+    """默认逐对：每对一批，调用数=对数；开关打开才合并。"""
+    data = _netlist()
+    steps = BH.unite_steps(data)
+    default = BH._unite_batch_plan(data, steps, False)
+    batched = BH._unite_batch_plan(data, steps, True)
+    assert len(default) == len(steps) == 11, default
+    assert all(len(b["tools"]) == 1 for b in default), default
+    assert len(batched) == 4, batched
+
+    names = ["ground_C_chip", "PF_bus"] + [f"PF_{s}" for s in STUBS] \
+        + [f"{r}_obj" for r in RES] + [f"{p}_obj" for p in PADS]
+    m = _BatchModeler(names)
+    failures = []
+    fail, _tools, calls = BH._apply_unite_batches(
+        _hfss(m), default, _member_objects(), failures)
+    assert fail == 0 and failures == [], (fail, failures)
+    assert calls == len(steps) == 11, m.unite_calls
+    assert set(m.objs) == {"ground_C_chip"}, m.objs
 
 
 # ---------------- 假 sheet：顶点 / 边 / 批量倒角 ----------------
@@ -441,7 +482,7 @@ def test_fillet_default_batch_is_one():
 
 
 def test_fillet_batch_flag_reaches_cfg():
-    """CLI --fillet-batch 写进 cfg；缺省是 1。"""
+    """CLI 开关写进 cfg；默认逐点 / 慢表 / 逐对 unite。"""
     import json
     seen = {}
     orig = BH.render_netlist
@@ -457,6 +498,12 @@ def test_fillet_batch_flag_reaches_cfg():
         assert seen["cfg"]["fillet_batch"] == 6, seen
         assert BH.main(["--netlist", str(SAMPLE), "--dry-run"]) == 0
         assert seen["cfg"]["fillet_batch"] == 1, seen
+        assert seen["cfg"]["fillet_fast_table"] is False, seen
+        assert seen["cfg"]["unite_batch"] is False, seen
+        assert BH.main(["--netlist", str(SAMPLE), "--dry-run",
+                        "--fillet-fast-table", "--unite-batch"]) == 0
+        assert seen["cfg"]["fillet_fast_table"] is True, seen
+        assert seen["cfg"]["unite_batch"] is True, seen
     finally:
         BH.render_netlist = orig
     # 顺带确认样例网表确实存在且可读，避免上面的门禁被空文件骗过。
@@ -529,6 +576,41 @@ def test_vertex_table_rejects_poisoned_bulk_order():
     got = {vid: p for vid, p in table}
     want = {vid: [*p, 0.0] for vid, p in sheet._pos.items()}
     assert got == want, (got, want)
+
+
+def test_vertex_table_switch_default_slow():
+    """默认逐点读表；--fillet-fast-table 才走批量快表。"""
+    counts = {"slow": 0, "fast": 0}
+    orig_slow, orig_fast = BH._vertex_table, BH._vertex_table_fast
+
+    def slow(obj):
+        counts["slow"] += 1
+        return orig_slow(obj)
+
+    def fast(obj):
+        counts["fast"] += 1
+        return orig_fast(obj)
+
+    BH._vertex_table = slow
+    BH._vertex_table_fast = fast
+    try:
+        pts, targets = _corner_targets()
+        sheet = _Sheet(pts)
+        done, failed = BH.fillet_after_unite(
+            _modeler_with(sheet), "ground", targets, radius_um=1.5)
+        assert done == len(targets) and failed == 0, (done, failed)
+        assert counts["slow"] >= 1 and counts["fast"] == 0, counts
+
+        counts.update(slow=0, fast=0)
+        sheet2 = _Sheet(pts)
+        done, failed = BH.fillet_after_unite(
+            _modeler_with(sheet2), "ground", targets, radius_um=1.5,
+            fast_table=True)
+        assert done == len(targets) and failed == 0, (done, failed)
+        assert counts["fast"] >= 1, counts
+    finally:
+        BH._vertex_table = orig_slow
+        BH._vertex_table_fast = orig_fast
 
 
 # ---------------- 8) BoundarySetup 重试 ----------------

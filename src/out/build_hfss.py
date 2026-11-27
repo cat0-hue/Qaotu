@@ -95,6 +95,8 @@ CONFIG = {
     "fillet_after_unite": False,
     "fillet_um": 1.5,
     "fillet_batch": 1,
+    "fillet_fast_table": False,
+    "unite_batch": False,
     "fillet_probe": False,
     "color": True,
 }
@@ -838,6 +840,13 @@ def _vertex_table_fast(obj):
     return _vertex_table(obj)
 
 
+def _read_vertex_table(obj, fast: bool = False):
+    """读顶点表：默认逐点 ``_vertex_table``；``--fillet-fast-table`` 才走批量读取。"""
+    if fast:
+        return _vertex_table_fast(obj)
+    return _vertex_table(obj)
+
+
 def _select_fillet_plan(obj, obj_name, table, targets, tol_um):
     """为每个目标选顶点，返回 (plan, failed)。
 
@@ -876,12 +885,12 @@ def _fillet_log(obj_name, t, vid, p, d, a, ok):
           f"距目标 {d:.3f} µm -> {'OK' if ok else 'FAILED'}")
 
 
-def _fillet_single(obj, obj_name, entry, radius_um, tol_um):
+def _fillet_single(obj, obj_name, entry, radius_um, tol_um, fast_table=False):
     """逐点倒角（批量失败回退 / 批量后仍 stale 的路径）。
 
     保留原有的 stale 语义：倒之前核对所选 id 的实时坐标，不符就整表重读、
-    重选该目标，再核对一次；仍不符则记失败。返回
-    ``(done, failed, stale, calls)``。
+    重选该目标，再核对一次；仍不符则记失败。重读走 ``fast_table`` 同款读法，
+    默认逐点 ``_vertex_table``。返回 ``(done, failed, stale, calls)``。
     """
     t, vid, p, d, a = entry
     n_stale = 0
@@ -889,7 +898,7 @@ def _fillet_single(obj, obj_name, entry, radius_um, tol_um):
     if fp is None or math.hypot(fp[0] - p[0], fp[1] - p[1]) > 1e-6:
         n_stale += 1
         old_vid = vid
-        table = _vertex_table_fast(obj)
+        table = _read_vertex_table(obj, fast_table)
         fresh_plan, _ = _select_fillet_plan(obj, obj_name, table, [t], tol_um)
         if not fresh_plan:
             print(f"[fillet] stale id={old_vid} 目标 {tuple(t)} -> 重读后重选失败")
@@ -919,11 +928,13 @@ def _fillet_single(obj, obj_name, entry, radius_um, tol_um):
 FILLET_BATCH_SIZE = 1
 
 
-def _apply_fillet_plan(obj, obj_name, plan, radius_um, tol_um, batch_size):
+def _apply_fillet_plan(obj, obj_name, plan, radius_um, tol_um, batch_size,
+                       fast_table=False):
     """按批倒角；批内任一 id stale 就整表重读重选，批量失败退回逐点。
 
     ``batch_size=1``（默认）时每个目标直接走 ``_fillet_single``，即旧的逐点
-    路径，调用数严格等于目标数（失败的也不会重复尝试）。返回
+    路径，调用数严格等于目标数（失败的也不会重复尝试）。``fast_table`` 控制
+    stale 重读用逐点表还是批量快表，默认逐点。返回
     ``(done, failed, stale, calls)``。
     """
     done = failed = n_stale = n_calls = 0
@@ -932,7 +943,8 @@ def _apply_fillet_plan(obj, obj_name, plan, radius_um, tol_um, batch_size):
     while i < len(plan):
         wave = plan[i:i + batch_size]
         if len(wave) == 1:
-            d1, f1, s1, c1 = _fillet_single(obj, obj_name, wave[0], radius_um, tol_um)
+            d1, f1, s1, c1 = _fillet_single(obj, obj_name, wave[0], radius_um, tol_um,
+                                            fast_table)
             done += d1
             failed += f1
             n_stale += s1
@@ -951,7 +963,7 @@ def _apply_fillet_plan(obj, obj_name, plan, radius_um, tol_um, batch_size):
             n_stale += 1
             if not replanned:
                 # 整表重读，重选本批及之后的所有目标。
-                table = _vertex_table_fast(obj)
+                table = _read_vertex_table(obj, fast_table)
                 new_plan, nf = _select_fillet_plan(
                     obj, obj_name, table, [entry[0] for entry in plan[i:]], tol_um)
                 failed += nf
@@ -960,7 +972,8 @@ def _apply_fillet_plan(obj, obj_name, plan, radius_um, tol_um, batch_size):
                 continue
             # 重读后仍 stale：本批退回逐点（逐点自带 stale 重读）。
             for e in wave:
-                d1, f1, s1, c1 = _fillet_single(obj, obj_name, e, radius_um, tol_um)
+                d1, f1, s1, c1 = _fillet_single(obj, obj_name, e, radius_um, tol_um,
+                                                fast_table)
                 done += d1
                 failed += f1
                 n_stale += s1
@@ -986,7 +999,8 @@ def _apply_fillet_plan(obj, obj_name, plan, radius_um, tol_um, batch_size):
         why = f"异常 {err}" if err else "未成功"
         print(f"[fillet] {obj_name} 批量 {len(ids)} 个{why}，退回逐点")
         for e in wave:
-            d1, f1, s1, c1 = _fillet_single(obj, obj_name, e, radius_um, tol_um)
+            d1, f1, s1, c1 = _fillet_single(obj, obj_name, e, radius_um, tol_um,
+                                            fast_table)
             done += d1
             failed += f1
             n_stale += s1
@@ -998,7 +1012,8 @@ def _apply_fillet_plan(obj, obj_name, plan, radius_um, tol_um, batch_size):
 
 def fillet_after_unite(hfss, obj_name: str, targets, radius_um: float = 1.5,
                        tol_um: float = FILLET_PICK_TOL_UM,
-                       batch_size: int = FILLET_BATCH_SIZE, stats: dict | None = None):
+                       batch_size: int = FILLET_BATCH_SIZE,
+                       fast_table: bool = False, stats: dict | None = None):
     """unite 之后，对地面上指定特征角的顶点倒角。
 
     用 AEDT 的顶点倒角 API：``Object3d.fillet(vertices=[...], radius=...)``
@@ -1007,9 +1022,9 @@ def fillet_after_unite(hfss, obj_name: str, targets, radius_um: float = 1.5,
     崩溃过，验证后再调大。批量调用失败仍退回逐点。
 
     顶点选择：
-      1. 顶点表用一次批量读取（``GetVertexIDsFromObject`` +
-         ``vertex_positions``，首/中/末三点探测倒序），探测失败退回逐顶点
-         ``_vertex_table``；
+      1. 顶点表默认逐点 ``_vertex_table``；``--fillet-fast-table`` 才用批量
+         读取（``GetVertexIDsFromObject`` + ``vertex_positions``，首/中/末
+         三点探测倒序），探测失败仍退回逐顶点；
       2. 只接受距目标 ≤ tol 且夹角 < 170° 的真尖角；
       3. 每批倒之前核对批内每个 id 的实时坐标，不符就整表重读重选；
       4. 批量失败时逐点重试，保留原有的 stale 重读与夹角核对语义。
@@ -1023,7 +1038,7 @@ def fillet_after_unite(hfss, obj_name: str, targets, radius_um: float = 1.5,
         print(f"[fillet] 找不到 {obj_name}")
         return 0, len(targets)
     try:
-        table = _vertex_table_fast(obj)
+        table = _read_vertex_table(obj, fast_table)
     except Exception as exc:                                # noqa: BLE001
         print(f"[fillet] 读取 {obj_name} 顶点失败 ({type(exc).__name__})")
         return 0, len(targets)
@@ -1032,12 +1047,13 @@ def fillet_after_unite(hfss, obj_name: str, targets, radius_um: float = 1.5,
         return 0, len(targets)
     plan, failed = _select_fillet_plan(obj, obj_name, table, targets, tol_um)
     done, more_failed, n_stale, n_calls = _apply_fillet_plan(
-        obj, obj_name, plan, radius_um, tol_um, batch_size)
+        obj, obj_name, plan, radius_um, tol_um, batch_size, fast_table)
     failed += more_failed
     print(f"[fillet] {obj_name}: stale 重读 {n_stale} 次，fillet 调用 {n_calls} 次"
-          f"（每批 {batch_size}）")
+          f"（每批 {batch_size}，{'快表' if fast_table else '逐点表'}）")
     if stats is not None:
-        stats.update(calls=n_calls, stale=n_stale, batch_size=batch_size)
+        stats.update(calls=n_calls, stale=n_stale, batch_size=batch_size,
+                     fast_table=bool(fast_table))
     return done, failed
 
 
@@ -1274,12 +1290,19 @@ def _unite_leftovers(united_tools, alive):
 
 
 def _object_alive(hfss, name: str) -> bool:
-    """对象是否还在模型里。用 modeler[name] 探测，不依赖整模型列表。"""
+    """对象是否还在模型里。只走 raw 名字查询，**绝不**用 ``hfss.modeler[name]``。
+
+    pyaedt 的 ``__getitem__`` 会触发 ``_parse_objs`` → ``object_names`` →
+    ``GetObjectsInGroup("Solids")``；批量 unite 失败后这一步会抛 AEDT API
+    Error 并把会话带死。旧逐对路径从不在 unite 中途查对象，这里也必须只查名字。
+    """
     try:
-        hfss.modeler[name]
-        return True
+        res = hfss.modeler.oeditor.GetMatchedObjectName(name)
     except Exception:                                   # noqa: BLE001
         return False
+    if isinstance(res, str):
+        return bool(res)
+    return name in set(res or [])
 
 
 def _unite_call(hfss, names):
@@ -2724,6 +2747,16 @@ def unite_batches(netlist: dict):
     return batches
 
 
+def _pairwise_unite_batches(steps):
+    """逐对序列 → 每对一批（默认路径，等价于 ac4217d 的逐对 unite）。"""
+    return [{"group": "", "blank": blank, "tools": [tool]} for blank, tool in steps]
+
+
+def _unite_batch_plan(netlist: dict, steps, batch: bool):
+    """默认逐对；``--unite-batch`` 才按组/blank 合并连续对。"""
+    return unite_batches(netlist) if batch else _pairwise_unite_batches(steps)
+
+
 # =====================================================================
 # 步骤 2：render_netlist —— 干净网表直接建 AEDT 模型
 #   相对 CS → 构造 → 卫生（已在构造里做） → 减负片 → unite（成对，按
@@ -2942,10 +2975,11 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
             t_clean += time.perf_counter() - t
         _perf_record(timings, "subtract", t_sub, chips=len(chips))
         _perf_record(timings, "etch_cleanup", t_clean, kept=len(etch_keep))
-        # ---- 4) unite：按 merge_groups 批量化，失败退回逐对 ----
+        # ---- 4) unite：默认逐对（ac4217d 语义），--unite-batch 才合并连续对 ----
         t = time.perf_counter()
+        batches = _unite_batch_plan(netlist, steps, bool(cfg.get("unite_batch")))
         unite_fail, united_tools, unite_calls = _apply_unite_batches(
-            hfss, unite_batches(netlist), name_of, failures)
+            hfss, batches, name_of, failures)
         alive = set(_all_object_names(hfss))
         # 真正的成功判据是工具对象消失，不是返回值：
         # 返回 True 但两个对象还在，说明 unite 没生效。
@@ -2970,9 +3004,11 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                     failures.append(f"fillet: {obj} 不存在")
                     continue
                 stats = {}
-                d, f = fillet_after_unite(hfss, obj, [t["xy"] for t in tl],
-                                          radius_um=radius, batch_size=batch_size,
-                                          stats=stats)
+                d, f = fillet_after_unite(
+                    hfss, obj, [t["xy"] for t in tl], radius_um=radius,
+                    batch_size=batch_size,
+                    fast_table=bool(cfg.get("fillet_fast_table", False)),
+                    stats=stats)
                 f_done += d
                 f_fail += f
                 f_calls += int(stats.get("calls") or 0)
@@ -3274,6 +3310,14 @@ def main(argv=None) -> int:
     ap.add_argument("--fillet-batch", type=int, default=CONFIG["fillet_batch"],
                     help="每次 fillet 调用处理的顶点数；默认 1（逐点）。"
                          "多顶点批在内网 AEDT 2024.2/pyaedt 1.9 上崩溃，验证后再调大")
+    ap.add_argument("--fillet-fast-table", action="store_true",
+                    default=CONFIG["fillet_fast_table"],
+                    help="用 GetVertexIDsFromObject + vertex_positions 批量读顶点表"
+                         "（默认逐点 _vertex_table，便于二分定位端口崩溃）")
+    ap.add_argument("--unite-batch", action="store_true",
+                    default=CONFIG["unite_batch"],
+                    help="按 merge group / blank 合并连续 unite 对（默认逐对，"
+                         "与 ac4217d 一致）")
     ap.add_argument("--fillet-probe", action="store_true",
                     help="只打印每个倒角目标附近的候选顶点，不建倒角（用于定位选点）")
     ap.add_argument("--unite-all", action="store_true",
@@ -3351,7 +3395,9 @@ def _main_netlist(args) -> int:
         return 0
     if args.dry_run:
         render_netlist(data, cfg={"raw_etch": args.raw_etch,
-                                  "fillet_batch": args.fillet_batch},
+                                  "fillet_batch": args.fillet_batch,
+                                  "fillet_fast_table": args.fillet_fast_table,
+                                  "unite_batch": args.unite_batch},
                        with_ports=bool(args.ports), with_bridges=bool(args.bridges),
                        with_substrate=args.substrate, with_airbox=args.airbox,
                        fillet=not args.no_fillet)
@@ -3368,7 +3414,9 @@ def _main_netlist(args) -> int:
                non_graphical=bool(args.non_graphical), connect=True, release=False,
                reuse_project=bool(args.reuse_project), solve=bool(args.solve), eigen_min_ghz=args.eigen_min_ghz,
                eigen_modes=args.eigen_modes, eigen_passes=args.eigen_passes,
-               eigen_delta=args.eigen_delta, fillet_batch=args.fillet_batch)
+               eigen_delta=args.eigen_delta, fillet_batch=args.fillet_batch,
+               fillet_fast_table=args.fillet_fast_table,
+               unite_batch=args.unite_batch)
     if args.solve:
         cfg["solution_type"] = "Eigenmode"
     _own_desktop_cfg(cfg)

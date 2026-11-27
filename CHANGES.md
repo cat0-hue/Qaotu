@@ -1,5 +1,17 @@
 # 变更说明
 
+## 2026-11-27 unite 批量与快表改为显式开启
+
+- 崩溃根因：`_object_alive` 用 `hfss.modeler[name]` 探测，触发 pyaedt 整模型
+  解析；批量 Unite 失败后该解析抛 AEDT API Error，会话随之失效，后续端口
+  `GetModule` 只是症状。改为 raw `GetMatchedObjectName`，unite 路径不再做
+  `modeler[...]` 查询。
+- `--unite-batch`（`unite_batch`）默认 False，默认逐对；`--fillet-fast-table`
+  （`fillet_fast_table`）默认 False，默认逐点读表。`--fillet-batch` 仍默认 1。
+- 默认路径的 unite 调用数回到 25（u10）/ 5（sample），fillet 74 / 17 次。
+- `test_render_batching.py` 扩到 22 项（默认逐对/逐点表、开关切换、批量失败
+  不做 `modeler[...]` 查询）。
+
 ## 2026-11-27 倒角批量默认关闭（内网回归）
 
 - 内网全量在 P8b 版本上于端口阶段崩：`GetModule("BoundarySetup")` 抛
