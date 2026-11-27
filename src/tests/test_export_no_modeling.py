@@ -22,6 +22,7 @@ from Qaotu.src.tests.arch_hooks import (
     has_separate_stub_and_bus,
     ports_are_formulas,
     run_as_script,
+    unary_union_violations,
 )
 
 
@@ -33,6 +34,17 @@ def test_export_does_not_unary_union_bus_pf():
     assert has_separate_stub_and_bus(data), (
         "export_netlist 输出仍只有预合并金属，看不到可拼接的总线与支节"
     )
+
+
+def test_unary_union_only_allowed_in_merge_etches():
+    """unary_union 只许出现在 P1 的 merge_etches；金属预合并仍被拒。"""
+    assert unary_union_violations(
+        "def export_netlist(design):\n    return unary_union(design.polys)\n"
+    ), "导出入口里的 unary_union（金属预合并）必须仍被门禁拒绝"
+    assert not unary_union_violations(
+        "def merge_etches(instances, hygiene):\n    return unary_union(instances)\n"
+    ), "合并负片函数里的 unary_union 是 P1 允许的唯一位置"
+    assert_new_export_avoids_modeling_patches()
 
 
 def test_export_does_not_shapely_fillet_ab():

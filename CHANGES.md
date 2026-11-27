@@ -1,5 +1,18 @@
 # 变更说明
 
+## 2026-11-27 合并负片（P1）
+
+- 网表新增附加块 `merged_etches`：把 `local_contours` 的 subtract 轮廓负片按芯片/单元分组，
+  用一次 `shapely.ops.unary_union` 做精确合并。u10 的 60 张轮廓负片并成 20 个面
+  （C 10、Q 10），每组合并前后 `symdiff = 0`；15 张 `SegmentLoop` 原生弧负片保持 raw，
+  总负片 75 → 35。
+- 渲染端优先消费合并面，并按组丢弃被覆盖的轮廓负片；`--raw-etch`、块缺失或单组失败
+  回落原始路径，失败进 `failures`。`--dry-run` 默认报 100 张构造片，`--raw-etch` 报 140。
+- `--keep-etch` 仍按旧粒度留片（C 一张、Q 每单元一张），在线对象数保持 58/1771。
+- 新增 `tests/test_merged_etch.py`（9 项）；`test_export_no_modeling` 把 `unary_union`
+  白名单限定在 `merge_etches`。
+- 三个交付网表重新导出，`VARIABLES.md` 的字节数与 sha256 已更新。
+
 ## 2026-11-27 网表唯一入口 / Qaotu 改名
 
 - 导出 CLI 只写 `out/u10_netlist.json`；旧 `export_geometry.py`、`arcfit.py` 删除。

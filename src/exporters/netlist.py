@@ -2,14 +2,20 @@
 """干净整芯片网表：只序列化，不建模。
 
 把已摆好的源设计翻译成一份自包含网表（段、连接、拼接声明、
-种子桥、倒角特征类、端口公式、芯片计划）。本模块不执行
-unary_union、Shapely 预倒角，也不靠 simplify/buffer 改源轮廓。
+种子桥、倒角特征类、端口公式、芯片计划）。唯一的 Shapely 运算是
+P1 ``merge_etches``：把已经序列化、已离散的轮廓负片做一次精确
+``unary_union``，结果单独写在 ``merged_etches`` 附加块；不预倒角，
+不靠 simplify/buffer 改源轮廓。段（SegmentLoop）原生弧负片不参与合并。
 """
 from __future__ import annotations
 
 import math
+import re
 from functools import lru_cache
 from typing import Any
+
+from shapely.geometry import Polygon
+from shapely.ops import unary_union
 
 from .. import spec
 from ..toolbox_metal import bridges as BR
@@ -355,6 +361,281 @@ def _polygon_instance(design, name: str, kind: str, already_radiused) -> dict:
     return inst
 
 
+# =====================================================================
+# P1：精确合并负片（v1 可选附加块）
+#
+# 只合并 local_contours 里已离散的 subtract 环；15 张 SegmentLoop 原生弧
+# 负片（PF 缝隙 + 谐振器切口）保持 raw。导出端必须用与渲染端
+# construct_sheets/contour_rings 相同的环卫生算法，合并结果才能和
+# 原始绘制逐点一致。P2 再把两边收敛为一份共享纯实现；本文件的副本
+# 由 test_merged_etch 钉住。
+# =====================================================================
+
+_NEEDLE_MAX_DEG = 5.0
+
+
+def _ring_len(a, b) -> float:
+    return ((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) ** 0.5
+
+
+def _drop_needle_vertices(ring, width_um: float, max_deg: float = _NEEDLE_MAX_DEG):
+    """去掉零宽回折顶点；与 out/build_hfss.drop_needle_vertices 同算法。"""
+    pts = [tuple(map(float, p)) for p in ring]
+    closed = len(pts) > 1 and pts[0] == pts[-1]
+    if closed:
+        pts = pts[:-1]
+    cos_max = math.cos(math.radians(max_deg))
+    changed = True
+    while changed and len(pts) > 3:
+        changed = False
+        n = len(pts)
+        for i in range(n):
+            a, b, c = pts[i - 1], pts[i], pts[(i + 1) % n]
+            u = (a[0] - b[0], a[1] - b[1])
+            v = (c[0] - b[0], c[1] - b[1])
+            lu, lv = math.hypot(*u), math.hypot(*v)
+            if lu == 0 or lv == 0:
+                continue
+            if (u[0] * v[0] + u[1] * v[1]) / (lu * lv) < cos_max:
+                continue
+            (s, ls), (l, ll) = sorted(((u, lu), (v, lv)), key=lambda t: t[1])
+            width = abs(s[0] * l[1] - s[1] * l[0]) / ll
+            if width < width_um:
+                del pts[i]
+                changed = True
+                break
+    if closed:
+        pts.append(pts[0])
+    return [list(p) for p in pts]
+
+
+def _collapse_ring(ring, threshold_um: float, keep_min_edge_um: float):
+    """锚点感知的伪边塌缩；与 out/build_hfss.collapse_pseudo_edges 同算法。
+
+    与 toolbox_metal/hygiene 的简化版不同：真实直边端点/弧切点作为锚点
+    永不删除，短边另一端才是被删的离散点。Cbit 的 23° 尖角与 C/D 切点
+    依赖这个差别。
+    """
+    thr = float(threshold_um) - 1e-15
+    keep = float(keep_min_edge_um) - 1e-15
+    if threshold_um >= keep_min_edge_um - 1e-15:
+        raise ValueError(
+            f"hygiene abort: collapse threshold {threshold_um} µm would delete "
+            f"protected edges (>= {keep_min_edge_um} µm)")
+    pts = [tuple(p) for p in ring]
+    closed = len(pts) >= 2 and pts[0] == pts[-1]
+    body = list(pts[:-1] if closed else pts)
+    changed = True
+    guard = 0
+    while changed:
+        guard += 1
+        if guard > 100000:
+            raise ValueError("hygiene abort: collapse did not terminate")
+        changed = False
+        n = len(body)
+        if n < 3:
+            raise ValueError("hygiene abort: ring collapsed below 3 vertices")
+        kept = [body[0]]
+        anchor = [not closed or _ring_len(body[-1], body[0]) >= keep]
+        for k in range(1, n):
+            p = body[k]
+            a = kept[-1]
+            length = _ring_len(a, p)
+            if length < thr:
+                if length >= keep:
+                    raise ValueError("hygiene abort: would delete a protected edge")
+                nxt = body[k + 1] if k + 1 < n else (body[0] if closed else None)
+                p_anchor = nxt is None or _ring_len(p, nxt) >= keep
+                if p_anchor:
+                    if anchor[-1]:
+                        raise ValueError(
+                            "hygiene abort: short edge between two real edges")
+                    kept[-1] = p
+                    anchor[-1] = True
+                changed = True
+                continue
+            kept.append(p)
+            anchor.append(length >= keep)
+        if closed and len(kept) >= 2:
+            length = _ring_len(kept[-1], kept[0])
+            if 0 < length < thr:
+                if length >= keep:
+                    raise ValueError("hygiene abort: would delete a protected edge")
+                last_anchor = len(kept) >= 2 and _ring_len(kept[-2], kept[-1]) >= keep
+                first_anchor = _ring_len(kept[0], kept[1]) >= keep
+                if last_anchor and first_anchor:
+                    raise ValueError("hygiene abort: short edge between two real edges")
+                if last_anchor:
+                    kept.pop(0)
+                else:
+                    kept.pop()
+                changed = True
+        if len(kept) < 3:
+            raise ValueError("hygiene abort: ring collapsed below 3 vertices")
+        body = kept
+    if closed:
+        body = body + [body[0]]
+    return [list(p) for p in body]
+
+
+def _hygienic_rings(local_rings, threshold_um, keep_min_edge_um):
+    out = []
+    for ring in local_rings:
+        ring = _drop_needle_vertices(ring, threshold_um)
+        out.append(_collapse_ring(ring, threshold_um, keep_min_edge_um))
+    return out
+
+
+def _v1_compat_etch_data(inst: dict) -> tuple[str, list, list[str]]:
+    """P1 过渡：把实例映射到合并组，并列出该实例的 segment 原生弧负片名。
+
+    这是本文件唯一按 chip/layer/name 决定分组的地方；P5 用 Part 声明的
+    ``etch_group`` 替换后删除。Q 层按单元一组，其余按芯片一组。
+    """
+    chip = str(inst.get("chip"))
+    z = float(inst.get("z_um", 0.0))
+    m = re.search(r"u(\d+)_", str(inst.get("name")))
+    unit = int(m.group(1)) if m else None
+    if str(inst.get("layer")) == "Q" and unit is not None:
+        # 组名带 ``_u<unit>_``：--keep-etch 的旧合组按 ``_uN_`` 认单元，
+        # 合并面沿用它才能仍旧得到 C 一张、每单元一张（对象数 58/1771）。
+        group, key = f"etch_{chip}_u{unit}", [chip, z, "unit", unit]
+    else:
+        group, key = f"etch_{chip}", [chip, z, "chip", None]
+    kind = inst.get("kind")
+    raw: list[str] = []
+    if kind == "purcell_filter":
+        raw.append(f"gap_bus_{inst['name']}")
+        raw += [f"gap_{s['id']}_{inst['name']}"
+                for s in inst.get("segments") or [] if s.get("role") == "stub"]
+    elif kind == "meander_hanger":
+        raw.append(f"cut_{inst['name']}")
+    return group, key, raw
+
+
+def _polygon_in_world(local_rings, frame):
+    ang, ox, oy = frame
+    rings = []
+    for ring in local_rings:
+        rings.append([_local_to_world(float(x), float(y), ox, oy, ang) for x, y in ring])
+    exterior = list(rings[0])
+    if exterior and exterior[0] == exterior[-1]:
+        exterior = exterior[:-1]
+    holes = []
+    for h in rings[1:]:
+        if h and h[0] == h[-1]:
+            h = h[:-1]
+        if len(h) >= 3:
+            holes.append(h)
+    return Polygon(exterior, holes)
+
+
+def _geometry_rings(geom) -> list[dict]:
+    polys = list(geom.geoms) if geom.geom_type == "MultiPolygon" else [geom]
+    out = []
+    for poly in polys:
+        if poly.geom_type != "Polygon" or poly.is_empty:
+            continue
+        out.append({
+            "exterior": [[float(x), float(y)] for x, y in poly.exterior.coords],
+            "holes": [[[float(x), float(y)] for x, y in r.coords]
+                      for r in poly.interiors],
+        })
+    return out
+
+
+def merge_etches(instances: list[dict], hygiene: dict | None = None) -> list[dict]:
+    """把 local_contours 的 subtract 负片按组做精确 Shapely union。
+
+    只合并已离散的 ``local_rings``；renderer 的 segment 原生弧负片不在
+    这里，保持 raw。任一环非法/union 失败 → 该组 ``status="fallback"``、
+    ``merged_surfaces=[]``，渲染端整组回退原始路径。
+    """
+    hyg = hygiene or {}
+    thr = float(hyg.get("threshold_um", spec.HYGIENE_COLLAPSE_UM))
+    keep = float(hyg.get("keep_min_edge_um", spec.HYGIENE_KEEP_EDGE_UM))
+    buckets: dict[str, dict] = {}
+
+    for inst in instances:
+        group, key, raw_names = _v1_compat_etch_data(inst)
+        frame = (float(inst.get("orientation_deg", 0.0)),
+                 float(inst.get("pos_x_um", 0.0)),
+                 float(inst.get("pos_y_um", 0.0)))
+        b = buckets.setdefault(group, {
+            "group": group, "key": key, "chip": str(inst.get("chip")),
+            "z_um": float(inst.get("z_um", 0.0)),
+            "polys": [], "provenance": [], "raw_parts": [],
+            "raw_points": 0, "raw_n": 0, "error": None,
+        })
+        b["raw_parts"].extend(raw_names)
+        for row in inst.get("local_contours") or []:
+            if not row.get("subtract"):
+                continue
+            lrs = row.get("local_rings") or []
+            for k, lr in enumerate(lrs):
+                serialized = [lr["exterior"]] + list(
+                    lr.get("holes") or lr.get("interiors") or [])
+                b["raw_points"] += sum(len(r) for r in serialized)
+                b["raw_n"] += 1
+                suffix = "" if len(lrs) == 1 else f"_{k}"
+                b["provenance"].append(f"{row['row']}_{inst['name']}{suffix}")
+                try:
+                    good = _hygienic_rings(serialized, thr, keep)
+                    poly = _polygon_in_world(good, frame)
+                    if not poly.is_valid or poly.is_empty:
+                        raise ValueError("invalid contour polygon")
+                except Exception as exc:                    # noqa: BLE001
+                    b["error"] = f"{type(exc).__name__}: {exc}"
+                    continue
+                b["polys"].append(poly)
+
+    groups = []
+    for b in buckets.values():
+        if b["raw_n"] == 0:
+            # 没有轮廓负片的芯片只有 segment 原生弧负片；不生成合并组，
+            # 避免渲染端把空组当成 fallback failure。
+            continue
+        status = "ok"
+        merged: list[dict] = []
+        merged_points = 0
+        if b["error"] or not b["polys"]:
+            status = "fallback"
+        else:
+            try:
+                union = unary_union(b["polys"])
+                if union.is_empty or not union.is_valid:
+                    raise ValueError("union produced empty/invalid geometry")
+            except Exception as exc:                        # noqa: BLE001
+                status = "fallback"
+                b["error"] = f"{type(exc).__name__}: {exc}"
+            else:
+                merged = _geometry_rings(union)
+                if not merged:
+                    status = "fallback"
+                merged_points = sum(
+                    len(s["exterior"]) + sum(len(h) for h in s["holes"]) for s in merged)
+        groups.append({
+            "group": b["group"],
+            "key": b["key"],
+            "chip": b["chip"],
+            "z_um": b["z_um"],
+            "merged_surfaces": merged if status == "ok" else [],
+            "raw_parts": sorted(set(b["raw_parts"])),
+            "status": status,
+            "fidelity": "exact",
+            "sagitta_um": 0.0,
+            "provenance": b["provenance"],
+            "raw_n": b["raw_n"],
+            "raw_points": b["raw_points"],
+            "merged_points": merged_points,
+            "error": b["error"],
+        })
+    return groups
+
+
+_merge_etches_impl = merge_etches
+
+
 def _connections(design, n_units: int) -> list[dict]:
     out = []
     for i in range(n_units):
@@ -686,7 +967,8 @@ def _default_design():
 
 
 def export_netlist(design=None, *, bridges: bool = True,
-                   bridge_mode: str | None = None, **kwargs) -> dict:
+                   bridge_mode: str | None = None, merge_etches: bool = True,
+                   **kwargs) -> dict:
     """从已摆好的设计序列化干净网表。不执行建模操作。
 
     ``design is None`` 时按 ``spec`` 组装默认阵列。
@@ -741,6 +1023,12 @@ def export_netlist(design=None, *, bridges: bool = True,
             "parts": [s["id"] for s in pf["segments"] if s["role"] == "bus"],
         })
 
+    hygiene_block = {
+        "method": "preboolean_collapse",
+        "threshold_um": spec.HYGIENE_COLLAPSE_UM,
+        "keep_min_edge_um": spec.HYGIENE_KEEP_EDGE_UM,
+        "when": "pre_boolean",
+    }
     data = {
         "format": FORMAT,
         "version": FORMAT_VERSION,
@@ -760,12 +1048,7 @@ def export_netlist(design=None, *, bridges: bool = True,
         "bridges": bridge_block,
         "ports": _ports(design, pf),
         "chips": _chips(design),
-        "hygiene": {
-            "method": "preboolean_collapse",
-            "threshold_um": spec.HYGIENE_COLLAPSE_UM,
-            "keep_min_edge_um": spec.HYGIENE_KEEP_EDGE_UM,
-            "when": "pre_boolean",
-        },
+        "hygiene": hygiene_block,
         "derived": {
             "n_units": n_units,
             "L_ext_um": pf["L_ext_um"],
@@ -773,6 +1056,8 @@ def export_netlist(design=None, *, bridges: bool = True,
             "pitch_um": _um(design, spec.PITCH),
         },
     }
+    if merge_etches:
+        data["merged_etches"] = _merge_etches_impl(instances, hygiene_block)
     errs = check_netlist_contract(data)
     if errs:
         raise ValueError("网表合同失败: " + "; ".join(errs))
@@ -835,4 +1120,57 @@ def check_netlist_contract(data: dict) -> list[str]:
             bad.append(f"端口 {p.get('name')} 缺少公式")
     if not (data.get("chips") or data.get("derived")):
         bad.append("缺芯片与派生参数")
+    bad.extend(_merged_etch_contract(data))
+    return bad
+
+
+def _merged_etch_contract(data: dict) -> list[str]:
+    """merged_etches 只在出现时校验；v1 可缺省（原始路径）。"""
+    block = data.get("merged_etches")
+    if block is None:
+        return []
+    groups = block.get("groups") if isinstance(block, dict) else block
+    if not isinstance(groups, list):
+        return ["merged_etches 须是组列表或含 groups 的对象"]
+    # 该组实际拥有的轮廓负片名（与 construct_sheets 同一命名）。
+    expected: dict[str, set[str]] = {}
+    for inst in data.get("instances") or []:
+        gid, _key, _raw = _v1_compat_etch_data(inst)
+        for row in inst.get("local_contours") or []:
+            if not row.get("subtract"):
+                continue
+            lrs = row.get("local_rings") or []
+            for k in range(len(lrs)):
+                suffix = "" if len(lrs) == 1 else f"_{k}"
+                expected.setdefault(gid, set()).add(
+                    f"{row['row']}_{inst['name']}{suffix}")
+    bad = []
+    for g in groups:
+        if not isinstance(g, dict):
+            bad.append("merged_etches 组不是对象")
+            continue
+        gid = g.get("group") or "?"
+        status = g.get("status")
+        if status not in ("ok", "fallback"):
+            bad.append(f"{gid}: status 须为 ok/fallback")
+        if not g.get("chip"):
+            bad.append(f"{gid}: 缺 chip")
+        if status == "ok" and not g.get("merged_surfaces"):
+            bad.append(f"{gid}: ok 组缺 merged_surfaces")
+        if status == "ok" and not g.get("provenance"):
+            bad.append(f"{gid}: ok 组缺 provenance")
+        prov = set(g.get("provenance") or [])
+        exp = expected.get(gid, set())
+        if exp and prov != exp:
+            missing = sorted(exp - prov)[:3]
+            extra = sorted(prov - exp)[:3]
+            bad.append(f"{gid}: provenance 未恰好覆盖轮廓负片 "
+                       f"(missing={missing}, extra={extra})")
+        overlap = prov & set(g.get("raw_parts") or [])
+        if overlap:
+            bad.append(f"{gid}: raw_parts 与 provenance 重叠 {sorted(overlap)[:3]}")
+        for surf in g.get("merged_surfaces") or []:
+            if not (surf.get("exterior") or []):
+                bad.append(f"{gid}: merged_surface 缺 exterior")
+                break
     return bad

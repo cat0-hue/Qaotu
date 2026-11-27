@@ -730,14 +730,61 @@ def _call_attrs_in_source(src: str) -> set[str]:
     return names
 
 
+MERGE_ETCH_FUNCTION = "merge_etches"
+
+
+def _enclosing_functions(src: str):
+    """返回 [(callee_name, enclosing_function_name)]，只看调用表达式。"""
+    out = []
+    try:
+        tree = ast.parse(textwrap.dedent(src))
+    except SyntaxError:
+        return out
+
+    class Visitor(ast.NodeVisitor):
+        def __init__(self):
+            self.stack: list[str] = []
+
+        def visit_FunctionDef(self, node):
+            self.stack.append(node.name)
+            self.generic_visit(node)
+            self.stack.pop()
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_Call(self, node):
+            func = node.func
+            if isinstance(func, ast.Name):
+                name = func.id
+            elif isinstance(func, ast.Attribute):
+                name = func.attr
+            else:
+                name = None
+            if name:
+                out.append((name, self.stack[-1] if self.stack else "<module>"))
+            self.generic_visit(node)
+
+    Visitor().visit(tree)
+    return out
+
+
+def unary_union_violations(src: str) -> list[tuple[str, str]]:
+    """``unary_union`` 只允许出现在 P1 合并负片函数里。"""
+    return [(callee, owner) for callee, owner in _enclosing_functions(src)
+            if callee == "unary_union" and owner != MERGE_ETCH_FUNCTION]
+
+
 def assert_new_export_avoids_modeling_patches():
     src = new_export_sources()
     calls = _call_attrs_in_source(src)
     # 再按块解析，避免整份拼接语法失败时漏检
     # new_export_sources 可能含完整模块；用 AST 调用来判定，文档字符串不算。
-    if "unary_union" in calls:
+    violations = unary_union_violations(src)
+    if violations:
+        where = ", ".join(f"{owner}()" for _, owner in violations)
         raise AssertionError(
-            "export_netlist 新路径仍调用 unary_union。"
+            "export_netlist 新路径在合并负片函数之外调用 unary_union："
+            f"{where}。只允许 merge_etches() 里精确合并轮廓负片；"
             "总线+支节预合并须改为源层对头拼接，由渲染端按声明 unite。"
             "扫描已跟进 exporters/netlist 等实际导出模块。"
         )

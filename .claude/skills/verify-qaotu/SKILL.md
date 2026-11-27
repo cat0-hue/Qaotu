@@ -56,6 +56,15 @@ mkdir "%RUN%"
 .venv\Scripts\python.exe src\out\build_hfss.py --netlist "%RUN%\u10_netlist.json" --dry-run --ports --bridges
 ```
 
+快速冒烟，每次改动先跑，内网建模机约 17 秒（2026-11-27 实测 17.2 s）：
+
+```bat
+cd /d D:\hch\qsim8
+python build_hfss.py --netlist sample_netlist.json --fresh --substrate --airbox --ports --no-fillet
+```
+
+sample 是 5 个实例、19 张构造片、2 个端口；不带 `--bridges`、`--solve`、`--keep-etch`。它验证合同、构造、subtract、unite、端口和失败计数，不是几何验收。完整 10 单元、74 倒角、571 桥仍按下面的门禁和验收跑。
+
 离线门禁，改完先跑，每条都要 `RESULT: PASS`：
 
 ```bat
@@ -79,7 +88,8 @@ GUI 由 agent 驱动无头自检：
 
 1. **动作日志**：`export.log`（`网表 ... 实例 41 桥 571`）。
 2. **合同 + 计划**：`build_hfss --netlist --check` 输出 `netlist ok: 41 instances`；
-   `--dry-run` 输出 `140 张构造片，unite 25 步，倒角目标 74，端口 2，桥 571`。
+   `--dry-run` 默认输出 `100 张构造片`（65 金属 + 20 合并负片 + 15 段负片），
+   `--raw-etch` 输出 `140 张`；两者都是 unite 25 步、倒角目标 74、端口 2、桥 571。
 3. **摘要**：把关键行和网表 sha256 复制到
    `_verify/evidence/<时间戳>/summary.txt`。
 

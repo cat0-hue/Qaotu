@@ -372,6 +372,7 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
          "seeds": len(seeds),
          "note": "每段种子桥按座数 DuplicateAlongLine，不按绝对点逐座建"},
     ]
+    merged_groups = merged_etch_groups(data)
     return {
         "steps": steps,
         "geometry": {"method": "constructive", "uses_segments": True},
@@ -383,6 +384,13 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
         "fillet_exclude": exclude,
         "bridges": steps[6],
         "merge_groups": merge,
+        "merged_etch": {
+            "mode": "prefer_merged" if merged_groups else "raw",
+            "groups": len(merged_groups),
+            "surfaces": sum(len(g.get("merged_surfaces") or [])
+                            for g in merged_groups if g.get("status") == "ok"),
+            "raw_etch_fallback": "--raw-etch",
+        },
         "with_airbox": with_airbox,
     }
 
@@ -408,6 +416,7 @@ def plan_netlist(data):
         "fillet": fillet,
         "bridges": br,
         "hygiene": hy,
+        "merged_etch": rp.get("merged_etch"),
         "already_radiused_excluded": rp.get("already_radiused_excluded"),
     }
 
@@ -1429,6 +1438,13 @@ def build_bridges(hfss, data, cfg):
     if not all_items:
         print("[bridge] JSON 里没有桥，跳过")
         return 0
+    # 子阶段计时：只打印 [perf] bridges.<sub> 行，不并进 render_netlist 的
+    # timings 表——聚合 bridges 已覆盖这一段，重复计入会让分项百分比失真。
+    sub_t: dict[str, float] = {}
+
+    def _add_sub(name: str, seconds: float) -> None:
+        sub_t[name] = sub_t.get(name, 0.0) + seconds
+
     # 带 replicate 的是"谐振器模板"：只建 u0 这一套，再整组按 pitch 复制。
     reps = [b for b in all_items if b.get("replicate")]
     items = [b for b in all_items if not b.get("replicate")]
@@ -1485,16 +1501,20 @@ def build_bridges(hfss, data, cfg):
         bl.sort(key=lambda x: x["xc"])
         for gi, run in enumerate(_split_runs(bl)):
             base = f"AB_{seg}" if gi == 0 else f"AB_{seg}_g{gi}"
+            t = time.perf_counter()
             try:
                 names = _one_bridge(run[0], base)
             except Exception as exc:                    # noqa: BLE001
                 print(f"[bridge] {seg} g{gi} 种子失败 {type(exc).__name__}: {exc}")
                 continue
+            finally:
+                _add_sub("seed", time.perf_counter() - t)
             seeds.append((seg, run, names))
             built += 1
             if len(run) < 2:
                 continue
             dx = run[1]["xc"] - run[0]["xc"]
+            t = time.perf_counter()
             try:
                 # AEDT 的 Numclones 是"总数（含原始对象）"，不是新增份数：
                 # 要 3 座必须传 clones=3；传 2 只会得到 2 座。
@@ -1514,9 +1534,12 @@ def build_bridges(hfss, data, cfg):
                         built += 1
                     except Exception:                   # noqa: BLE001
                         pass
+            finally:
+                _add_sub("duplicate", time.perf_counter() - t)
 
     # ---- 谐振器模板：只建 u0 这一套，再整组按 pitch 复制到其他单元 ----
     if reps:
+        t_tpl = time.perf_counter()
         r0 = reps[0]["replicate"]
         dx = float(r0.get("dx_um", 0.0))
         clones = int(r0.get("clones", 0))
@@ -1549,8 +1572,10 @@ def build_bridges(hfss, data, cfg):
                             built += 1
                         except Exception:               # noqa: BLE001
                             pass
+        _add_sub("template", time.perf_counter() - t_tpl)
 
     # ---- 桥面是二维 Sheet：施加 Perfect E 边界；桥墩是三维 Solid：上面已赋 pec 材料 ----
+    t = time.perf_counter()
     try:
         names = list(hfss.modeler.oeditor.GetMatchedObjectName("AB_*_plate*"))
         names = [n for n in names if n.startswith("AB_")]
@@ -1558,13 +1583,21 @@ def build_bridges(hfss, data, cfg):
             _assign_pec_sheets(hfss, names, boundary_name="AB_Plate_PEC")
     except Exception as exc:
         print(f"[bridge] 桥面 PEC 处理失败 {type(exc).__name__}: {exc}")
+    finally:
+        _add_sub("pec", time.perf_counter() - t)
     # 桥墩材料只对**种子**赋过（每段 2 个），DuplicateAlongLine 复制件自动继承；
     # 不再对全部 500+ 个桥墩逐个赋值+回读（那是 1000+ 次 gRPC，纯浪费）。
+    t = time.perf_counter()
     try:
         _plates = list(hfss.modeler.oeditor.GetMatchedObjectName("AB_*_plate*"))
         print(f"[bridge] 自检：桥面 {len(_plates)} 片（期望 {built}）")
     except Exception:                                   # noqa: BLE001
         pass
+    finally:
+        _add_sub("selfcheck", time.perf_counter() - t)
+    for _name in ("seed", "duplicate", "template", "pec", "selfcheck"):
+        if _name in sub_t:
+            print(f"[perf] bridges.{_name:<12} {sub_t[_name]:8.1f}s", flush=True)
     print(f"[bridge] 共 {built} 座桥，种子 {len(seeds)} 段")
     return built
 
@@ -2033,6 +2066,74 @@ def construct_sheets(netlist: dict):
     return sheets
 
 
+def merged_etch_groups(netlist: dict) -> list[dict]:
+    """读 ``merged_etches``：兼容组列表与 ``{"groups": [...]}`` 两种写法。"""
+    block = netlist.get("merged_etches")
+    groups = block.get("groups") if isinstance(block, dict) else block
+    return [g for g in (groups or []) if isinstance(g, dict)]
+
+
+def merged_etch_plan(netlist: dict, raw_etch: bool = False):
+    """渲染端合并负片消费计划，不碰 AEDT。
+
+    返回 ``(use_merged, merged_sheets, drop_names, failures)``。
+    ``drop_names`` 恰好是要丢弃的 raw 轮廓负片；segment 原生弧负片不在其中。
+    某组 ``status != "ok"`` 或面非法时，该组完全回退 raw，并记一条 failure。
+    """
+    groups = merged_etch_groups(netlist)
+    if raw_etch or not groups:
+        return False, [], set(), []
+    chips = netlist.get("chips") or {}
+    sheets = []
+    drop: set[str] = set()
+    failures: list[str] = []
+    for g in groups:
+        gid = str(g.get("group") or "<unnamed>")
+        if g.get("status") != "ok":
+            failures.append(f"merged_etch {gid}: status={g.get('status') or 'missing'}")
+            continue
+        surfaces = g.get("merged_surfaces") or []
+        chip = g.get("chip")
+        if not surfaces:
+            failures.append(f"merged_etch {gid}: 空 merged_surfaces")
+            continue
+        if not chip or chip not in chips:
+            failures.append(f"merged_etch {gid}: chip={chip} 不在 chips")
+            continue
+        if not (g.get("provenance") or []):
+            failures.append(f"merged_etch {gid}: 缺 provenance，无法丢弃 raw 轮廓")
+            continue
+        z = float(g.get("z_um", (chips.get(chip) or {}).get("z_um", 0.0)))
+        group_sheets = []
+        ok = True
+        for k, surf in enumerate(surfaces):
+            rings = [[(float(x), float(y)) for x, y in surf.get("exterior") or []]]
+            rings += [[(float(x), float(y)) for x, y in h]
+                      for h in surf.get("holes") or []]
+            if len(rings[0]) < 3:
+                failures.append(f"merged_etch {gid}: surface {k} 外环退化")
+                ok = False
+                break
+            name = gid if len(surfaces) == 1 else f"{gid}_{k}"
+            group_sheets.append({"name": name, "member": None, "chip": chip,
+                                 "z_um": z, "rings": rings, "subtract": True})
+        if not ok:
+            continue
+        sheets.extend(group_sheets)
+        drop.update(str(n) for n in g.get("provenance") or [])
+    return True, sheets, drop, failures
+
+
+def negative_sheet_counts(netlist: dict, raw_etch: bool = False) -> dict:
+    """离线统计负片张数：合并面 + 仍按 raw 建的 sheet。"""
+    sheets = construct_sheets(netlist)
+    use_merged, merged, drop, failures = merged_etch_plan(netlist, raw_etch)
+    raw = [s for s in sheets if s["subtract"]
+           and (not use_merged or s["name"] not in drop)]
+    return {"merged": len(merged), "raw": len(raw),
+            "total": len(merged) + len(raw), "failures": failures}
+
+
 def sheet_global_rings(sheet: dict, sagitta_um: float = NETLIST_ARC_SAGITTA_UM):
     """构造片的全局坐标折线环（离线核对 / 间隙用）。"""
     ang, ox, oy = sheet["frame"]
@@ -2287,16 +2388,32 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
     if errs:
         raise ValueError("netlist contract failed: " + "; ".join(errs))
     cfg = dict(CONFIG, **(cfg or {}))
+    # 计时从构造计划开始：之前的 t_all 在 construct_sheets 之后才起，
+    # 纯 Python 的计划阶段（构造片/倒角目标/端口/桥/成对 unite/渲染计划）
+    # 整段时间都不在 [perf] 表里。现在统一归入 plan 阶段。
+    timings: dict[str, float] = {}
+    t_all = time.perf_counter()
+    t = time.perf_counter()
     sheets = construct_sheets(netlist)
+    use_merged, merged_sheets, drop_names, merge_failures = merged_etch_plan(
+        netlist, raw_etch=bool(cfg.get("raw_etch")))
+    if use_merged:
+        sheets = [s for s in sheets if s["name"] not in drop_names]
     targets = feature_fillet_targets(netlist)
     ports = netlist_ports(netlist)
     bridges = netlist_bridge_items(netlist) if with_bridges else []
     steps = unite_steps(netlist)
+    plan = render_plan(netlist, with_airbox=with_airbox)
+    _perf_record(timings, "plan", time.perf_counter() - t,
+                 sheets=len(sheets) + len(merged_sheets), unite_steps=len(steps),
+                 ports=len(ports), bridges=len(bridges))
     summary = {
-        "plan": render_plan(netlist, with_airbox=with_airbox),
-        "n_sheets": len(sheets),
+        "plan": plan,
+        "n_sheets": len(sheets) + len(merged_sheets),
         "n_metal": sum(1 for s in sheets if not s["subtract"]),
-        "n_etch": sum(1 for s in sheets if s["subtract"]),
+        "n_etch": sum(1 for s in sheets if s["subtract"]) + len(merged_sheets),
+        "n_merged_etch": len(merged_sheets),
+        "n_etch_dropped": len(drop_names) if use_merged else 0,
         "unite_steps": steps,
         "fillet_targets": {k: len(v) for k, v in targets.items()},
         "fillet_pending": [p.get("class") for p in
@@ -2306,16 +2423,16 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         "n_bridge_seeds": len({b["segment"] for b in bridges}),
     }
     if hfss is None and not cfg.get("connect"):
-        summary.update(live=False, failures=[], unite_ok=None, fillet_ok=None,
-                       bridges_ok=None)
+        timings["total"] = round(time.perf_counter() - t_all, 1)
+        summary.update(live=False, failures=list(merge_failures), unite_ok=None,
+                       fillet_ok=None, bridges_ok=None, timings=timings)
         print(f"[render] 离线：{summary['n_sheets']} 张构造片，unite {len(steps)} 步，"
               f"倒角目标 {summary['fillet_targets']}，端口 {len(ports)}，"
               f"桥 {len(bridges)} 座（{summary['n_bridge_seeds']} 颗种子）。"
               "未连 AEDT（传 hfss= 或 cfg={'connect': True}）。")
+        _perf_print(timings)
         return summary
 
-    timings: dict[str, float] = {}
-    t_all = time.perf_counter()
     own = hfss is None
     t = time.perf_counter()
     if own:
@@ -2324,7 +2441,7 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
     else:
         _patch_material_check(hfss.modeler)
     _perf_record(timings, "connect", time.perf_counter() - t, own=own)
-    failures = []
+    failures = list(merge_failures)
     t0 = time.perf_counter()
     chips = netlist.get("chips") or {}
     name_of = {}                       # merge 成员名 → AEDT 对象名
@@ -2359,9 +2476,24 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                 if sh.get("member"):
                     name_of[sh["member"]] = made
             _set_wcs(hfss, "Global")
+        # 合并负片是全局坐标面，按组自带的 z 在 Global 建一张 sheet。
+        if merged_sheets:
+            _set_wcs(hfss, "Global")
+            for sh in merged_sheets:
+                if sh["chip"] not in chips:
+                    failures.append(f"construct {sh['name']}: chip 不在网表")
+                    continue
+                made = add_sheet(hfss.modeler, sh["name"], sh["rings"], sh["z_um"])
+                if not made:
+                    failures.append(f"construct {sh['name']}")
+                    continue
+                etches.setdefault(sh["chip"], []).append(made)
         _PART_CS = "Global"
-        _perf_record(timings, "construct", time.perf_counter() - t, sheets=len(sheets))
-        print(f"[render] 构造 {len(sheets)} 张，用时 {time.perf_counter() - t0:.1f}s", flush=True)
+        _perf_record(timings, "construct", time.perf_counter() - t,
+                     sheets=len(sheets) + len(merged_sheets))
+        print(f"[render] 构造 {len(sheets) + len(merged_sheets)} 张"
+              f"（合并负片 {len(merged_sheets)}），用时 {time.perf_counter() - t0:.1f}s",
+              flush=True)
         # ---- 3) 减负片：地 − (负片 ∪ 金属)，再删负片 ----
         t_sub = t_clean = 0.0
         for chip in chips:
@@ -2374,7 +2506,10 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                 hfss.modeler.subtract(gnd, tools, keep_originals=True)
             except Exception as exc:                        # noqa: BLE001
                 failures.append(f"subtract {chip}: {type(exc).__name__}: {exc}")
-            t_sub += time.perf_counter() - t
+            dt_sub = time.perf_counter() - t
+            t_sub += dt_sub
+            print(f"[perf] subtract chip={chip} {dt_sub:.1f}s "
+                  f"(tools={len(tools)})", flush=True)
             t = time.perf_counter()
             if etches.get(chip) and not cfg.get("keep_etch"):
                 try:
@@ -2382,6 +2517,9 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                 except Exception as exc:                    # noqa: BLE001
                     failures.append(f"delete etches {chip}: {type(exc).__name__}")
             elif etches.get(chip):
+                # 仍按旧粒度留片：C 一张、Q 每单元一张。合并面已做几何 union，
+                # 这次 union 只是把 35 张并成 11 个对象（旧路径是 75 张），
+                # 保住 58/1771 对象基线，也让 --raw-etch 与合并路径可直接对照。
                 etch_keep += _merge_kept_etches(hfss, chip, etches[chip], failures)
             t_clean += time.perf_counter() - t
         _perf_record(timings, "subtract", t_sub, chips=len(chips))
@@ -2735,6 +2873,8 @@ def main(argv=None) -> int:
                     help="把负片设为 non-model（参考实现默认不做：可能丢网格）")
     ap.add_argument("--keep-etch", action="store_true",
                     help="相减后保留负片 sheet（默认删除）")
+    ap.add_argument("--raw-etch", action="store_true",
+                    help="忽略 merged_etches，按原始负片路径构造（A/B 对照/兜底）")
     ap.add_argument("--bridges", action="store_true", help="建空气桥")
     ap.add_argument("--color", dest="color", action="store_true", default=True,
                     help="启用对象上色（默认开启）")
@@ -2773,6 +2913,10 @@ def main(argv=None) -> int:
 
 def _main_netlist(args) -> int:
     """``--netlist`` 入口：干净网表 → render_netlist（相对 CS 构造 → 减 → unite → 倒角 → 端口 → 种子桥）。"""
+    # 外层计时：connect / release 不在 render_netlist 的内层表里（那里 own=False
+    # 时两者都近似 0），单独记在这里，再加一条 main.wall 与进程墙钟对账。
+    main_timings: dict[str, float] = {}
+    t_wall = time.perf_counter()
     path = Path(args.netlist)
     if not path.exists():
         raise SystemExit(f"netlist not found: {path}")
@@ -2789,9 +2933,11 @@ def _main_netlist(args) -> int:
     if args.check:
         return 0
     if args.dry_run:
-        render_netlist(data, with_ports=bool(args.ports), with_bridges=bool(args.bridges),
+        render_netlist(data, cfg={"raw_etch": args.raw_etch},
+                       with_ports=bool(args.ports), with_bridges=bool(args.bridges),
                        with_substrate=args.substrate, with_airbox=args.airbox,
                        fillet=not args.no_fillet)
+        _perf_record(main_timings, "main.wall", time.perf_counter() - t_wall)
         return 0
     stamp = time.strftime("%Y%m%d_%H%M%S")
     proj = args.project if args.reuse_project else f"{args.project}_{stamp}"
@@ -2799,7 +2945,8 @@ def _main_netlist(args) -> int:
                project_dir=args.project_dir, aedt_version=args.aedt_version,
                machine=args.machine, port=args.port, color=args.color,
                port_termination=args.port_termination, port_ohm=args.port_ohm,
-               keep_etch=args.keep_etch, close_desktop=args.close_desktop,
+               keep_etch=args.keep_etch, raw_etch=args.raw_etch,
+               close_desktop=args.close_desktop,
                non_graphical=bool(args.non_graphical), connect=True, release=False,
                reuse_project=bool(args.reuse_project), solve=bool(args.solve), eigen_min_ghz=args.eigen_min_ghz,
                eigen_modes=args.eigen_modes, eigen_passes=args.eigen_passes,
@@ -2811,7 +2958,9 @@ def _main_netlist(args) -> int:
           f"new_desktop={cfg['new_desktop']}）...", flush=True)
     hfss = None
     try:
+        t = time.perf_counter()
         hfss = connect(cfg)
+        _perf_record(main_timings, "main.connect", time.perf_counter() - t)
         if args.fresh:
             try:
                 hfss.insert_design(cfg["design"], solution_type=cfg["solution_type"])
@@ -2835,7 +2984,11 @@ def _main_netlist(args) -> int:
                 print("  -", msg)
         return exit_code_for(failures)
     finally:
+        t = time.perf_counter()
         finish_session(hfss, cfg)
+        _perf_record(main_timings, "main.release", time.perf_counter() - t,
+                     session=hfss is not None)
+        _perf_record(main_timings, "main.wall", time.perf_counter() - t_wall)
 
 
 if __name__ == "__main__":
