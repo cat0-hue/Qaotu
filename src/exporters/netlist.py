@@ -9,6 +9,8 @@ P1 ``merge_etches``：把已经序列化、已离散的轮廓负片做一次精�
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
 from functools import lru_cache
@@ -951,6 +953,193 @@ def _chips(design) -> dict:
     return out
 
 
+# =====================================================================
+# 逐点相同的实例组（v1 附加块：replica_groups）
+#
+# FlipUnit 十个实例的 local_contours / segments 完全一致，帧只差整数倍
+# pitch。导出端证明这一点，渲染端只建模板一套，再用 DuplicateAlongLine
+# 沿 +x 复制。判据严格：轮廓/段哈希、z、朝向都相同，且每个成员的帧
+# 恰好等于模板 + index*pitch；不满足的实例不进组。
+# =====================================================================
+
+REPLICA_TOL_UM = 1e-6
+REPLICA_KINDS = frozenset({"flip_unit"})
+
+
+def _replica_hash(obj) -> str:
+    payload = json.dumps(obj, ensure_ascii=False, sort_keys=True,
+                         separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _pos_um(inst: dict) -> tuple[float, float]:
+    return (float(inst.get("pos_x_um", 0.0)),
+            float(inst.get("pos_y_um", 0.0)))
+
+
+def _replica_runs(items: list[dict]) -> list[list[dict]]:
+    """按 +x 切成帧间距恒定的连续段。段内第 i 项 = 首项 + i*pitch。"""
+    runs: list[list[dict]] = []
+    run = [items[0]]
+    pitch = None
+    for inst in items[1:]:
+        x, y = _pos_um(inst)
+        if pitch is None:
+            bx, by = _pos_um(run[0])
+            step = (x - bx, y - by)
+            # 只能沿 +x 复制；dy 必须为 0，否则渲染端的 [dx,0,0] 不成立。
+            if step[0] > REPLICA_TOL_UM and abs(step[1]) <= REPLICA_TOL_UM:
+                pitch = step
+                run.append(inst)
+            else:
+                runs.append(run)
+                run = [inst]
+            continue
+        bx, by = _pos_um(run[0])
+        ex, ey = bx + len(run) * pitch[0], by + len(run) * pitch[1]
+        if abs(x - ex) <= REPLICA_TOL_UM and abs(y - ey) <= REPLICA_TOL_UM:
+            run.append(inst)
+        else:
+            runs.append(run)
+            run = [inst]
+            pitch = None
+    runs.append(run)
+    return runs
+
+
+def _replica_groups(instances: list[dict]) -> list[dict]:
+    """找出可以“建一套 + 沿 +x 复制”的实例组。只认 FlipUnit。"""
+    buckets: dict[tuple, list[dict]] = {}
+    for inst in instances:
+        if inst.get("kind") not in REPLICA_KINDS:
+            continue
+        contours = inst.get("local_contours") or []
+        if not contours:
+            continue
+        key = (
+            str(inst.get("kind")),
+            str(inst.get("chip")),
+            round(float(inst.get("z_um", 0.0)), 6),
+            round(float(inst.get("orientation_deg", 0.0)), 6),
+            _replica_hash(contours),
+            _replica_hash(inst.get("segments") or []),
+        )
+        buckets.setdefault(key, []).append(inst)
+
+    groups = []
+    for items in buckets.values():
+        if len(items) < 2:
+            continue
+        items = sorted(items, key=lambda i: (_pos_um(i), str(i.get("name"))))
+        for run in _replica_runs(items):
+            if len(run) < 2:
+                continue
+            base = run[0]
+            dx, dy = _pos_um(run[1])
+            bx, by = _pos_um(base)
+            # 不四舍五入：复制件位置靠这个数与模板相加，保住浮点精度。
+            pitch = [dx - bx, dy - by, 0.0]
+            groups.append({
+                "group": f"replica_{base.get('kind')}_{base.get('name')}",
+                "kind": str(base.get("kind")),
+                "chip": str(base.get("chip")),
+                "template": str(base.get("name")),
+                "members": [str(i.get("name")) for i in run],
+                "pitch_um": pitch,
+            })
+    return sorted(groups, key=lambda g: (g["chip"], g["kind"], g["template"]))
+
+
+def _as_float(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _replica_contract(data: dict) -> list[str]:
+    """replica_groups 只在出现时校验；缺省走原始逐实例路径。"""
+    block = data.get("replica_groups")
+    if block is None:
+        return []
+    if not isinstance(block, list):
+        return ["replica_groups 须是组列表"]
+    inst = {str(i.get("name")): i for i in data.get("instances") or []}
+    bad: list[str] = []
+    claimed: set[str] = set()
+    group_names: set[str] = set()
+    for g in block:
+        if not isinstance(g, dict):
+            bad.append("replica_groups 组不是对象")
+            continue
+        gid = str(g.get("group") or "?")
+        if gid in group_names:
+            bad.append(f"replica {gid}: 组名重复")
+        group_names.add(gid)
+        template = g.get("template")
+        members = g.get("members")
+        if not template or str(template) not in inst:
+            bad.append(f"replica {gid}: 模板 {template!r} 不在 instances")
+            continue
+        template = str(template)
+        if not isinstance(members, list) or len(members) < 2:
+            bad.append(f"replica {gid}: members 至少 2 个")
+            continue
+        members = [str(m) for m in members]
+        if len(set(members)) != len(members):
+            bad.append(f"replica {gid}: members 有重复")
+        if template not in members:
+            bad.append(f"replica {gid}: members 不含模板")
+        if members[0] != template:
+            bad.append(f"replica {gid}: template 须是 +x 排序后的第一个成员")
+        overlap = claimed & set(members)
+        if overlap:
+            bad.append(f"replica {gid}: 成员已在其他组 {sorted(overlap)[:3]}")
+        claimed |= set(members)
+        pitch = g.get("pitch_um")
+        if not isinstance(pitch, list) or len(pitch) != 3:
+            bad.append(f"replica {gid}: pitch_um 须是 [dx,dy,dz]")
+            continue
+        dx, dy, dz = (_as_float(v) for v in pitch)
+        if dx is None or dy is None or dz is None:
+            bad.append(f"replica {gid}: pitch_um 不是数字")
+            continue
+        if dx <= REPLICA_TOL_UM:
+            bad.append(f"replica {gid}: pitch dx 须 > 0")
+        if abs(dy) > REPLICA_TOL_UM or abs(dz) > REPLICA_TOL_UM:
+            bad.append(f"replica {gid}: 只沿 +x 复制，pitch dy/dz 须为 0")
+        base = inst[template]
+        base_hash = _replica_hash(base.get("local_contours") or [])
+        seg_hash = _replica_hash(base.get("segments") or [])
+        bx, by = _pos_um(base)
+        bz = _as_float(base.get("z_um", 0.0))
+        bang = _as_float(base.get("orientation_deg", 0.0))
+        for idx, m in enumerate(members):
+            if m not in inst:
+                bad.append(f"replica {gid}: 成员 {m} 不在 instances")
+                continue
+            mi = inst[m]
+            if (str(mi.get("kind")) != str(base.get("kind"))
+                    or str(mi.get("chip")) != str(base.get("chip"))):
+                bad.append(f"replica {gid}: {m} 的 kind/chip 与模板不同")
+            if _replica_hash(mi.get("local_contours") or []) != base_hash:
+                bad.append(f"replica {gid}: {m} 的 local_contours 与模板不同")
+            if _replica_hash(mi.get("segments") or []) != seg_hash:
+                bad.append(f"replica {gid}: {m} 的 segments 与模板不同")
+            z = _as_float(mi.get("z_um", 0.0))
+            ang = _as_float(mi.get("orientation_deg", 0.0))
+            if z is None or bz is None or abs(z - bz) > REPLICA_TOL_UM:
+                bad.append(f"replica {gid}: {m} 的 z_um 与模板不同")
+            if ang is None or bang is None or abs(ang - bang) > REPLICA_TOL_UM:
+                bad.append(f"replica {gid}: {m} 的 orientation_deg 与模板不同")
+            ex, ey = bx + idx * dx, by + idx * dy
+            mx, my = _pos_um(mi)
+            if (abs(mx - ex) > REPLICA_TOL_UM
+                    or abs(my - ey) > REPLICA_TOL_UM):
+                bad.append(f"replica {gid}: {m} 的帧差 != {idx}*pitch")
+    return bad
+
+
 @lru_cache(maxsize=1)
 def _default_design():
     """按 spec 组装默认阵列（export_netlist(design=None) 使用）。"""
@@ -1029,6 +1218,7 @@ def export_netlist(design=None, *, bridges: bool = True,
         "keep_min_edge_um": spec.HYGIENE_KEEP_EDGE_UM,
         "when": "pre_boolean",
     }
+    replica_groups = _replica_groups(instances)
     data = {
         "format": FORMAT,
         "version": FORMAT_VERSION,
@@ -1049,6 +1239,7 @@ def export_netlist(design=None, *, bridges: bool = True,
         "ports": _ports(design, pf),
         "chips": _chips(design),
         "hygiene": hygiene_block,
+        "replica_groups": replica_groups,
         "derived": {
             "n_units": n_units,
             "L_ext_um": pf["L_ext_um"],
@@ -1121,6 +1312,7 @@ def check_netlist_contract(data: dict) -> list[str]:
     if not (data.get("chips") or data.get("derived")):
         bad.append("缺芯片与派生参数")
     bad.extend(_merged_etch_contract(data))
+    bad.extend(_replica_contract(data))
     return bad
 
 

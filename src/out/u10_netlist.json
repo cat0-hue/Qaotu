@@ -325091,6 +325091,31 @@
   "keep_min_edge_um": 3.0,
   "when": "pre_boolean"
  },
+ "replica_groups": [
+  {
+   "group": "replica_flip_unit_u0_unit",
+   "kind": "flip_unit",
+   "chip": "Q_chip",
+   "template": "u0_unit",
+   "members": [
+    "u0_unit",
+    "u1_unit",
+    "u2_unit",
+    "u3_unit",
+    "u4_unit",
+    "u5_unit",
+    "u6_unit",
+    "u7_unit",
+    "u8_unit",
+    "u9_unit"
+   ],
+   "pitch_um": [
+    2262.742,
+    0.0,
+    0.0
+   ]
+  }
+ ],
  "derived": {
   "n_units": 10,
   "L_ext_um": 4200.0,

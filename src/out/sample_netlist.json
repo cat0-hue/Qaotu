@@ -33074,6 +33074,7 @@
   "keep_min_edge_um": 3.0,
   "when": "pre_boolean"
  },
+ "replica_groups": [],
  "derived": {
   "n_units": 1,
   "L_ext_um": 1000.0,

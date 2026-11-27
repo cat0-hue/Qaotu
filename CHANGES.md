@@ -1,5 +1,20 @@
 # 变更说明
 
+## 2026-11-27 FlipUnit 模板复制
+
+- 网表新增附加块 `replica_groups`：十个 FlipUnit 的 `local_contours` /
+  `segments` 哈希、`z_um`、朝向完全一致，帧只差整数倍 2262.742 µm。导出端
+  逐项校验后才入组；合同与渲染前检查各有一份独立实现（建模机要能单文件运行）。
+- 渲染端只建模板一套，再在 Global 沿 +x `DuplicateAlongLine` 复制；复制件按
+  `subtract` 回填 `metals`/`etches`。复制失败（返回空/抛错/数量不符）逐成员
+  回退建，对象数不变。
+- u10 构造：100 张 → 64 次建面 + 4 次复制（36 张复制件）；`--raw-etch` 140 →
+  68 + 8。对象总数仍是 58/1771（待内网复核）。
+- 新增 `tests/test_replica_groups.py`（9 项）；三个交付网表重新导出，
+  `VARIABLES.md` 的哈希已更新。
+- 已知边界：`--raw-etch --keep-etch` 下复制出的负片名字不含 `_uN_`，
+  `_merge_kept_etches` 可能并入 `etch_Q_chip`；默认合并负片路径不受影响。
+
 ## 2026-11-27 subtract 形状校验改为可选
 
 - 全量在 Q 片 subtract 之后仍会长时间停顿：形状校验要读整张地的拓扑

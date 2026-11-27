@@ -86,6 +86,7 @@ calls=3 done=17`、桥 158/158。完整 10 单元、74 倒角、571 桥仍按下
 .venv\Scripts\python.exe src\tests\test_merged_etch.py
 .venv\Scripts\python.exe src\tests\test_build_guards.py
 .venv\Scripts\python.exe src\tests\test_render_batching.py
+.venv\Scripts\python.exe src\tests\test_replica_groups.py
 ```
 
 导出结果按源码内容指纹缓存在 `src/out/_verify/tests_cache/`：改 `spec.py`、

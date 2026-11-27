@@ -30,6 +30,7 @@ JSON 里有什么（单位 µm）
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -226,7 +227,138 @@ def check_netlist(data: dict) -> list[str]:
     units = data.get("units") or {}
     if units.get("length") not in ("um", "µm"):
         errs.append("units.length must be um")
+    errs.extend(_replica_contract(data))
     return errs
+
+
+# ---------------- replica_groups：模板 + DuplicateAlongLine ----------------
+# 与 exporters/netlist.py 的同名校验保持一份独立实现：本文件要能单文件
+# 拷到建模机运行，不能 import Qaotu。
+
+REPLICA_TOL_UM = 1e-6
+
+
+def _replica_hash(obj) -> str:
+    payload = json.dumps(obj, ensure_ascii=False, sort_keys=True,
+                         separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _as_float(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _replica_contract(data: dict) -> list[str]:
+    """replica_groups 只在出现时校验；缺省走原始逐实例路径。"""
+    block = data.get("replica_groups")
+    if block is None:
+        return []
+    if not isinstance(block, list):
+        return ["replica_groups 须是组列表"]
+    inst = {str(i.get("name")): i for i in data.get("instances") or []}
+    bad: list[str] = []
+    claimed: set[str] = set()
+    group_names: set[str] = set()
+    for g in block:
+        if not isinstance(g, dict):
+            bad.append("replica_groups 组不是对象")
+            continue
+        gid = str(g.get("group") or "?")
+        if gid in group_names:
+            bad.append(f"replica {gid}: 组名重复")
+        group_names.add(gid)
+        template = g.get("template")
+        members = g.get("members")
+        if not template or str(template) not in inst:
+            bad.append(f"replica {gid}: 模板 {template!r} 不在 instances")
+            continue
+        template = str(template)
+        if not isinstance(members, list) or len(members) < 2:
+            bad.append(f"replica {gid}: members 至少 2 个")
+            continue
+        members = [str(m) for m in members]
+        if len(set(members)) != len(members):
+            bad.append(f"replica {gid}: members 有重复")
+        if template not in members:
+            bad.append(f"replica {gid}: members 不含模板")
+        if members[0] != template:
+            bad.append(f"replica {gid}: template 须是 +x 排序后的第一个成员")
+        overlap = claimed & set(members)
+        if overlap:
+            bad.append(f"replica {gid}: 成员已在其他组 {sorted(overlap)[:3]}")
+        claimed |= set(members)
+        pitch = g.get("pitch_um")
+        if not isinstance(pitch, list) or len(pitch) != 3:
+            bad.append(f"replica {gid}: pitch_um 须是 [dx,dy,dz]")
+            continue
+        dx, dy, dz = (_as_float(v) for v in pitch)
+        if dx is None or dy is None or dz is None:
+            bad.append(f"replica {gid}: pitch_um 不是数字")
+            continue
+        if dx <= REPLICA_TOL_UM:
+            bad.append(f"replica {gid}: pitch dx 须 > 0")
+        if abs(dy) > REPLICA_TOL_UM or abs(dz) > REPLICA_TOL_UM:
+            bad.append(f"replica {gid}: 只沿 +x 复制，pitch dy/dz 须为 0")
+        base = inst[template]
+        base_hash = _replica_hash(base.get("local_contours") or [])
+        seg_hash = _replica_hash(base.get("segments") or [])
+        bx, by = (float(base.get("pos_x_um", 0.0)),
+                  float(base.get("pos_y_um", 0.0)))
+        bz = _as_float(base.get("z_um", 0.0))
+        bang = _as_float(base.get("orientation_deg", 0.0))
+        for idx, m in enumerate(members):
+            if m not in inst:
+                bad.append(f"replica {gid}: 成员 {m} 不在 instances")
+                continue
+            mi = inst[m]
+            if (str(mi.get("kind")) != str(base.get("kind"))
+                    or str(mi.get("chip")) != str(base.get("chip"))):
+                bad.append(f"replica {gid}: {m} 的 kind/chip 与模板不同")
+            if _replica_hash(mi.get("local_contours") or []) != base_hash:
+                bad.append(f"replica {gid}: {m} 的 local_contours 与模板不同")
+            if _replica_hash(mi.get("segments") or []) != seg_hash:
+                bad.append(f"replica {gid}: {m} 的 segments 与模板不同")
+            z = _as_float(mi.get("z_um", 0.0))
+            ang = _as_float(mi.get("orientation_deg", 0.0))
+            if z is None or bz is None or abs(z - bz) > REPLICA_TOL_UM:
+                bad.append(f"replica {gid}: {m} 的 z_um 与模板不同")
+            if ang is None or bang is None or abs(ang - bang) > REPLICA_TOL_UM:
+                bad.append(f"replica {gid}: {m} 的 orientation_deg 与模板不同")
+            ex, ey = bx + idx * dx, by + idx * dy
+            mx, my = (float(mi.get("pos_x_um", 0.0)),
+                      float(mi.get("pos_y_um", 0.0)))
+            if (abs(mx - ex) > REPLICA_TOL_UM
+                    or abs(my - ey) > REPLICA_TOL_UM):
+                bad.append(f"replica {gid}: {m} 的帧差 != {idx}*pitch")
+    return bad
+
+
+def replica_plan(netlist: dict) -> dict:
+    """replica_groups → 渲染计划：非模板成员跳建，模板建完再复制。
+
+    返回 ``{"groups": [...], "skip": set(非模板成员), "by_template": {...}}``。
+    结构合法性由 ``check_netlist`` 里的 ``_replica_contract`` 先保证。
+    """
+    groups = []
+    skip: set[str] = set()
+    by_template: dict[str, dict] = {}
+    for g in netlist.get("replica_groups") or []:
+        if not isinstance(g, dict):
+            continue
+        template = str(g.get("template") or "")
+        members = [str(m) for m in g.get("members") or []]
+        if not template or template not in members:
+            continue
+        pitch = [float(v) for v in (g.get("pitch_um") or [0.0, 0.0, 0.0])]
+        grp = {"group": str(g.get("group") or template),
+               "template": template, "members": members, "pitch_um": pitch}
+        groups.append(grp)
+        by_template[template] = grp
+        skip.update(m for m in members if m != template)
+    return {"groups": groups, "skip": skip, "by_template": by_template}
 
 
 def collapse_pseudo_edges(rings, threshold_um, keep_min_edge_um):
@@ -2893,6 +3025,54 @@ def _draw_ground(hfss, chip: str, info: dict) -> str:
                                            "z_um": float(info.get("z_um", 0.0))})
 
 
+def _draw_sheet_list(hfss, sheets, metals, etches, name_of, failures):
+    """在当前 CS 里画一组 sheet；返回 [(sheet, 对象名或 None)]，顺序不变。"""
+    drawn = []
+    for sh in sheets:
+        made = _draw_local_sheet(hfss, sh)
+        if not made:
+            failures.append(f"construct {sh['name']}")
+            drawn.append((sh, None))
+            continue
+        (etches if sh["subtract"] else metals).setdefault(sh["chip"], []).append(made)
+        if sh.get("member"):
+            name_of[sh["member"]] = made
+        drawn.append((sh, made))
+    return drawn
+
+
+def _duplicate_sheet(hfss, source: str, dx_um: float, n_total: int):
+    """沿 +x 复制一张模板 sheet。
+
+    ``clones`` 是 AEDT 的 Numclones（含原始对象），要 n 个成员传 n。
+    返回 ``(新对象名列表, None)``；失败返回 ``(None, 原因)``。数量不对时
+    先删掉已返回的复制件，再由调用方逐个成员回退建，避免多对象。
+    """
+    want = int(n_total) - 1
+    if want <= 0:
+        return [], None
+    try:
+        res = hfss.modeler.duplicate_along_line(
+            [source], [f"{float(dx_um):.6f}um", "0um", "0um"],
+            clones=int(n_total), duplicate_assignment=False)
+    except Exception as exc:                            # noqa: BLE001
+        return None, f"{type(exc).__name__}: {exc}"
+    if not res:
+        return None, "DuplicateAlongLine 返回空"
+    try:
+        items = [res] if isinstance(res, str) else list(res)
+    except TypeError:
+        return None, f"返回值不是对象名列表（{type(res).__name__}）"
+    # pyaedt 可能返回 Object3d 而不是名字；后面的 PEC/subtract 都按名字查存活，
+    # 这里统一成对象名。有的版本把原对象也列在返回值里，原对象不能再计入复制件。
+    names = [getattr(n, "name", n) for n in items]
+    names = [str(n) for n in names if str(n) != source]
+    if len(names) != want:
+        _delete_quietly(hfss.modeler, names)
+        return None, f"返回 {len(names)} 个新对象，应为 {want}"
+    return names, None
+
+
 def _perf_record(timings: dict, name: str, seconds: float, **extra) -> None:
     timings[name] = round(timings.get(name, 0.0) + seconds, 1)
     tail = " ".join(f"{k}={v}" for k, v in extra.items())
@@ -2939,6 +3119,7 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         netlist, raw_etch=bool(cfg.get("raw_etch")))
     if use_merged:
         sheets = [s for s in sheets if s["name"] not in drop_names]
+    replicas = replica_plan(netlist)
     targets = feature_fillet_targets(netlist)
     ports = netlist_ports(netlist)
     bridges = netlist_bridge_items(netlist) if with_bridges else []
@@ -2954,6 +3135,8 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         "n_etch": sum(1 for s in sheets if s["subtract"]) + len(merged_sheets),
         "n_merged_etch": len(merged_sheets),
         "n_etch_dropped": len(drop_names) if use_merged else 0,
+        "n_replica_groups": len(replicas["groups"]),
+        "n_replica_copies": 0,
         "unite_steps": steps,
         "fillet_targets": {k: len(v) for k, v in targets.items()},
         "fillet_pending": [p.get("class") for p in
@@ -3002,20 +3185,64 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         for sh in sheets:
             by_inst.setdefault(sh["inst"], []).append(sh)
         insts = {i["name"]: i for i in netlist["instances"]}
+        replica_skip = replicas["skip"]
+        replica_by_template = replicas["by_template"]
+        template_drawn = {}
         for iname, group in by_inst.items():
+            if iname in replica_skip:
+                continue                       # 模板建完统一复制，见下面
             inst = insts[iname]
             z = float(inst.get("z_um", (chips.get(inst.get("chip")) or {}).get("z_um", 0.0)))
             cs = _instance_cs(hfss, inst, z)
             _set_wcs(hfss, cs)
-            for sh in group:
-                made = _draw_local_sheet(hfss, sh)
-                if not made:
-                    failures.append(f"construct {sh['name']}")
-                    continue
-                (etches if sh["subtract"] else metals).setdefault(sh["chip"], []).append(made)
-                if sh.get("member"):
-                    name_of[sh["member"]] = made
+            drawn = _draw_sheet_list(hfss, group, metals, etches, name_of, failures)
+            if iname in replica_by_template:
+                template_drawn[iname] = drawn
             _set_wcs(hfss, "Global")
+        # 模板实例建完后，在 Global 里沿 +x 复制；复制失败只对缺的成员回退。
+        replicated = 0
+        for tname, drawn in template_drawn.items():
+            grp = replica_by_template[tname]
+            members = [m for m in grp["members"] if m != tname]
+            dx = float(grp["pitch_um"][0])
+            missing: dict[str, list[int]] = {}
+            for idx, (sh, made) in enumerate(drawn):
+                if made is None:
+                    for m in members:
+                        missing.setdefault(m, []).append(idx)
+                    continue
+                copies, err = _duplicate_sheet(hfss, made, dx, len(grp["members"]))
+                if copies is None:
+                    failures.append(f"replica {grp['group']} {sh['name']}: {err}")
+                    print(f"[replica] {grp['group']} {sh['name']} 复制失败"
+                          f"（{err}），逐个成员回退", flush=True)
+                    for m in members:
+                        missing.setdefault(m, []).append(idx)
+                    continue
+                # 复制件不进 name_of：FlipUnit 不属于任何 merge 组，倒角也只在地面上。
+                (etches if sh["subtract"] else metals).setdefault(
+                    sh["chip"], []).extend(copies)
+                replicated += len(copies)
+            for m, idxs in missing.items():
+                inst = insts.get(m)
+                member_sheets = by_inst.get(m) or []
+                if inst is None:
+                    failures.append(f"replica {grp['group']}: 成员 {m} 不在 instances")
+                    continue
+                z = float(inst.get("z_um",
+                                    (chips.get(inst.get("chip")) or {}).get("z_um", 0.0)))
+                _set_wcs(hfss, _instance_cs(hfss, inst, z))
+                for idx in idxs:
+                    if idx >= len(member_sheets):
+                        failures.append(
+                            f"replica {grp['group']} {m}: 缺第 {idx} 张 sheet 定义")
+                        continue
+                    _draw_sheet_list(hfss, [member_sheets[idx]], metals, etches,
+                                     name_of, failures)
+                _set_wcs(hfss, "Global")
+            print(f"[replica] {grp['group']}: 模板 {tname}，{len(members)} 个成员"
+                  f"（回退 {len(missing)} 个）", flush=True)
+        summary["n_replica_copies"] = replicated
         # 合并负片是全局坐标面，按组自带的 z 在 Global 建一张 sheet。
         if merged_sheets:
             _set_wcs(hfss, "Global")
@@ -3030,10 +3257,11 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                 etches.setdefault(sh["chip"], []).append(made)
         _PART_CS = "Global"
         _perf_record(timings, "construct", time.perf_counter() - t,
-                     sheets=len(sheets) + len(merged_sheets))
+                     sheets=len(sheets) + len(merged_sheets),
+                     replicas=replicated)
         print(f"[render] 构造 {len(sheets) + len(merged_sheets)} 张"
-              f"（合并负片 {len(merged_sheets)}），用时 {time.perf_counter() - t0:.1f}s",
-              flush=True)
+              f"（合并负片 {len(merged_sheets)}，复制 {replicated} 张），"
+              f"用时 {time.perf_counter() - t0:.1f}s", flush=True)
         # ---- 3) 减负片：地 − (负片 ∪ 金属)，再删负片 ----
         t_sub = t_clean = 0.0
         for chip in chips:
