@@ -3042,35 +3042,36 @@ def _draw_sheet_list(hfss, sheets, metals, etches, name_of, failures):
 
 
 def _duplicate_sheet(hfss, source: str, dx_um: float, n_total: int):
-    """沿 +x 复制一张模板 sheet。
+    """沿 +x 复制一张模板 sheet，返回 (新对象名列表, None) 或 (None, 原因)。
 
-    ``clones`` 是 AEDT 的 Numclones（含原始对象），要 n 个成员传 n。
-    返回 ``(新对象名列表, None)``；失败返回 ``(None, 原因)``。数量不对时
-    先删掉已返回的复制件，再由调用方逐个成员回退建，避免多对象。
+    AEDT 的 ``Numclones`` 在 2024.2 上对单对象实测是“新增份数”而不是
+    “含原始的总数”（传 2 得到 2 个新对象），和桥的种子复制不同。这里不猜
+    语义：用调用前后的对象名差集数实际新增数，先按 ``n_total`` 试；若多出
+    一份就删掉、按 ``n_total-1`` 重试一次。多出来的复制件必须删干净，
+    绝不按返回值计数。
     """
     want = int(n_total) - 1
     if want <= 0:
         return [], None
-    try:
-        res = hfss.modeler.duplicate_along_line(
-            [source], [f"{float(dx_um):.6f}um", "0um", "0um"],
-            clones=int(n_total), duplicate_assignment=False)
-    except Exception as exc:                            # noqa: BLE001
-        return None, f"{type(exc).__name__}: {exc}"
-    if not res:
-        return None, "DuplicateAlongLine 返回空"
-    try:
-        items = [res] if isinstance(res, str) else list(res)
-    except TypeError:
-        return None, f"返回值不是对象名列表（{type(res).__name__}）"
-    # pyaedt 可能返回 Object3d 而不是名字；后面的 PEC/subtract 都按名字查存活，
-    # 这里统一成对象名。有的版本把原对象也列在返回值里，原对象不能再计入复制件。
-    names = [getattr(n, "name", n) for n in items]
-    names = [str(n) for n in names if str(n) != source]
-    if len(names) != want:
-        _delete_quietly(hfss.modeler, names)
-        return None, f"返回 {len(names)} 个新对象，应为 {want}"
-    return names, None
+    reason = "未执行"
+    for clones in (int(n_total), int(n_total) - 1):
+        if clones < 1:
+            break
+        before = set(_all_object_names(hfss))
+        try:
+            hfss.modeler.duplicate_along_line(
+                [source], [f"{float(dx_um):.6f}um", "0um", "0um"],
+                clones=clones, duplicate_assignment=False)
+        except Exception as exc:                        # noqa: BLE001
+            return None, f"{type(exc).__name__}: {exc}"
+        new = sorted(set(_all_object_names(hfss)) - before)
+        if len(new) == want:
+            return new, None
+        _delete_quietly(hfss.modeler, new)
+        reason = f"clones={clones} 产生 {len(new)} 个新对象，应为 {want}"
+        if len(new) != want + 1:
+            return None, reason
+    return None, reason
 
 
 def _perf_record(timings: dict, name: str, seconds: float, **extra) -> None:

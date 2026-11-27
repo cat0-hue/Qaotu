@@ -115,6 +115,14 @@ class _Modeler:
             return ["replica_ghost"]
         if self.dup_mode == "bool":
             return True                    # 某些 pyaedt 版本只回 True，不含对象名
+        if self.dup_mode == "extra":
+            # 模拟 AEDT 2024.2 单对象的实测语义：clones 是“新增份数”。
+            out = []
+            for k in range(1, int(clones) + 1):
+                name = f"{src}__rep{k}"
+                self._add(name)
+                out.append(name)
+            return out
         out = []
         for k in range(1, int(clones)):
             name = f"{src}__rep{k}"
@@ -331,6 +339,18 @@ def test_render_falls_back_per_member_when_duplicate_fails():
             mode, _construct_draws(modeler), _construct_draws(baseline))
         assert len(modeler.objs) == len(baseline.objs), (
             mode, len(modeler.objs), len(baseline.objs))
+
+
+def test_render_retries_when_aedt_adds_one_extra_copy():
+    """Numclones 表示“新增份数”时：多出一份就删掉，按 clones-1 重试一次。"""
+    data = _renderable(_u10())
+    baseline, _, _ = _render(_baseline_render())
+    modeler, summary, log = _render(data, dup_mode="extra")
+    assert summary["failures"] == [], summary["failures"]
+    assert summary["n_replica_copies"] == 36, summary["n_replica_copies"]
+    assert len(modeler.duplicate_calls) == 8, modeler.duplicate_calls
+    assert len(modeler.objs) == len(baseline.objs), (
+        len(modeler.objs), len(baseline.objs))
 
 
 # ---------------- 3) 导出集成：2 单元 ----------------
