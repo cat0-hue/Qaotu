@@ -56,14 +56,17 @@ mkdir "%RUN%"
 .venv\Scripts\python.exe src\out\build_hfss.py --netlist "%RUN%\u10_netlist.json" --dry-run --ports --bridges
 ```
 
-快速冒烟，每次改动先跑，内网建模机约 17 秒（2026-11-27 实测 17.2 s）：
+快速冒烟，每次改动先跑，内网建模机约 20 多秒：
 
 ```bat
 cd /d D:\hch\qsim8
-python build_hfss.py --netlist sample_netlist.json --fresh --substrate --airbox --ports --no-fillet
+python build_hfss.py --netlist sample_netlist.json --fresh --substrate --airbox --ports --bridges
 ```
 
-sample 是 5 个实例、19 张构造片、2 个端口；不带 `--bridges`、`--solve`、`--keep-etch`。它验证合同、构造、subtract、unite、端口和失败计数，不是几何验收。完整 10 单元、74 倒角、571 桥仍按下面的门禁和验收跑。
+sample 是 5 个实例、2 个端口、158 座桥；不带 `--solve`、`--keep-etch`。它同时验证
+合同、构造、subtract、unite 批量、批量倒角、端口、桥和失败计数，不是几何验收。
+判据：`failures=0`、`[perf] unite steps=5 calls=4`、`[perf] fillet targets=17
+calls=3 done=17`、桥 158/158。完整 10 单元、74 倒角、571 桥仍按下面的门禁和验收跑。
 
 离线门禁，改完先跑，每条都要 `RESULT: PASS`。并行跑整套：
 
@@ -85,6 +88,10 @@ sample 是 5 个实例、19 张构造片、2 个端口；不带 `--bridges`、`-
 .venv\Scripts\python.exe src\tests\test_render_batching.py
 ```
 
+导出结果按源码内容指纹缓存在 `src/out/_verify/tests_cache/`：改 `spec.py`、
+`qlibrary/`、`designs/`、`exporters/` 才失效，改渲染端或测试不失效。要强制
+新鲜导出设 `QAOTU_TEST_NO_CACHE=1`。
+
 GUI 由 agent 驱动无头自检：
 
 ```bat
@@ -99,7 +106,10 @@ GUI 由 agent 驱动无头自检：
 2. **合同 + 计划**：`build_hfss --netlist --check` 输出 `netlist ok: 41 instances`；
    `--dry-run` 默认输出 `100 张构造片`（65 金属 + 20 合并负片 + 15 段负片），
    `--raw-etch` 输出 `140 张`；两者都是 unite 25 步、倒角目标 74、端口 2、桥 571。
-3. **摘要**：把关键行和网表 sha256 复制到
+3. **对象清点**：先打开建好的 `.aedt`（build 结束会释放 desktop，
+   `check_model.py` 只连当前会话），再跑 `check_model.py`。对象总数：不建桥
+   58、建桥 1771。
+4. **摘要**：把关键行和网表 sha256 复制到
    `_verify/evidence/<时间戳>/summary.txt`。
 
 证明标准：
@@ -133,9 +143,14 @@ rmdir /s /q projects\Qaotu\src\out\_verify\scratch\my-run
   在 unite 后按网表特征类做，`--no-fillet` 关闭。
 - 默认批量：`--fillet-batch` 6、`--unite-batch`（用 `--no-unite-batch` 回到
   逐对）。`--fillet-fast-table` 仍默认关闭（逐点读表）。
-- **不要在 unite 路径里用 `hfss.modeler[name]`**：pyaedt 的 `__getitem__` 会
-  触发整模型解析；批量 Unite 失败后这一步抛 AEDT API Error，gRPC 会话随之
-  失效，后续 `GetModule` 只是症状。对象存活用 `GetMatchedObjectName`。
+- `--verify-booleans` 默认关闭：subtract 前后读地拓扑做形状校验，复杂模型上
+  可能耗时数分钟。默认只验“没抛异常 + 地面还在”。
+- **会话中途的任何对象/几何检查都用 raw oeditor**（`GetMatchedObjectName`、
+  `GetFaceIDs`、`GetVertexIDsFromObject`），不要用 `hfss.modeler[name]`：
+  pyaedt 的 `__getitem__` 会触发整模型解析，复杂模型上慢到数分钟，批量 Unite
+  失败后还会抛 AEDT API Error 把会话带死。
+- `GetModule("BoundarySetup")` 在末尾报错时先看上一段：若 PEC 已打
+  `没有可赋值的存活 Sheet`，说明会话更早就已失效，根因不在端口。
 - 网表 `format` 是 `qaotu-netlist`；旧值 `qsim8-netlist` 兼容一版。
 - Claude Code 沙箱 Bash 禁止写仓库外路径；产物放 `src/out/_verify/`。
 - `build_hfss.py --check-api` 在本机退出 2，报缺 pyaedt，是环境事实。
