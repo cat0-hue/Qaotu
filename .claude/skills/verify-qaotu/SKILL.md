@@ -131,6 +131,11 @@ rmdir /s /q projects\Qaotu\src\out\_verify\scratch\my-run
 - `--json` 已停用，传它会报错；只能用 `--netlist`。
 - `--arc` / `--fillet-after-unite` / `--fillet-um` 仍被接受但不再使用；倒角固定
   在 unite 后按网表特征类做，`--no-fillet` 关闭。
+- 提速开关默认关闭：`--unite-batch`（默认逐对）、`--fillet-fast-table`
+  （默认逐点读表）、`--fillet-batch N`（默认 1）。开之前先用 sample 验证。
+- **不要在 unite 路径里用 `hfss.modeler[name]`**：pyaedt 的 `__getitem__` 会
+  触发整模型解析；批量 Unite 失败后这一步抛 AEDT API Error，gRPC 会话随之
+  失效，后续 `GetModule` 只是症状。对象存活用 `GetMatchedObjectName`。
 - 网表 `format` 是 `qaotu-netlist`；旧值 `qsim8-netlist` 兼容一版。
 - Claude Code 沙箱 Bash 禁止写仓库外路径；产物放 `src/out/_verify/`。
 - `build_hfss.py --check-api` 在本机退出 2，报缺 pyaedt，是环境事实。
