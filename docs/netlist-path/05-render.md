@@ -120,7 +120,7 @@ python build_hfss.py --netlist u10_netlist.json --dry-run --ports --bridges
   `DEFAULT_BUILD` / 联机测试 `OFFICIAL_FLAGS` 保持同一条命令而保留。
   新路径的圆弧来自 `segments`，倒角半径来自 `splice.fillet.radius_um`；
   要关闭倒角用 `--no-fillet`。
-- `--non-graphical` 或环境变量 `QSIM8_NON_GRAPHICAL=1` 可无界面启动；
+- `--non-graphical` 或环境变量 `QAOTU_NON_GRAPHICAL=1` 可无界面启动；
   `--graphical` 覆盖。
 - `--reuse-project` 复用同名工程，否则按时间戳新建。
 
@@ -145,8 +145,8 @@ set PYTHONIOENCODING=utf-8
 | 端口 | 2 × 50 Ω RLC | 2 × 50 Ω RLC |
 | 求解 | 建 Setup1，未 analyze | 同左 |
 
-> 74 = 66（5N+4n，旧路径也有的目标）+ 8（PF A/B）。旧路径记录的是 66/66；
-> 新路径把 A/B 也纳入，变成 74/74。
+> 74 = 66（5N+4n）+ 8（PF A/B）。旧路径只有 66 个目标；新路径把 A/B
+> 也纳入，变成 74/74。
 >
 > 无桥 58 与有桥 1771 是 `test_render_netlist_live.py` 的验收数字；
 > 改几何/桥型后要同步改测试与这里。

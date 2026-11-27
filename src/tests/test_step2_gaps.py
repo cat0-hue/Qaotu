@@ -204,6 +204,7 @@ def test_selfcheck_reference_source_guard():
     """基准必须是旧路径交付 JSON：指向新路径网表 / 被测本身 / 同哈希副本 / 网表改名 → 都红。"""
     import json as _json
     import os
+    import shutil
     import tempfile
     from pathlib import Path
     from Qaotu.src.tests import fillet_check as fc
@@ -225,10 +226,14 @@ def test_selfcheck_reference_source_guard():
                 os.environ["QSIM8_REF_JSON"] = old_env
     _expect_red(lambda: ge.assert_same_design(ref, ref, only=("ground",)), "同一个对象")
     _expect_red(lambda: ge.assert_same_design(copy.deepcopy(ref), ref, only=("ground",)), "内容哈希相同")
-    tmp = Path(tempfile.mkdtemp(prefix="qsim8_refguard_")) / "old_looking.json"
-    tmp.write_text(_json.dumps(d), encoding="utf-8")          # 网表改个旧名字也不行
-    probs = ge.reference_source_problems(tmp, d)
-    assert any("新路径网表字段" in m for m in probs) and any("meta.source" in m for m in probs), probs
+    tmp_dir = Path(tempfile.mkdtemp(prefix="Qaotu_refguard_"))
+    try:
+        tmp = tmp_dir / "old_looking.json"
+        tmp.write_text(_json.dumps(d), encoding="utf-8")      # 网表改个旧名字也不行
+        probs = ge.reference_source_problems(tmp, d)
+        assert any("新路径网表字段" in m for m in probs) and any("meta.source" in m for m in probs), probs
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def test_selfcheck_equiv_fitted_arc_reference_goes_red():

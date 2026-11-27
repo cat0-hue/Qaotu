@@ -1,8 +1,8 @@
 {
- "format": "qsim8-netlist",
+ "format": "qaotu-netlist",
  "version": 1,
  "meta": {
-  "format": "qsim8-netlist",
+  "format": "qaotu-netlist",
   "version": 1,
   "n_units": 10,
   "N": 10,

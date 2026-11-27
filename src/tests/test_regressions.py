@@ -13,11 +13,8 @@
 
 from __future__ import annotations
 
-import json
 import math
 from pathlib import Path
-
-from shapely.geometry import Polygon
 
 from qiskit_metal.designs import DesignFlipChip
 from Qaotu.src.qlibrary import (
@@ -31,7 +28,6 @@ from Qaotu.src.qlibrary import (
 from Qaotu.src import spec
 
 OUT = Path(__file__).resolve().parents[1] / "out"
-JSON = OUT / f"u{spec.UNITS}_nb.json"
 
 
 def _cbit(neck_fillet: str):
@@ -94,70 +90,6 @@ def test_cbit_neck_fillet_applied():
     assert len(cd) == 2, f"etch 的 C/D 角数量 {len(cd)} != 2: {cd}"
 
 
-def test_etch_no_sliver():
-    """合并后的 etch_C_chip 不能有零宽夹缝（约 0.58 µm 的那种细线）。"""
-    if not JSON.exists():
-        print(f"[skip] {JSON.name} 不存在，先跑 export")
-        return
-    data = json.loads(JSON.read_text(encoding="utf-8"))
-    o = next((x for x in data["objects"] if x["name"] == "etch_C_chip"), None)
-    assert o is not None, "缺少 etch_C_chip"
-    pg = Polygon(o["rings"][0], o["rings"][1:])
-    # 坐标单位就是 µm，不要再乘 1000。阈值按微米断言。
-    assert pg.minimum_clearance > 1.0, (
-        f"etch_C_chip 最小间隙 {pg.minimum_clearance:.3f} µm，疑似夹缝")
-
-
-def test_export_rings_valid():
-    """JSON 里每个对象/负片的环必须是 valid（AEDT 会拒绝自交环）。"""
-    if not JSON.exists():
-        print(f"[skip] {JSON.name} 不存在，先跑 export")
-        return
-    data = json.loads(JSON.read_text(encoding="utf-8"))
-    bad = []
-    for seq in (data["objects"], data.get("etches", [])):
-        for obj in seq:
-            pg = Polygon(obj["rings"][0], obj["rings"][1:])
-            if not pg.is_valid:
-                bad.append(obj["name"])
-    assert not bad, f"自交环: {bad[:10]}（共 {len(bad)} 个）"
-
-
-def test_pf_bus_merged_and_corners():
-    """PF 总线+支节已合并，A/B 是 bus_pf 的真实顶点；不再有金属倒角目标。"""
-    if not JSON.exists():
-        print(f"[skip] {JSON.name} 不存在，先跑 export")
-        return
-    data = json.loads(JSON.read_text(encoding="utf-8"))
-    names = {o["name"] for o in data["objects"]}
-    assert "bus_pf" in names, "缺少 bus_pf"
-    assert not any(n.startswith("stub") for n in names), "支节应已并入 bus_pf"
-
-    bus = next(o for o in data["objects"] if o["name"] == "bus_pf")
-    pts = {(round(p[0], 3), round(p[1], 3)) for r in bus["rings"] for p in r}
-    L = spec._to_mm(spec.PF_L_BUS) * 1e3
-    off = spec._to_mm(spec.PF_STUB_OFFSET) * 1e3
-    ws = spec._to_mm(spec.PF_OPTS["w_stub"]) * 1e3
-    w = spec._to_mm(spec.PF_OPTS["w"]) * 1e3
-    for xj, y in ((L / 2, w / 2), (-L / 2, w / 2),
-                  (L / 2 + off, -w / 2), (-L / 2 - off, -w / 2)):
-        for dx in (-ws / 2, ws / 2):
-            tx, ty = xj + dx, y
-            # A/B 已被 1.5 µm 倒圆，精确尖角点不在环上；
-            # 只要附近 2 µm 内有顶点，就说明这个角存在且已倒角。
-            near = any(math.hypot(px - tx, py - ty) < 2.0
-                       for px, py in pts)
-            assert near, f"bus_pf 缺少 A/B 顶点 ({tx:.1f},{ty:.1f})"
-
-    chips = data["chips"]["C_chip"]
-    assert "fillet_metal_targets" not in chips, \
-        "A/B 应在几何里倒圆，不应再写 fillet_metal_targets"
-    n = int(spec.PF_OPTS["n_stubs"])
-    expect = 5 * spec.UNITS + 4 * n
-    assert len(chips["fillet_targets"]) == expect, \
-        f"地面倒角目标 {len(chips['fillet_targets'])} != {expect}"
-
-
 def test_component_defaults_match_spec():
     """组件 default_options 必须跟 spec 当前值一致（防止 GUI 拖出来是旧参数）。"""
     pf = PurcellFilter.default_options
@@ -198,7 +130,7 @@ def test_panel_command_builder():
 
     path = OUT / "panel.py"
     assert path.is_file(), "缺少 out/panel.py"
-    mod_spec = importlib.util.spec_from_file_location("qsim8_panel", path)
+    mod_spec = importlib.util.spec_from_file_location("Qaotu_panel", path)
     panel = importlib.util.module_from_spec(mod_spec)
     mod_spec.loader.exec_module(panel)
 
@@ -208,7 +140,7 @@ def test_panel_command_builder():
                                anchor_on=True, anchor_unit=0,
                                anchor_gap="4000um"))
     out = panel.export_name(st, True)
-    assert out.name == "u2_nb_bridges.json", out.name
+    assert out.name == "u2_netlist.json", out.name
     cmd = panel.export_cmd(st, True, out)
     for flag in ("--units", "--pitch", "--lengths", "--coupling-lengths",
                  "--bridge-mode", "--bridges", "--out",
@@ -231,10 +163,9 @@ def test_panel_command_builder():
     assert st8["target_freqs"][-1] == 7.4
 
     bcmd = panel.build_cmd(dict(panel.DEFAULT_BUILD, json=str(out)))
-    for flag in ("--fresh", "--arc", "--fillet-after-unite", "--keep-etch",
+    for flag in ("--netlist", "--fresh", "--keep-etch",
                  "--substrate", "--airbox", "--ports", "--solve"):
         assert flag in bcmd, f"建模命令缺 {flag}"
-    assert bcmd[bcmd.index("--fillet-um") + 1] == "1.5"
     assert bcmd[bcmd.index("--port-termination") + 1] == "lumped_rlc"
 
     # 写回 spec.py 的渲染结果必须仍是合法 Python，且值对得上。
@@ -276,7 +207,7 @@ def test_render_spec_keeps_freq_plan_on_default_spec():
     import re
 
     path = OUT / "panel.py"
-    mod_spec = importlib.util.spec_from_file_location("qsim8_panel_m2", path)
+    mod_spec = importlib.util.spec_from_file_location("Qaotu_panel_m2", path)
     panel = importlib.util.module_from_spec(mod_spec)
     mod_spec.loader.exec_module(panel)
 
@@ -486,17 +417,6 @@ def test_array_anchor_unit():
     print(f"[anchor] u0 → {gap0:.1f} µm，u2 → {gap2:.1f} µm")
 
 
-def test_ports_are_50ohm():
-    """导出的两个端口必须是 50 Ω（Eigenmode 下再赋集总 RLC）。"""
-    if not JSON.exists():
-        print(f"[skip] {JSON.name} 不存在，先跑 export")
-        return
-    data = json.loads(JSON.read_text(encoding="utf-8"))
-    assert len(data["ports"]) == 2
-    for p in data["ports"]:
-        assert float(p["z0_ohm"]) == 50.0
-
-
 def test_panel_imports_without_tkinter():
     """没有 tkinter 时 out/panel.py 必须能导入，并走到文字菜单入口。"""
     import os
@@ -514,7 +434,7 @@ def test_panel_imports_without_tkinter():
         "    return _real(name, *a, **k)\n"
         "builtins.__import__ = _imp\n"
         f"path = Path({panel_path!r})\n"
-        "spec = importlib.util.spec_from_file_location('qsim8_panel_notk', path)\n"
+        "spec = importlib.util.spec_from_file_location('Qaotu_panel_notk', path)\n"
         "mod = importlib.util.module_from_spec(spec)\n"
         "spec.loader.exec_module(mod)\n"
         "assert mod.HAVE_TK is False, 'HAVE_TK 应为 False'\n"
@@ -538,7 +458,7 @@ def test_build_hfss_helpers():
     import importlib.util
 
     path = OUT / "build_hfss.py"
-    spec_mod = importlib.util.spec_from_file_location("qsim8_build_hfss", path)
+    spec_mod = importlib.util.spec_from_file_location("Qaotu_build_hfss", path)
     bh = importlib.util.module_from_spec(spec_mod)
     spec_mod.loader.exec_module(bh)
     data = {"chips": {"C_chip": {"substrate": {"dz_um": 500}},
@@ -581,16 +501,47 @@ def test_purcell_filter_follows_placement():
 
 
 
+def test_run_passthrough_keeps_flag_values():
+    """run build/check/gui 透传：带值的参数不能被拆散或重排。"""
+    from Qaotu.src.cli.run import passthrough_args
+
+    assert passthrough_args(["build", "--json", "x.json", "--check"], "build") \
+        == ["--json", "x.json", "--check"]
+    assert passthrough_args(["build", "--json=x.json", "--fresh"], "build") \
+        == ["--json=x.json", "--fresh"]
+    assert passthrough_args(["gui", "--selftest"], "gui") == ["--selftest"]
+
+
+def test_console_encoding_replaces_unencodable():
+    """GBK 控制台打印 µ 不应崩溃（编码错误策略 replace）。"""
+    import io as _io
+    import sys as _sys
+
+    from Qaotu.src.toolbox_python.console import safe_console
+
+    raw = _io.BytesIO()
+    buf = _io.TextIOWrapper(raw, encoding="gbk", errors="strict")
+    old = _sys.stdout
+    _sys.stdout = buf
+    try:
+        safe_console()
+        print("µm")
+        buf.flush()
+    finally:
+        _sys.stdout = old
+    assert raw.getvalue().decode("gbk").strip() == "?m"
+
+
 if __name__ == "__main__":
-    for fn in (test_cbit_neck_fillet_applied, test_etch_no_sliver,
-               test_export_rings_valid, test_pf_bus_merged_and_corners,
+    for fn in (test_cbit_neck_fillet_applied,
                test_component_defaults_match_spec, test_panel_command_builder,
                test_render_spec_keeps_freq_plan_on_default_spec,
                test_panel_imports_without_tkinter, test_build_hfss_helpers,
                test_purcell_filter_follows_placement,
                test_sweep_helpers, test_build_initial_mesh_direct_write,
                test_spec_even_target_freqs, test_array_anchor_unit,
-               test_ports_are_50ohm):
+               test_run_passthrough_keeps_flag_values,
+               test_console_encoding_replaces_unencodable):
         fn()
         print(f"OK  {fn.__name__}")
     print("RESULT: PASS")

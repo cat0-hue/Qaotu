@@ -1,0 +1,3 @@
+# 冻结基准的 md5 按 LF 钉死；禁止 Git 在 Windows 上转成 CRLF。
+src/tests/fixtures/u10_nb_bridges.ref.json text eol=lf
+src/tests/fixtures/build_hfss_bd3ec9b3.py text eol=lf

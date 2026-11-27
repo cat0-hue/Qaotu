@@ -1,7 +1,9 @@
-# qsim8 四层架构：器件 / 装配 / 导出 / 渲染
+# Qaotu 四层架构：器件 / 装配 / 导出 / 渲染
 
-> 本文件说明 qsim8 的职责边界、执行顺序和关键约束。  
+> 本文件说明 Qaotu 的职责边界、执行顺序和关键约束。  
 > 参数只改 `spec.py`；各层都不要把数字散落到脚本里。
+> 旧路径（绝对坐标 JSON）已退役；网表是唯一导出格式，旧交付 JSON 在
+> `archive/old-path/` 只作历史参照。
 
 ## 0. 数据流
 
@@ -11,26 +13,28 @@ spec.py ─────────────┐
 qlibrary/*.py ───► designs/assemble.py        QM 装配
   （器件定义）        │  DesignFlipChip（器件已摆好）
                      ▼
-                exporters/export_ir.py       压平成 JSON IR
-                     │  u10_nb.json / u10_nb_bridges.json
+                exporters/export_ir.py       导出入口（CLI + hook）
                      ▼
-                build_hfss.py      内网机渲染成 AEDT
+                exporters/netlist.py         干净网表
+                     │  u10_netlist.json
+                     ▼
+                build_hfss.py --netlist      内网机渲染成 AEDT
                      │  HFSS 模型 + 边界 + 端口 + 网格 + 求解设置
                      ▼
-                check_model.py     只读清点
+                check_model.py               只读清点
 ```
 
 | 层 | 文件 | 输入 | 输出 | 负责 |
 |:--|:--|:--|:--|:--|
 | 参数层 | `spec.py` | — | Python 常量 | 比特数、间距、腔长、耦合长度、PF、倒角、桥开关 |
-| 器件层 | `src/qlibrary/` | — | `QComponent` 子类 | 器件几何、参数、引脚 |
+| 器件层 | `qlibrary/` | — | `QComponent` 子类 | 器件几何、参数、引脚 |
 | 装配层 | `designs/assemble.py` | `spec.py` + 器件 | `DesignFlipChip` | 器件怎么摆、怎么调腔、怎么对齐 |
-| 导出层（新） | `exporters/netlist.py` | `DesignFlipChip` | 干净网表 | 实例、段、拼接声明、桥种子、端口公式 |
-| 导出层（旧，过渡） | `exporters/export_ir.py` | `DesignFlipChip` | JSON | 几何多边形、负片、端口、桥位、倒角目标 |
-| 渲染层 | `out/build_hfss.py` | JSON | AEDT 模型 | 建面、布尔、unite、倒角、PEC、端口、衬底、桥、求解 |
+| 导出入口 | `exporters/export_ir.py` | `DesignFlipChip` | 网表 dict | CLI 参数解析、`build_array`、三个 `export_*_netlist` hook |
+| 网表 | `exporters/netlist.py` | 设计 | 干净网表 | 实例、段、拼接声明、桥种子、端口公式、导出合同 |
+| 渲染层 | `out/build_hfss.py` | 网表 | AEDT 模型 | 建面、布尔、unite、倒角、PEC、端口、衬底、桥、求解 |
 | 校验层 | `out/check_model.py` | 当前 AEDT 会话 | 清点报告 | 对象、材料、边界、网格、求解设置 |
 
-> qsim8 **不使用 Qiskit Metal 自带的 `QRenderer` / Ansys renderer**；`build_hfss.py` 就是本工程的渲染层。
+> Qaotu **不使用 Qiskit Metal 自带的 `QRenderer` / Ansys renderer**；`build_hfss.py` 就是本工程的渲染层。
 
 ---
 
@@ -100,82 +104,58 @@ qlibrary/*.py ───► designs/assemble.py        QM 装配
 
 ---
 
-## 3. 导出层：`exporters/export_ir.py`
+## 3. 导出层：`exporters/export_ir.py` + `exporters/netlist.py`
 
-入口：`main()`。把装配结果压平成一份与渲染器无关的 JSON。
+入口：`export_ir.main()`。解析 CLI → `build_array()` → `netlist.export_netlist()` →
+写 `out/u<units>_netlist.json`。导出端只序列化，不做 `unary_union`、不预倒角、
+不用 `simplify` / `buffer` 改轮廓。
 
 | 阶段 | 做什么 | 关键点 |
 |:--|:--|:--|
 | 1. 参数与装配 | 解析 CLI，调用 `build_array()` | 默认值全部来自 `spec.py` |
-| 2. 导出契约检查 | 检查组件名、PF/谐振器参数、`trace` 行 | 组件改名/改参数会立刻报错（[exporters/export_ir.py:58](exporters/export_ir.py#L58)） |
-| 3. 原始几何 | `EG.export(design, use_die=False)` | 得到 chips / objects 的 rings |
-| 4. PF 合并 | 总线 + 支节 `unary_union` 成一个 `bus_pf` | 避免 HFSS 对共面重叠 sheet 做 unite |
-| 5. PF A/B 倒圆 | 合并后的总线做 1.5 µm 几何倒角 | A/B 在 HFSS 里检测不到顶点，不能交给 AEDT |
-| 6. 空气桥 | 总线桥 + 谐振器桥；`exact` 或 `template` | 耦合段上方总线桥剔除；桥墩不落禁布区 |
-| 7. 负片 | 逐个保留原始负片到 `etches` | 建模仍用合并后的 subtract |
-| 8. 顶片尺寸 | 重算 `Q_chip.ground` 范围 | 宽 = base 宽；x = `±L_bus/2` 各内缩 200 µm；检查 moat 洞 |
-| 9. 23° 检测 | 扫描 `etch_C_chip`，收集 <60° 的线–弧交点 | 只写 `fillet_targets`，不改多边形 |
-| 10. 清退化三角 | `etch_C_chip.simplify(0.10)` | 去掉 Cbit C/D 的约 0.036 µm 小三角，使 `minimum_clearance > 1 µm`，并避免 `cant_blend_vertex` |
-| 11. 弧段拟合 | 单环对象 → `arcfit.fit_and_check` | 验证通过才写 `segments` |
-| 12. 简化 | 没有 `segments` 的对象做 0.02 µm simplify | 有弧段的对象不动，避免环和 segments 不一致 |
-| 13. 端口 | 按 PF 几何公式生成 p1/p2 quad + 积分线 | 不用 `pin_port_quad`，PF 引脚跨的是缝 |
-| 14. 倒角目标 | 短接端、Cbit C/D、支节末端/基部、23° | 共 66 个 = 5N + 4n |
-| 15. 环修复 | 取整后自交的环 `buffer(0)` | 仍无效则保留浮点坐标；删对应 `segments` |
-| 16. 写 JSON | `json.dumps(... indent=1)` | 默认 `out/u10_nb.json` |
+| 2. 导出契约检查 | 组件名、PF/谐振器参数、`trace` 行 | 组件改名/改参数会立刻报错 |
+| 3. 网表 | `netlist.export_netlist(design, bridges=True)` | instances / segments / connections / splice / bridges / ports / chips |
+| 4. 自检 | `check_netlist_contract(data)` | 空列表 = 通过；失败中止 |
+| 5. 写盘 | `json.dumps(..., indent=1)` | 默认 `out/u10_netlist.json` |
 
 关键设计：
 
-- **A/B 在 QM 里倒，C/D 交给 AEDT**：PF 支节–总线连接处的金属角直接在 `bus_pf` 上倒 1.5 µm；地面 C/D 写入 `fillet_targets`。
-- **Cbit C/D 坐标是算出来的**：由 `r_pad`、`feed_width`、`gap`、`orientation`、`pos` 反算（[exporters/export_ir.py:474](exporters/export_ir.py#L474)）。
-- **23° 角只给目标，不改 etch**：它是直线缝上沿和第一转弯 R35 弧的交点。
-- **`segments` 与环必须一致**：一旦写了 `segments`，后续 simplify 跳过；最终修复改环时删除 `segments`。
-- **端口不是从 pin 自动生成**：PF p1/p2 引脚线跨缝，按 `w/g/L_bus/L_ext` 直接算。
-
-JSON 结构：
-
-```text
-chips    每片芯片的 ground 范围、z、fillet_targets
-objects  金属/负片 sheet：rings、subtract、unite_with、segments
-etches   原始负片（不合并）
-ports    端口 quad、积分线、z0_ohm
-bridges  桥位、桥型、replicate
-```
+- **只序列化，不建模**：网表里没有 pyaedt / oEditor / hfss.modeler。
+- **倒角是特征类声明**：`splice.fillet` 给类、半径、每类个数；坐标由渲染端在 unite 后算。
+- **桥是种子 + 座数**：`bridges.seeds[]` 给区间、pitch、n、首座和尺寸键；渲染端再复制。
+- **端口是公式**：`ports[].formula` 由 PF 参数代入，渲染端生成 quad 和积分线。
+- **旧路径已退役**：绝对坐标 JSON、`export_geometry`、`arcfit` 不再存在；旧交付 JSON 在 `archive/old-path/`。
 
 ---
 
 ## 4. 渲染层：`out/build_hfss.py`
 
-入口：`main()` → `build()`。只认 JSON，用 pyaedt 把模型落到 AEDT，不需要 QM。
+入口：`main()` → `_main_netlist()` → `render_netlist()`。只认网表（`--netlist`）；
+`--json` 已停用。离线 `--check` / `--dry-run` 不连 AEDT。
 
 | 阶段 | 做什么 | 关键点 |
 |:--|:--|:--|
-| 1. 连接/建 design | 连 AEDT gRPC，新建 HFSS design，单位 µm | 可接已有会话；`--fresh` 新建 |
-| 2. 读 JSON/检查 | `load()`、`check()`、`plan()`、`--dry-run` | 不启动 AEDT 也能校验 |
-| 3. 建 ground | 每片芯片先建一块地平面 sheet | 后续负片都从这块地减 |
-| 4. 建金属/负片 | 金属 sheet、负片 sheet；`--arc` 用 `segments` | 弧段建面失败回退折线 |
-| 5. 布尔减 | 负片 + 本片金属一起从 ground 减，`keep_originals=True` | 避免地面与金属共面重叠 |
-| 6. unite | 每个金属逐个与 ground 合并 | 三张共面 sheet 一起并会失败 |
-| 7. PF 合并 | `stub → bus_pf`，再 `bus_pf → ground` | 支节末端齐平短路接地 |
-| 8. 倒角 | unite 后按 `fillet_targets` 对地面顶点 fillet | 顺序：建 → 减 → 并 → 倒 → PEC |
-| 9. PEC | 对最终仍存活的金属 sheet 赋 Perfect E | unite 后对象名会变，要重新取存活对象 |
-| 10. 端口 | 建端口 sheet + 积分线 | Eigenmode 下不建激励，赋 50 Ω 集总 RLC |
-| 11. 衬底/空气盒 | Base/Flip 各 500 µm Si；空气盒顶面与 Flip 顶面齐平 | 空气盒只建体，不加边界 |
-| 12. 空气桥 | seed 桥 + `DuplicateAlongLine` 复制 | 桥面 PEC sheet，桥墩 3D solid |
-| 13. 负片网格 | 负片设 non-model + 10 µm 长度网格 | 放在所有几何之后 |
-| 14. 求解 | Eigenmode Setup：6.5 GHz 起，10 modes，99 passes | 只收敛实频 |
-| 15. 收尾 | 统一重上色、计时、审计 | unite/fillet 后重刷颜色 |
+| 1. 读网表/合同 | `check_netlist()` | 空列表 = 通过 |
+| 2. 连接/建 design | gRPC 连 AEDT，新建 design，单位 µm | `--fresh` |
+| 3. 构造片 | `construct_sheets()` | 实例局部坐标 → CS 变换 → 140 张片 |
+| 4. 卫生 | `collapse_pseudo_edges` | 布尔前伪边坍缩 |
+| 5. 减负片 | 负片从 ground 减，`keep_originals` | 避免共面重叠 |
+| 6. unite | 按 `splice.merge_groups` 两两并 | 25 步 |
+| 7. 倒角 | `fillet_after_unite` 按特征类 | unite 之后；半径 1.5 µm |
+| 8. PEC | 存活金属赋 Perfect E | unite 后重新取存活对象 |
+| 9. 端口 | 公式 → quad + 积分线 | Eigenmode 赋 50 Ω 集总 RLC |
+| 10. 桥 | 种子 + `DuplicateAlongLine` | `--bridges` 控制 |
+| 11. 衬底/空气盒/负片网格/求解 | | 空气盒只建体，不加边界 |
 
 关键设计：
 
-- **倒角必须最后做**：台阶角是 unite 之后才出现的（[build_hfss.py:1461](out/build_hfss.py#L1461)）。
-- **布尔顺序**：先把负片和要 unite 的金属一起从 ground 减掉，再逐个把金属并回去；洞边界和金属边界一一对应，不会共面重叠。
-- **PF 再并一次**：导出层已合成 `bus_pf`，渲染层再把 `bus_pf` 并到 ground。
+- **网表不烤绝对坐标**：渲染端先建构造坐标系 `CS_<name>`，再按实例原点/朝向算。
+- **倒角必须最后做**：台阶角是 unite 之后才出现的。
 - **弧段可回退**：`add_polyline_segments` 失败回退 `add_sheet`。
-- **颜色最后刷**：gRPC 下创建时 Color 不生效；`recolor_all()` 在 unite/fillet 后统一设置，并总是写透明度。
-- **端口是 50 Ω 终端**：Eigenmode 保留端口 sheet，赋集总 RLC `R=50 Ω`；求 loaded Q 用这个。
-- **只读模式**：`--check/--check-api/--dry-run` 不建模型；`check_model.py` 清点现有会话。
+- **颜色最后刷**：gRPC 下创建时 Color 不生效；`recolor_all()` 在 unite/fillet 后统一设置。
+- **端口是 50 Ω 终端**：Eigenmode 保留端口 sheet，赋集总 RLC `R=50 Ω`。
 
-渲染层**不修改 JSON**；内网机只要 `build_hfss.py` + 一份 JSON 就能复现。
+渲染层**不修改网表**；内网机只要 `build_hfss.py` + 一份网表就能复现。
 
 ---
 
@@ -183,22 +163,23 @@ bridges  桥位、桥型、replicate
 
 1. 器件几何、参数、引脚 → **器件层**。
 2. 器件摆放、调腔、Q 圆心间距 → **装配层**。
-3. 哪些角要倒、倒角目标坐标、端口位置、桥位 → **导出层**。
+3. 哪些角要倒、端口公式、桥种子 → **导出层**（特征类声明，不烤绝对坐标）。
 4. 建面、布尔、unite、真正倒角、PEC、网格、求解 → **渲染层**。
 5. HFSS 里顺序必须是：
 
    ```text
-   建几何 → 减负片 → unite（含 PF 支节→总线→地）→ 倒角 → PEC
+   构造 → 卫生 → 减负片 → unite（含 PF 支节→总线→地）→ 倒角 → PEC
    ```
 
 6. 倒角分工：
 
-   - PF 支节–总线 A/B：导出层在合并后的 `bus_pf` 上做几何倒圆；
+   - PF 支节–总线 A/B：源几何里已倒圆；
    - Cbit 脖子 A/B：组件内部 `neck_fillet` 几何倒圆；
-   - 地面上的短接端、Cbit C/D、支节末端/基部、23° 线–弧角：写 `fillet_targets`，渲染层倒；
+   - 短接端、Cbit C/D、支节末端/基部、23° 线–弧角：网表 `splice.fillet`
+     按特征类声明，渲染端在 unite 之后倒；
    - 23° 角的一侧是 R35 圆弧，但交点是约 31° 的真尖角。
 
-6. `TURN_FILLET=25 µm` 是波导转弯半径，不是 1.5 µm 倒角。
+7. `TURN_FILLET=25 µm` 是波导转弯半径，不是 1.5 µm 倒角。
 
 ---
 
@@ -214,9 +195,8 @@ set PYTHONPATH=projects;.
 :: 只装配（内存，不写文件）
 .venv\Scripts\python.exe -m Qaotu.src.cli.run assemble
 
-:: 导出无桥 / 带桥
+:: 导出网表（桥随网表声明）
 .venv\Scripts\python.exe -m Qaotu.src.cli.run export --units 10
-.venv\Scripts\python.exe -m Qaotu.src.cli.run export --units 10 --bridges
 ```
 
 内网机：
@@ -225,18 +205,12 @@ set PYTHONPATH=projects;.
 cd /d D:\hch\qsim8
 
 :: 无桥
-python build_hfss.py --json u10_nb.json --fresh --arc --fillet-after-unite --fillet-um 1.5 --keep-etch --substrate --airbox --ports --solve
+python build_hfss.py --netlist u10_netlist.json --fresh --keep-etch --substrate --airbox --ports --solve
 
 :: 带桥
-python build_hfss.py --json u10_nb_bridges.json --fresh --arc --fillet-after-unite --fillet-um 1.5 --keep-etch --bridges --substrate --airbox --ports --solve
+python build_hfss.py --netlist u10_netlist.json --fresh --keep-etch --bridges --substrate --airbox --ports --solve
 
 python check_model.py
-```
-
-倒角选点定位：
-
-```bat
-python build_hfss.py --json u10_nb_bridges.json --fresh --arc --fillet-after-unite --fillet-probe --keep-etch --bridges --substrate --airbox --ports --solve > probe.log 2>&1
 ```
 
 ---
@@ -253,16 +227,15 @@ python build_hfss.py --json u10_nb_bridges.json --fresh --arc --fillet-after-uni
 | Moat | [`qubit_moat.py`](qlibrary/qubit_moat.py) |
 | 装配入口 | [`designs/assemble.py:96`](designs/assemble.py#L96) |
 | 芯片尺寸 | [`designs/assemble.py:40`](designs/assemble.py#L40) |
-| 导出入口 | [`exporters/export_ir.py:89`](exporters/export_ir.py#L89) |
-| 契约检查 | [`exporters/export_ir.py:58`](exporters/export_ir.py#L58) |
-| PF 合并 | [`exporters/export_ir.py:162`](exporters/export_ir.py#L162) |
-| 弧段拟合 | [`toolbox_metal/arcfit.py`](toolbox_metal/arcfit.py) |
-| 端口生成 | [`exporters/export_ir.py:430`](exporters/export_ir.py#L430) |
-| 倒角目标 | [`exporters/export_ir.py:459`](exporters/export_ir.py#L459) |
-| 渲染入口 | [`out/build_hfss.py:1705`](out/build_hfss.py#L1705) |
-| 建模主流程 | [`out/build_hfss.py:1258`](out/build_hfss.py#L1258) |
-| 桥 | [`out/build_hfss.py:1108`](out/build_hfss.py#L1108) |
-| 倒角选点 | [`out/build_hfss.py:396`](out/build_hfss.py#L396) |
+| 导出 CLI | [`exporters/export_ir.py:140`](exporters/export_ir.py#L140) |
+| 网表 | [`exporters/netlist.py:688`](exporters/netlist.py#L688) |
+| 网表合同 | [`exporters/netlist.py:782`](exporters/netlist.py#L782) |
+| 渲染入口 | [`out/build_hfss.py:3426`](out/build_hfss.py#L3426) |
+| 渲染计划 | [`out/build_hfss.py:497`](out/build_hfss.py#L497) |
+| 构造片 | [`out/build_hfss.py:2681`](out/build_hfss.py#L2681) |
+| 联机渲染 | [`out/build_hfss.py:2951`](out/build_hfss.py#L2951) |
+| 桥 | [`out/build_hfss.py:1701`](out/build_hfss.py#L1701) |
+| 倒角选点 | [`out/build_hfss.py:833`](out/build_hfss.py#L833) |
 | 清点 | [`out/check_model.py`](out/check_model.py) |
 | 当前数值 | [`VARIABLES.md`](VARIABLES.md) |
 
@@ -270,5 +243,5 @@ python build_hfss.py --json u10_nb_bridges.json --fresh --arc --fillet-after-uni
 
 - [README.md](README.md)
 - [VARIABLES.md](VARIABLES.md)
-- [notes/DOCS.md](notes/DOCS.md)
-- [notes/BRIDGE_SPACING.md](notes/BRIDGE_SPACING.md)
+- [../docs/netlist-path/README.md](../docs/netlist-path/README.md)
+- [../docs/netlist-path/09-retire-old-path.md](../docs/netlist-path/09-retire-old-path.md)（退役记录）

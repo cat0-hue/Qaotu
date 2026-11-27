@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""联机读回驱动（测试用，不属于实现）。仅由 test_fillet_live.py / test_render_netlist_live.py 在
+"""联机读回驱动（测试用，不属于实现）。仅由 test_render_netlist_live.py 在
 QSIM8_RUN_AEDT=1 时以子进程调用::
 
     python aedt_fillet_readback.py <build_hfss.py> <report.json> <build_hfss 参数...>

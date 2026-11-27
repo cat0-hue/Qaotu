@@ -10,8 +10,8 @@ Ex 11-25 复核 B1/T1：ground_plan 被改成整片 die，而 test_u10_replica �
   * 旧路径 simplify(0.10 µm) 留下的细条：每块宽度 ≤ THIN_WIDTH_UM = 0.10 µm
     （Ex 实测 ≤0.06 µm；按"细条宽 ≤0.1 µm 判"）。宽度用负缓冲判：piece.buffer(−w/2) 为空。
 
-基准 = 旧路径交付 JSON out/u10_nb_bridges.json（meta.source=assemble.build_array，11-24 10:40）的
-冻结拷贝 tests/fixtures/u10_nb_bridges.ref.json（md5 钉死 REF_MD5；QSIM8_REF_JSON 可覆盖），
+基准 = 旧路径交付 JSON（原 out/u10_nb_bridges.json，现归档 archive/old-path/）的
+冻结拷贝 tests/fixtures/u10_nb_bridges.ref.json（md5 钉死 REF_MD5；QAOTU_REF_JSON 可覆盖，旧名 QSIM8_REF_JSON 兼容），
 加载时过来源守卫（reference_source_problems）。只用拟合前 objects[].rings；segments 是旧路径 arcfit
 叠加（给 --arc 用），u0/u1 Cbit 负片三处 9 µm 直边被拟成 0.333 µm 鼓包，登记在 KNOWN_DIFFS
 （cbit_etch_arcfit_bulge），不作基准。新路径一侧用网表经 build_hfss.construct_sheets +
@@ -99,8 +99,8 @@ def product_reference_drift() -> str | None:
     if got == REF_MD5:
         return None
     return (f"产品 {PRODUCT_REF} md5={got} ≠ 钉死基准 {REF_MD5}（tests/fixtures/{REF_FIXTURE.name}）。"
-            "旧路径交付 JSON 被重写了：步骤 2 验收仍用冻结拷贝，但 test_fillet_live 等直接读 out/ 的用例"
-            "基准已经变了。若是有意更新基准：确认新文件确为旧路径导出后，复制到 fixtures/ 并改 REF_MD5。")
+            "旧路径交付 JSON 被重写了：步骤 2 验收仍用冻结拷贝。旧路径已退役，"
+            "out/ 不再生成这份 JSON；若是有意更新基准，复制到 fixtures/ 并改 REF_MD5。")
 
 
 # ---------------------------------------------------------------- 基准来源守卫（Ex 复核追问 1）

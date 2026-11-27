@@ -1,5 +1,5 @@
 @echo off
-rem qsim8 modeling panel launcher (projects/Qaotu/src).
+rem Qaotu modeling panel launcher (projects/Qaotu/src).
 chcp 65001 >nul
 set "PYTHONUTF8=1"
 setlocal
@@ -14,7 +14,7 @@ if exist ".venv\Scripts\python.exe" (
 )
 if errorlevel 1 (
   echo.
-  echo [qsim8] panel exited with an error. Press any key to close.
+  echo [Qaotu] panel exited with an error. Press any key to close.
   pause >nul
 )
 endlocal

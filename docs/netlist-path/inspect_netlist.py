@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""qsim8 新路径离线检查器：网表合同 → 渲染计划 → 构造摘要。
+"""Qaotu 新路径离线检查器：网表合同 → 渲染计划 → 构造摘要。
 
 不启动 AEDT，不修改产品 out/。调用的是产品代码本身：
   * src/exporters/netlist.py       （导出侧合同，仅 --export 时用）
@@ -50,7 +50,7 @@ def load_renderer():
     """按路径加载 build_hfss.py（顶层只 import 标准库，不连 AEDT）。"""
     if not BUILD_HFSS.is_file():
         raise SystemExit(f"找不到 {BUILD_HFSS}")
-    spec = importlib.util.spec_from_file_location("qsim8_build_hfss_offline",
+    spec = importlib.util.spec_from_file_location("Qaotu_build_hfss_offline",
                                                   BUILD_HFSS)
     if spec is None or spec.loader is None:
         raise SystemExit(f"无法加载 {BUILD_HFSS}")
@@ -76,7 +76,7 @@ def export_netlist(kind: str, write: str | None) -> dict:
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     try:
-        from Qaotu.src import export_ir
+        from Qaotu.src.exporters import export_ir
     except Exception as exc:                            # noqa: BLE001
         raise SystemExit(
             f"导入 Qaotu.src.exporters.export_ir 失败：{type(exc).__name__}: {exc}\n"

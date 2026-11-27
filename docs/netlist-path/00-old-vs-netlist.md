@@ -1,6 +1,6 @@
 # 00 · 旧路径 vs 网表路径
 
-> 记录于 2026-11-25。本文只比较“交给渲染器的东西”，不比较芯片本身：
+> 记录于 2026-11-25。本文只比较“交给渲染端的东西”，不比较芯片本身：
 > 两条路径的目标设计相同，差别在**契约**。
 
 ## 一句话
@@ -14,20 +14,20 @@
 
 | 特征 | 旧路径 JSON | 网表 JSON |
 |:--|:--|:--|
-| 顶层键 | `meta` / `chips` / `objects` / `etches` / `ports` | `format=qsim8-netlist` + `instances` / `segments` / `splice` / `bridges` |
+| 顶层键 | `meta` / `chips` / `objects` / `etches` / `ports` | `format=qaotu-netlist` + `instances` / `segments` / `splice` / `bridges` |
 | 倒角 | `chips[].fillet_targets` 绝对坐标 | `splice.fillet.classes` 特征类 + 数量 |
 | 几何 | `objects[].rings` 烤熟折线 | `instances[].segments` / `local_contours` + 参数 |
 | 桥 | 逐座世界坐标 | `bridges.seeds[].seed + n + pitch + interval` |
 | 渲染入口 | `build_hfss.py --json` | `build_hfss.py --netlist` |
 
-`is_netlist()` 的判断就是 `format == "qsim8-netlist"`，或同时有
+`is_netlist()` 的判断就是 `format == "qaotu-netlist"`，或同时有
 `splice` + `instances`（[build_hfss.py:166](../../src/out/build_hfss.py#L166)）。
 
 ## 逐项对比
 
 | 维度 | 旧路径 | 网表新路径 | 为什么要换 |
 |:--|:--|:--|:--|
-| 交给渲染器的东西 | 最终多边形、合并好的实体、绝对坐标 | 实例 + 段参数 + 拼接/倒角/布桥/端口声明 | 前者是某次实现的结果快照，后者是可复核的意图 |
+| 交给渲染端的东西 | 最终多边形、合并好的实体、绝对坐标 | 实例 + 段参数 + 拼接/倒角/布桥/端口声明 | 前者是某次实现的结果快照，后者是可复核的意图 |
 | 几何来源 | 导出端用 Shapely 算完 `rings`，渲染端照着画 | 渲染端用中心线 + 线宽/缝宽 + 圆弧参数现场构造（`construct_sheets`） | 几何和源层参数不再经过两次转换 |
 | PF 总线/支节 | `unary_union` 预合并成 `bus_pf`（[exporters/export_ir.py:242](../../src/exporters/export_ir.py#L242)） | 保留 `feed_L/M/R` 与 `stub1..4` 独立段，`butt_join=bus_edge`（[netlist.py:262-287](../../src/exporters/netlist.py#L262-L287)） | 渲染端按 `merge_groups` 成对 unite，能控顺序、能查错 |
 | 倒角 | 导出端算 66 个绝对 `fillet_targets`（[exporters/export_ir.py:595](../../src/exporters/export_ir.py#L595)），PF A/B 还在 Shapely 里预倒 | 6 个倒角特征类 + 每类个数，半径 1.5 µm；坐标由渲染端 unite 后按参数算（[netlist.py:379-395](../../src/exporters/netlist.py#L379-L395)、[build_hfss.py:2731](../../src/out/build_hfss.py#L2731)） | 几何一改，绝对点就漂；特征类只随参数变 |

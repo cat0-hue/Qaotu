@@ -31,7 +31,7 @@ def sample_netlist(bridges: bool = True):
 
 def load_build_hfss():
     path = Path(__file__).resolve().parents[1] / "out" / "build_hfss.py"
-    mod_spec = importlib.util.spec_from_file_location("qsim8_build_hfss_step1", path)
+    mod_spec = importlib.util.spec_from_file_location("Qaotu_build_hfss_step1", path)
     mod = importlib.util.module_from_spec(mod_spec)
     mod_spec.loader.exec_module(mod)
     return mod

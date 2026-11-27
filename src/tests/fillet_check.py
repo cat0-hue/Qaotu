@@ -3,7 +3,7 @@
 
 2026-11-24 笔记本 AEDT 2023.1 实跑：66 个地面倒角里 16 个失败
 （10 个被脚本以"只有圆弧采样点"跳过，6 个 PK_ERROR_cant_blend_vertex），
-而 qsim8 测试全绿。原因是旧测试只数 ``fillet_targets`` 的个数，从不核对：
+而 Qaotu 测试全绿。原因是旧测试只数 ``fillet_targets`` 的个数，从不核对：
   ① 每个目标是否落在**渲染出来的地面**的真顶点上、能否倒 1.5 µm；
   ② 渲染器按坐标选中的顶点 **id** 是否就是那个顶点。
 
@@ -49,11 +49,13 @@ DEFAULT_JSONS = ("u10_nb_bridges.json", "u10_nb.json")
 # ---------------------------------------------------------------------------
 
 def delivered_jsons() -> list[Path]:
-    """交付给建模机的绝对坐标 JSON（当前主路径）。可用 QSIM8_FILLET_JSON 覆盖。"""
+    """旧路径交付的绝对坐标 JSON（已退役，归档在 archive/old-path/）。可用 QSIM8_FILLET_JSON 覆盖。"""
     env = os.environ.get("QSIM8_FILLET_JSON")
     if env:
         return [Path(p) for p in env.split(os.pathsep) if p]
-    return [OUT / n for n in DEFAULT_JSONS if (OUT / n).is_file()]
+    archive = Path(__file__).resolve().parents[2] / "archive" / "old-path"
+    cands = [OUT / n for n in DEFAULT_JSONS] + [archive / n for n in DEFAULT_JSONS]
+    return [p for p in cands if p.is_file()]
 
 
 def load_json(path: Path) -> dict:
@@ -471,7 +473,7 @@ def local_clearance_um(geom, centers, box_um: float = 12.0, step_um: float = 0.0
 def load_renderer():
     """载入 out/build_hfss.py；QSIM8_BUILD_HFSS 可指向别的版本（用于对照旧版）。"""
     path = Path(os.environ.get("QSIM8_BUILD_HFSS") or (OUT / "build_hfss.py"))
-    name = "qsim8_build_hfss_fillet_" + str(abs(hash(str(path.resolve()))))
+    name = "Qaotu_build_hfss_fillet_" + str(abs(hash(str(path.resolve()))))
     if name in sys.modules:
         return sys.modules[name]
     spec_ = importlib.util.spec_from_file_location(name, path)

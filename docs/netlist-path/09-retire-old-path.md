@@ -1,9 +1,11 @@
 # 09 · 退役旧路径：切割计划
 
-> 状态：**提议，尚未执行**（2026-11-25 记录）。
+> 状态：**已执行（2026-11-27）**。旧导出/渲染入口已停用，旧交付 JSON 归档到
+> `archive/old-path/`。前置条件 2（Eigenmode solve）由项目负责人明确接受跳过，
+> 回退靠 git 历史。
 > 目标：让网表路径成为唯一入口，完全停止生成/消费烤熟的
 > `objects` / `chips` / 绝对 `fillet_targets` JSON。
-> 行号与文件均以本快照（`projects/Qaotu/`）为准；合入完整仓库后需复核。
+> 下面的行号是执行前的快照记录，保留作审计；当前入口以代码为准。
 
 ## 0. 先决条件（三条都满足再删）
 
@@ -49,7 +51,7 @@
 | `toolbox_metal/arcfit.py` | 306 行 | 仅旧导出拟合弧段 |
 | `validate_contract` / `REQUIRED_*` | `exporters/export_ir.py:40-84` | 新路径用 `check_netlist_contract`；确认测试不再引用后删 |
 | `out/u10_nb*.json` 生成 | `out/` | 停止生成；移入 `archive/` 或 gitignore |
-| `toolbox_metal/hygiene.py` | 89 行 | **不在导出调用链**；只被 `tests/arch_hooks.py` 用。移到 `tests/support/` 或并入 `arch_hooks` |
+| `toolbox_metal/hygiene.py` | 89 行 | **不在导出调用链**；只有 `tests/arch_hooks.py` 用它。移到 `tests/support/` 或并入 `arch_hooks` |
 
 **保留**：
 
@@ -111,7 +113,7 @@ test_step2_gaps
 test_u10_replica             (21，需 LF 基准)
 
 :: 联机
-set QSIM8_RUN_AEDT=1
+set QAOTU_RUN_AEDT=1
 test_render_netlist_live.py
 :: 无桥 / 有桥各一遍：74/74 倒角、58/1771 对象、571 桥、Setup1
 :: 再真正 analyze，导出 10 个模频，与旧基线比

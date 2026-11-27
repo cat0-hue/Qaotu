@@ -31,7 +31,7 @@ def _bh():
     global _BH
     if _BH is None:
         p = Path(__file__).resolve().parents[1] / "out" / "build_hfss.py"
-        spec = importlib.util.spec_from_file_location("_qsim8_build_hfss_clearance", p)
+        spec = importlib.util.spec_from_file_location("_qaotu_build_hfss_clearance", p)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         _BH = mod

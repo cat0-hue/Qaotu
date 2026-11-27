@@ -84,6 +84,11 @@ QSIM8 = Path(__file__).resolve().parents[1]
 OUT_DIR = QSIM8 / "out"
 BUILD_HFSS = OUT_DIR / "build_hfss.py"
 
+# 新名 QAOTU_* 为主，旧名 QSIM8_* 兼容一版：联机测试仍按旧名读取。
+for _k, _v in list(os.environ.items()):
+    if _k.startswith("QAOTU_"):
+        os.environ.setdefault("QSIM8_" + _k[len("QAOTU_"):], _v)
+
 # 倒角特征类（66 = 5N+4n）的语义名，实现可用等价命名。
 FILLET_FEATURE_HINTS = (
     "res_short_ground",
@@ -182,10 +187,10 @@ def skip_if_missing(fn, *args, **kwargs):
 def load_build_hfss():
     """按现有测试方式加载 ``out/build_hfss.py``，不连 AEDT。"""
     spec_mod = importlib.util.spec_from_file_location(
-        "qsim8_build_hfss_arch", BUILD_HFSS)
+        "Qaotu_build_hfss_arch", BUILD_HFSS)
     mod = importlib.util.module_from_spec(spec_mod)
     # 避免与已加载副本互相覆盖
-    sys.modules.setdefault("qsim8_build_hfss_arch", mod)
+    sys.modules.setdefault("Qaotu_build_hfss_arch", mod)
     spec_mod.loader.exec_module(mod)
     return mod
 
@@ -2022,7 +2027,7 @@ def assert_handoff_package_without_qm(package_dir: Path | None = None):
         "    return _real(name, *a, **k)\n"
         "builtins.__import__ = _imp\n"
         f"path = Path({str(renderer)!r})\n"
-        "spec = importlib.util.spec_from_file_location('qsim8_build_hfss_noqm', path)\n"
+        "spec = importlib.util.spec_from_file_location('Qaotu_build_hfss_noqm', path)\n"
         "mod = importlib.util.module_from_spec(spec)\n"
         "spec.loader.exec_module(mod)\n"
         "assert hasattr(mod, 'plan_netlist') or hasattr(mod, 'render_netlist')\n"

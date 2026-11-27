@@ -5,10 +5,10 @@
 缺失时离线 SKIP 并写明原因，联机 FAIL）：
 
   * CLI：``python build_hfss.py --netlist <netlist.json> <正式旗标> [--bridges]``，
-    正式旗标与 test_fillet_live 相同（OFFICIAL_FLAGS：--fresh --arc --fillet-after-unite
-    --fillet-um 1.5 --keep-etch --substrate --airbox --ports --port-termination lumped_rlc
-    --solve），机器相关项同样由 QSIM8_AEDT_VERSION / QSIM8_AEDT_PROJECT_DIR /
-    QSIM8_AEDT_CLOSE_DESKTOP=1 / QSIM8_PYTHON 给出；不带 ``--json``。
+    正式旗标见 `OFFICIAL_FLAGS`（--fresh --keep-etch --substrate --airbox --ports
+    --port-termination lumped_rlc --solve），机器相关项由 QAOTU_AEDT_VERSION /
+    QAOTU_AEDT_PROJECT_DIR / QAOTU_AEDT_CLOSE_DESKTOP=1 / QAOTU_PYTHON 给出
+    （旧名 QSIM8_* 兼容一版）；不带 ``--json``。
   * ``main()`` 收到 ``--netlist`` 时调用模块级 ``render_netlist(netlist: dict, ...)``
     （或 ``build_from_netlist``），收尾仍经 ``release_session(hfss, close_desktop=...)``
     释放——读回驱动 ``aedt_fillet_readback.py`` 就挂在这里，并记录入口调用次数。
@@ -30,7 +30,7 @@ PF A/B 还原为尖角并作为普通目标。离线先核对网表与该 JSON �
 用法（建模机，仓库根目录）::
 
     set QSIM8_RUN_AEDT=1
-    set QSIM8_NETLIST_JSON=D:\\hch\\qsim8\\u10_netlist.json
+    set QSIM8_NETLIST_JSON=D:\\hch\\Qaotu\\u10_netlist.json
     python src/tests/test_render_netlist_live.py
 可选：QSIM8_LIVE_BRIDGES=0（只跑不建桥那一遍）、QSIM8_BUILD_HFSS=<别的 build_hfss.py>。
 """
@@ -49,7 +49,12 @@ from Qaotu.src.tests import arch_hooks as ah
 from Qaotu.src.tests import fillet_check as fc
 from Qaotu.src.tests import live_checks as lc
 from Qaotu.src.tests.arch_hooks import HookMissing, HookSkip, live_aedt_enabled, run_as_script
-from Qaotu.src.tests.test_fillet_live import OFFICIAL_FLAGS, _json_path  # noqa: F401
+
+# 网表正式旗标（旧 test_fillet_live 已删除）。
+OFFICIAL_FLAGS = [
+    "--fresh", "--keep-etch", "--substrate", "--airbox",
+    "--ports", "--port-termination", "lumped_rlc", "--solve",
+]
 
 HERE = Path(__file__).resolve().parent
 TANGENT_TOL_UM = lc.TANGENT_TOL_UM
@@ -235,7 +240,7 @@ def _run(bridges: bool) -> dict:
     if bridges in _cache:
         return _cache[bridges]
     cmd = new_cmd(bridges, netlist_path())
-    report = Path(tempfile.mkdtemp(prefix="qsim8_netlist_live_")) / "readback.json"
+    report = Path(tempfile.mkdtemp(prefix="Qaotu_netlist_live_")) / "readback.json"
     full = [cmd[0], str(HERE / "aedt_fillet_readback.py"), cmd[1], str(report)] + cmd[2:]
     print(f"      运行：{' '.join(full)}")
     from Qaotu.src.tests import geom_equiv as ge

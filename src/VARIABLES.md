@@ -1,10 +1,11 @@
-# qsim8 工程变量表
+# Qaotu 工程变量表
 
-![qsim8 工程变量总览](VARIABLES.png)
+![Qaotu 工程变量总览](VARIABLES.png)
 
 > 参数源：`src/spec.py`  
 > 当前规格：10 单元、单排、共享一条 PF 总线  
-> 本工程不使用 AEDT design variables；导出时所有尺寸展开为 JSON 绝对坐标。
+> 本工程不使用 AEDT design variables；网表用实例局部坐标 + 派生参数，
+> 绝对坐标由渲染端计算。
 
 ## 1. 工程变量总表
 
@@ -43,14 +44,22 @@
 | 谐振器 | `FREQ_LENGTH_SLOPE_GHZ_MM` | 1.64 | GHz/mm | 频率→腔长局部修正斜率；④ 页可改 |
 | Moat | `MOAT_CLEARANCE` | 20 | µm | 相对 JJ 枝节末端的余量 |
 | Moat | 实际半径 | 176 | µm | JJ 枝节 156 + 20 |
-| 倒角 | 半径 | 1.5 | µm | 所有 `fillet_targets` |
-| 倒角 | 地面目标数 | 66 | 个 | 5×N + 4×n，含 23° 10 个 |
-| 倒角 | 23° 线–弧尖角 | 10 | 个 | 每单元 1 个，含在 66 内 |
-| 导出 | `BRIDGES` | False | — | 默认无空气桥 |
+| 倒角 | 半径 | 1.5 | µm | 网表 `splice.fillet` 特征类 |
+| 倒角 | 目标数 | 74 | 个 | 5×N + 6×n（N=10, n=4；含 PF A/B 8 个） |
+| 倒角 | 23° 线–弧尖角 | 10 | 个 | 每单元 1 个，含在 74 内 |
+| 导出 | `BRIDGES` | — | — | 网表总是声明桥；渲染端 `--bridges` 决定是否建 |
 | 导出 | `BRIDGE_MODE` | exact | — | 每单元按自己的 trace 布桥 |
-| 导出 | `OUT_JSON` | `out/u10_nb.json` | — | 无桥输出文件名 |
+| 导出 | `OUT_NETLIST` | `out/u10_netlist.json` | — | 唯一导出文件名 |
 | 端口 | `PORT_PINS` | p1、p2 | — | PF 两个端口 |
 | 端口 | 端口阻抗 | 50 | Ω | Eigenmode 下赋 50 Ω 集总 RLC |
+
+### 1.1 网表交付哈希（2026-11-27）
+
+| 文件 | 字节 | sha256 |
+|:--|--:|:--|
+| `u10_netlist.json` | 5 298 495 | `7cbfeb017b06c410a86953a5c9fa58643e6c6e3d2708ce0f2d770fef4757ed17` |
+| `sample_netlist.json` | 540 399 | `1fbe2e04f6bcecc93006a4ba0f9d68999aec2f841ad0bac6ac0cdb955f1ff6d5` |
+| `swapped_netlist.json` | 5 296 233 | `4166ba4656fb1573d23f15e419d5a38b720530b02a8e3a529cb17ad1f13ff8b6` |
 
 ## 2. 每单元独立变量
 
@@ -74,31 +83,35 @@
 
 ## 3. 当前导出结果
 
-| 项目 | 无桥 `u10_nb.json` | 带桥 `u10_nb_bridges.json` |
-|:--|--:|--:|
-| 文件大小 (B) | 5,736,820 | 5,895,969 |
-| 对象数 | 72 | 72 |
-| 端口数 | 2 | 2 |
-| 桥数 | 0 | 571 |
-| 地面倒角目标 | 66 | 66 |
-| `minimum_clearance` (µm) | 1.048 | 1.048 |
-| SHA256 | `321BE651C0FB2F673AAB5F048628F52726E61DF6C4909E4B2CC1ED5B8E9AE9C2` | `32AAF094F262909F9607E3F480F5AE0A365EC87DC29ED27849B248BC974D3F60` |
+| 项目 | `u10_netlist.json` |
+|:--|--:|
+| 文件大小 (B) | 5,298,495 |
+| 实例数 | 41 |
+| 构造段 | 58 |
+| 桥种子 / 桥座 | 57 / 571 |
+| 构造片 | 140 |
+| unite 步 | 25 |
+| 倒角目标 | 74 |
+| 端口 | 2 |
+| SHA256 | `7cbfeb017b06c410a86953a5c9fa58643e6c6e3d2708ce0f2d770fef4757ed17` |
 
 ## 4. 建模脚本
 
 | 文件 | 大小 (B) | SHA256 |
 |:--|--:|:--|
-| `build_hfss.py` | 97,699 | `27486FC375EA18D70187FD159852B512E87836D16CDD0ED9B7142427606E71D0` |
-| `check_model.py` | 8,219 | `0E825B4A46255542D6105D3221A4CFCC5F07370084ECC4759F4F7704CB5A8553` |
+| `build_hfss.py` | 129,402 | `F3070EDE75AAFB1712620DAE6DEAE1A4A2C5B6D4A4E326E0F67F99CC984DF49A` |
+| `check_model.py` | 8,427 | `C296319E32A95C24A691F7ACA8578FD3F3B6F017B63A4B6BEEECBD571449C3B9` |
 
 正式建模参数：
 
 | 参数 | 当前值 |
 |:--|:--|
-| 倒角 | `--fillet-after-unite --fillet-um 1.5` |
+| 输入 | `--netlist u10_netlist.json`（`--json` 已停用） |
+| 倒角 | unite 后按网表特征类，半径 1.5 µm；`--no-fillet` 关闭 |
 | 端口 | `--ports`（Eigenmode 50 Ω 终端） |
 | 求解 | `--solve` |
-| 无桥命令 | `python build_hfss.py --json u10_nb.json --fresh --arc --fillet-after-unite --fillet-um 1.5 --keep-etch --substrate --airbox --ports --solve` |
+| 无桥命令 | `python build_hfss.py --netlist u10_netlist.json --fresh --keep-etch --substrate --airbox --ports --solve` |
+| 带桥命令 | 同上，加 `--bridges` |
 
 ## 5. 修改入口
 

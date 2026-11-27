@@ -1,6 +1,9 @@
 # 上游 qiskit-metal-main/.gitignore 把 lib 当构建目录忽略；
-# qsim8/lib 是项目源码，这里重新放行。
+# Qaotu/lib 是项目源码，这里重新放行。
 !lib/
 
 # 生成的扫参包（JSON + 批处理 + 日志）
 out/sweep/
+
+# verify-qaotu 验证产物（scratch 大文件 + evidence 摘要）
+out/_verify/

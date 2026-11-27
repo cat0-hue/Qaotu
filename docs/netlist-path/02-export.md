@@ -13,7 +13,7 @@
 > 种子桥、倒角特征类、端口公式、芯片计划）。本模块不执行
 > `unary_union`、Shapely 预倒角，也不靠 `simplify` / `buffer` 改源轮廓。
 
-也就是说，导出阶段的产物**描述设计意图**，不描述“我已经替 AEDT 做完了什么”。
+导出阶段的产物**描述设计意图**，不描述“已经替 AEDT 做完了什么”。
 
 ## 调用链
 
@@ -39,7 +39,7 @@ export_u10_netlist(write=False)          exporters/export_ir.py:110
 ### 实际 import 关系：导出主链只有三层
 
 ```text
-exporters/export_ir.py   ← 公共 hook / CLI / 旧路径（ façade ）
+exporters/export_ir.py   ← 公共 hook / CLI / 旧路径（façade）
    └─ exporters/netlist.py
         ├─ spec.py         参数
         └─ toolbox_metal/bridges.py  布桥网格与尺寸（新旧路径共用）
@@ -48,11 +48,8 @@ exporters/export_ir.py   ← 公共 hook / CLI / 旧路径（ façade ）
 - `toolbox_metal/hygiene.py` **不在导出调用链**：`export_netlist` 不 import 它；
   它只是测试/hook 用的伪边塌缩参考实现。网表里只写 `hygiene` 策略，
   真正执行在渲染端（`build_hfss` 的锚点版本）。
-- `toolbox_metal/bridges.py` 也不是新路径专用：旧 `export_ir` 的布桥
-  （[`exporters/export_ir.py:288`](../../src/exporters/export_ir.py#L288)、
-  [`exporters/export_ir.py:415`](../../src/exporters/export_ir.py#L415)）和
-  `analyses/bridge_stats.py` 也 import 它。抽出来是为了两条路径的
-  节距/尺寸规则不漂移。
+- `toolbox_metal/bridges.py` 由 `netlist._bridge_seeds` 使用；节距/尺寸规则
+  集中在它里面。
 - `qlibrary` 器件由 `designs/assemble.py` 使用；`netlist.py` 只在 PF 支节布局时
   import `stub_layout`。
 
@@ -60,7 +57,7 @@ exporters/export_ir.py   ← 公共 hook / CLI / 旧路径（ façade ）
 
 ### 1. `meta` / `units` / `variables`
 
-- `format = "qsim8-netlist"`，`version = 1`
+- `format = "qaotu-netlist"`，`version = 1`
 - `meta.units = "um"`，`units.length = "um"`
 - `variables = {}`：步骤 1/2 不依赖腔臂变量；合同允许缺省或空。
 
@@ -115,7 +112,7 @@ exporters/export_ir.py   ← 公共 hook / CLI / 旧路径（ façade ）
 | `already_radiused` | `turn_fillet_25um`、`cbit_neck_AB`、`pf_stub_R` |
 | `chip_extents` | 0.4 mm margin、Flip 覆盖 Base 0.15 mm、最小 2 mm 等计划数字 |
 
-**倒角特征类**（每个都是“每单位 / 每支节 多少个”，不是坐标）：
+**倒角特征类**（每个类只声明“每单位 / 每支节 多少个”）：
 
 | class | per | count_per | 说明 |
 |:--|:--|--:|:--|
@@ -210,9 +207,9 @@ set PYTHONIOENCODING=utf-8
 :: 从 spec 现装并导出一份网表（不写产品 out/）
 ..\..\.venv\Scripts\python.exe -c "from Qaotu.src.exporters.export_ir import export_u10_netlist; d=export_u10_netlist(write=False)"
 
-:: 旧导出命令附带写网表（不取代旧 JSON 主路径）
-..\..\.venv\Scripts\python.exe -m Qaotu.src.exporters.export_ir --units 10 --netlist
-:: 默认在 src/out/u10_nb.netlist.json
+:: 正式导出命令（写 out/u10_netlist.json）
+..\..\.venv\Scripts\python.exe -m Qaotu.src.exporters.export_ir --units 10
+:: 默认在 src/out/u10_netlist.json
 
 :: 三个 hook 写盘（会改写 out/，测试里不要开）
 ..\..\.venv\Scripts\python.exe -c "from Qaotu.src.exporters.export_ir import export_u10_netlist as f; f(write=True)"

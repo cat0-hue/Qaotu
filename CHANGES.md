@@ -1,4 +1,17 @@
-# 变更说明（2026-11-24）
+# 变更说明
+
+## 2026-11-27 网表唯一入口 / Qaotu 改名
+
+- 导出 CLI 只写 `out/u10_netlist.json`；旧 `export_geometry.py`、`arcfit.py` 删除。
+- `build_hfss.py` 只接受 `--netlist`，`--json` 报错。
+- 网表 `format` 改为 `qaotu-netlist`，旧值 `qsim8-netlist` 兼容一版；环境变量
+  `QAOTU_*` 为主，`QSIM8_*` 兼容一版。
+- 旧交付 JSON 归档到 `archive/old-path/`；`docs/reviews/`、`out/view/`、
+  `_template/`、`analyses/`、`_gui/`、`notes/` 删除。
+- 删除以旧 JSON 为输入的用例；测试 fixture 统一为 LF。
+- 仓库文件数 145 → 88。
+
+## 2026-11-24 评审
 
 本文记录截至 2026-11-24 评审时的主要变化。路径均相对于本仓库根目录。
 
@@ -6,13 +19,13 @@
 
 目标是先把「整片网表导出」和「构造式渲染计划」做干净，再在步骤 2 里按网表真正建模。
 
-- **整片网表导出**：`projects/qsim8/lib/netlist.py` 实现 `export_netlist`；`projects/qsim8/export_ir.py` 提供同名 hook `export_netlist`（转调 lib 实现）。新路径是干净导出：不 unary_union 预合并总线+支节，不以绝对 `fillet_targets` 作为倒角契约。
-- **构造式渲染计划**：`projects/qsim8/out/build_hfss.py` 中的 `plan_netlist`、`render_plan`、`check_netlist`。计划按 splice 顺序生成：先 subtract，再两两 unite，再沿边倒 1.5 µm（排除 already_radiused），然后才是端口和空气桥。
-- **卫生**：`projects/qsim8/lib/hygiene.py` 的 `collapse_pseudo_edges`；阈值集中在 `projects/qsim8/spec.py`：`HYGIENE_COLLAPSE_UM = 0.10`。方法是布尔前伪边坍缩（网表字段 `hygiene.method = preboolean_collapse`），不是在导出端用 simplify/buffer 改源轮廓。约 3.5 µm 的 23° 短边会保留。
+- **整片网表导出**：`projects/Qaotu/lib/netlist.py` 实现 `export_netlist`；`projects/Qaotu/export_ir.py` 提供同名 hook `export_netlist`（转调 lib 实现）。新路径是干净导出：不 unary_union 预合并总线+支节，不以绝对 `fillet_targets` 作为倒角契约。
+- **构造式渲染计划**：`projects/Qaotu/out/build_hfss.py` 中的 `plan_netlist`、`render_plan`、`check_netlist`。计划按 splice 顺序生成：先 subtract，再两两 unite，再沿边倒 1.5 µm（排除 already_radiused），然后才是端口和空气桥。
+- **卫生**：`projects/Qaotu/lib/hygiene.py` 的 `collapse_pseudo_edges`；阈值集中在 `projects/Qaotu/spec.py`：`HYGIENE_COLLAPSE_UM = 0.10`。方法是布尔前伪边坍缩（网表字段 `hygiene.method = preboolean_collapse`），不是在导出端用 simplify/buffer 改源轮廓。约 3.5 µm 的 23° 短边会保留。
 
-根上替换的四项补丁（见 `projects/qsim8/tests/test_patches_replaced.py`）：
+根上替换的四项补丁（见 `projects/Qaotu/tests/test_patches_replaced.py`）：
 
-1. **PF 支节/总线精确对接**：`level5/purcell_filter.py` 里支节 `y_start` 取总线导体半宽，与总线共边、不重叠。验收见 `projects/qsim8/tests/test_source_butt_join.py`。
+1. **PF 支节/总线精确对接**：`level5/purcell_filter.py` 里支节 `y_start` 取总线导体半宽，与总线共边、不重叠。验收见 `projects/Qaotu/tests/test_source_butt_join.py`。
 2. **新导出路径不再用 Shapely 预倒角**：不以 Shapely 预倒 A/B 角、也不把绝对 `fillet_targets` 当作合同；倒角改为 unite 之后按特征类沿边进行。
 3. **种子桥 + DuplicateAlongLine**：网表 `bridges.mode = seed_duplicate_along_line`（seed + 个数 + 节距/区间），渲染计划用种子桥再 `DuplicateAlongLine`，而不是只烤世界坐标点列。
 4. **布尔前伪边坍缩**：见上，卫生在布尔运算之前做 false-edge collapse。
@@ -23,7 +36,7 @@
 
 在 AEDT 2023.1、PyAEDT 0.26.3 上确认：`Object3d.vertices` 的返回顺序相对 `vertex_positions` 是反的（`GetVertexIDsFromObject` 结果倒序，而 `vertex_positions` 不倒序）。旧的 `fillet_after_unite` 按同一下标 zip，倒角会打到错误顶点。
 
-修复在 `projects/qsim8/out/build_hfss.py`：
+修复在 `projects/Qaotu/out/build_hfss.py`：
 
 - `_vertex_table`：按真实顶点位置建表，不再把 `vertices` 与 `vertex_positions` 按下标 zip
 - `pick_fillet_vertex`：只接受距目标 ≤ `FILLET_PICK_TOL_UM`（0.5 µm）且夹角 < `FILLET_TANGENT_DEG`（170°）的真尖角
@@ -34,19 +47,19 @@
 
 步骤 1 门禁（设计机，不连 AEDT）：
 
-- `projects/qsim8/tests/test_netlist_contract.py`
-- `projects/qsim8/tests/test_source_butt_join.py`
-- `projects/qsim8/tests/test_export_no_modeling.py`
-- `projects/qsim8/tests/test_render_plan.py`
-- `projects/qsim8/tests/test_patches_replaced.py`
+- `projects/Qaotu/tests/test_netlist_contract.py`
+- `projects/Qaotu/tests/test_source_butt_join.py`
+- `projects/Qaotu/tests/test_export_no_modeling.py`
+- `projects/Qaotu/tests/test_render_plan.py`
+- `projects/Qaotu/tests/test_patches_replaced.py`
 
 倒角测试：
 
-- `projects/qsim8/tests/fillet_check.py`
-- `projects/qsim8/tests/test_fillet_targets.py`（9 个 `test_*` 用例）
-- `projects/qsim8/tests/test_fillet_live.py` 与 `projects/qsim8/tests/aedt_fillet_readback.py`：仅当 `QSIM8_RUN_AEDT=1` 时运行，否则跳过
+- `projects/Qaotu/tests/fillet_check.py`
+- `projects/Qaotu/tests/test_fillet_targets.py`（9 个 `test_*` 用例）
+- `projects/Qaotu/tests/test_fillet_live.py` 与 `projects/Qaotu/tests/aedt_fillet_readback.py`：仅当 `QAOTU_RUN_AEDT=1` 时运行，否则跳过
 
-步骤 2/3 测试在对应 hook 尚不存在时 skip，不 FAIL（见 `projects/qsim8/tests/arch_hooks.py` 的 `HookSkip` / `HookMissing` 约定）。
+步骤 2/3 测试在对应 hook 尚不存在时 skip，不 FAIL（见 `projects/Qaotu/tests/arch_hooks.py` 的 `HookSkip` / `HookMissing` 约定）。
 
 ## 4. 用户笔记本上的联机结果
 
@@ -61,13 +74,13 @@
 
 步骤 1 留下的缺口（`build()` 还不能按新网表建模）在本步补上：渲染器按干净网表构造式建模。步骤 1 未决的「PF A/B 倒角落点」也一并定下。
 
-- **新入口 `render_netlist`**：`projects/qsim8/out/build_hfss.py` 的模块级 `render_netlist(netlist, ...)`。命令行用 `--netlist <网表.json>`（例如 `out/u10_netlist.json`），不带 `--json`。正式旗标与联机测试 `OFFICIAL_FLAGS`（及面板默认 `DEFAULT_BUILD`）一致：
+- **新入口 `render_netlist`**：`projects/Qaotu/out/build_hfss.py` 的模块级 `render_netlist(netlist, ...)`。命令行用 `--netlist <网表.json>`（例如 `out/u10_netlist.json`），不带 `--json`。正式旗标与联机测试 `OFFICIAL_FLAGS`（及面板默认 `DEFAULT_BUILD`）一致：
 
       python build_hfss.py --netlist out/u10_netlist.json --fresh --arc --fillet-after-unite --fillet-um 1.5 --keep-etch --substrate --airbox --ports --port-termination lumped_rlc --solve [--bridges]
 
-  另支持 `--non-graphical`（或环境变量 `QSIM8_NON_GRAPHICAL=1`）无界面启动，`--graphical` 可覆盖；这一项不在 `OFFICIAL_FLAGS` 里，是独立开关。
+  另支持 `--non-graphical`（或环境变量 `QAOTU_NON_GRAPHICAL=1`）无界面启动，`--graphical` 可覆盖；这一项不在 `OFFICIAL_FLAGS` 里，是独立开关。
 
-- **组装与导出 hook**：`projects/qsim8/assemble.py` 提供 `build_sample` / `build_u10` / `build_swapped`。`projects/qsim8/export_ir.py` 对应 `export_sample_netlist` / `export_u10_netlist` / `export_swapped_netlist`，均默认 `write=False`（测试不改写产品 `out/`）；`write=True` 时才分别写 `out/sample_netlist.json`、`out/u10_netlist.json`、`out/swapped_netlist.json`。
+- **组装与导出 hook**：`projects/Qaotu/assemble.py` 提供 `build_sample` / `build_u10` / `build_swapped`。`projects/Qaotu/export_ir.py` 对应 `export_sample_netlist` / `export_u10_netlist` / `export_swapped_netlist`，均默认 `write=False`（测试不改写产品 `out/`）；`write=True` 时才分别写 `out/sample_netlist.json`、`out/u10_netlist.json`、`out/swapped_netlist.json`。
 
 - **571 座桥诚实生成**：按段为 feed_L 21 + feed_M 135 + feed_R 21 + 4 根支节各 56 + 10 个腔 ×(4+3+4+6)=170，合计 571，与旧路径桥座坐标逐座一致（不是凑总数或硬编码）。修了两个生成 bug：① 支节水平段区间方向——左侧支节 x 递减，原先把反向区间直接交给铺座会得到 0 座，现按从小到大排序；② `feed_M` 过滤错误曾多出 2 座（137 而非 135），改为整段固定节距网格再剔除耦合禁区，不重新均分。见 `lib/netlist.py` 的 `_bridge_seeds`。
 

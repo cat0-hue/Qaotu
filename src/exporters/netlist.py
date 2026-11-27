@@ -14,7 +14,9 @@ from typing import Any
 from .. import spec
 from ..toolbox_metal import bridges as BR
 
-FORMAT = "qsim8-netlist"
+FORMAT = "qaotu-netlist"
+LEGACY_FORMATS = frozenset({"qsim8-netlist"})
+FORMATS = frozenset({FORMAT, *LEGACY_FORMATS})
 FORMAT_VERSION = 1
 KEEPOUT_MARGIN_UM = spec.BRIDGE_KEEPOUT_MARGIN_UM
 
@@ -782,8 +784,8 @@ def check_netlist_contract(data: dict) -> list[str]:
     bad: list[str] = []
     if not isinstance(data, dict):
         return ["网表不是对象"]
-    if data.get("format") != FORMAT:
-        bad.append("缺 format=qsim8-netlist")
+    if data.get("format") not in FORMATS:
+        bad.append(f"缺 format={FORMAT}（旧值 qsim8-netlist 兼容）")
     if "splice" not in data:
         bad.append("拼接声明必须与段写在同一份文件")
     if "instances" not in data or not data["instances"]:

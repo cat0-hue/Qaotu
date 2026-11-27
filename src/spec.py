@@ -112,7 +112,7 @@ HYGIENE_KEEP_EDGE_UM = 3.0
 # 耦合段禁布余量（先切自由区间再布桥）
 BRIDGE_KEEPOUT_MARGIN_UM = 60.0
 BRIDGE_END_CLEAR_RES_UM = 35.0
-OUT_JSON = f"out/u{UNITS}_nb.json"   # 跟着 UNITS 走，例如 u10_nb.json
+OUT_NETLIST = f"out/u{UNITS}_netlist.json"   # 跟着 UNITS 走，例如 u10_netlist.json
 PORT_PINS = [("pf", "p1", 50.0), ("pf", "p2", 50.0)]
 
 

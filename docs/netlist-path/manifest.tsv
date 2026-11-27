@@ -6,11 +6,11 @@
 器件	src/qlibrary/flip_q.py	QComponent：FlipQ/FlipCoupler/FlipUnit	311	源码	同上
 器件	src/qlibrary/qubit_moat.py	QComponent：Moat	63	源码	同上
 装配	src/designs/assemble.py	build_array / build_u10 / build_sample / build_swapped	517	源码	网表的输入设计
-导出	src/exporters/export_ir.py	导出 hook + 旧路径 main	642	源码	export_netlist / export_*_netlist / --netlist
+导出	src/exporters/export_ir.py	导出入口（仅网表）	241	源码	main → build_array → export_netlist；export_*_netlist hook
 导出	src/exporters/netlist.py	干净网表序列化	836	源码	新路径核心
-导出	src/toolbox_metal/bridges.py	布桥网格/尺寸/种子辅助	239	源码	新旧路径共用；netlist._bridge_seeds 与旧 export_ir 都 import
+导出	src/toolbox_metal/bridges.py	布桥网格/尺寸/种子辅助	239	源码	netlist._bridge_seeds 使用；节距/尺寸规则集中在这里
 辅助	src/toolbox_metal/hygiene.py	伪边塌缩参考实现（Shapely/环列表）	89	源码	不在导出调用链；测试/hook 用；联机用 build_hfss 的锚点版本
-渲染	src/out/build_hfss.py	计划 + 构造 + 联机建模 + CLI	3554	源码（交付）	render_plan / plan_netlist / render_netlist / --netlist
+渲染	src/out/build_hfss.py	计划 + 构造 + 联机建模 + CLI + [perf] 分段	2842	源码（交付）	plan_netlist / construct_sheets / render_netlist / --netlist
 校验	src/out/check_model.py	只读清点现有 AEDT 会话	208	源码（交付）	对象/材料/边界/网格/求解
 测试	src/tests/arch_hooks.py	hook 约定与语义断言 + SKIP 机制	2278	源码	测试只通过这里访问新路径
 测试	src/tests/test_netlist_contract.py	导出合同	88	源码	6 用例
@@ -19,15 +19,15 @@
 测试	src/tests/test_source_butt_join.py	PF 支节共边	63	源码	2 用例
 测试	src/tests/test_patches_replaced.py	旧补丁被替换	136	源码	9 用例
 测试	src/tests/test_u10_replica.py	步骤 2 复刻验收	337	源码	21 用例（含联机 skip）
-测试	src/tests/test_render_netlist_live.py	新渲染路径联机验收	394	源码	QSIM8_RUN_AEDT=1 才连 AEDT
+测试	src/tests/test_render_netlist_live.py	新渲染路径联机验收	394	源码	QAOTU_RUN_AEDT=1 才连 AEDT
 测试	src/tests/geom_equiv.py	与旧 JSON 几何等价	450	源码	冻结基准 md5 校验
 测试	src/tests/fillet_check.py	倒角点/切点精确核对	688	源码	联机 readback 使用
-测试	src/tests/fixtures/u10_nb_bridges.ref.json	旧路径冻结基准	—	基准（git）	Windows 下 CRLF 会触发 md5 守卫
+测试	src/tests/fixtures/u10_nb_bridges.ref.json	旧路径冻结基准	—	基准（git，LF）	md5 钉死；QAOTU_REF_JSON 可覆盖（旧名 QSIM8_REF_JSON 兼容）
 生成	src/out/u10_netlist.json	10 比特交付网表	—	生成	约 5.3 MB；不手改
 生成	src/out/sample_netlist.json	单腔样片网表	—	生成	约 0.54 MB；不手改
 生成	src/out/swapped_netlist.json	换组件网表	—	生成	约 5.3 MB；不手改
-生成	src/out/u10_nb.json	旧路径无桥 JSON（对照）	—	生成	旧路径，不是新网表
-生成	src/out/u10_nb_bridges.json	旧路径带桥 JSON（对照）	—	生成	旧路径，不是新网表
+归档	archive/old-path/u10_nb.json	旧路径无桥 JSON（历史参照）	—	冻结	旧路径已退役，不再生成；不要手改
+归档	archive/old-path/u10_nb_bridges.json	旧路径带桥 JSON（历史参照）	—	冻结	旧路径已退役，不再生成；不要手改
 文档	docs/netlist-path/README.md	总览	—	本文档	流程、数字、铁律
 文档	docs/netlist-path/00-old-vs-netlist.md	新旧路径对比	—	本文档	契约差异、PF T 结例子、代价
 文档	docs/netlist-path/01-assemble.md	装配层	—	本文档	不变量与入口

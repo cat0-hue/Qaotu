@@ -5,8 +5,8 @@
 > [`build_sample()`](../../src/designs/assemble.py#L473) ·
 > [`build_swapped()`](../../src/designs/assemble.py#L489)
 
-新路径不改变装配：装配仍然是“把 5 类器件拼成一个 `DesignFlipChip`”，
-只是导出阶段不再从它身上做建模补丁，而是把器件和摆放参数序列化。
+新路径不改装配：仍把 5 类器件拼成一个 `DesignFlipChip`。
+导出阶段不再给它打建模补丁，改为序列化器件和摆放参数。
 
 ## 输入
 
@@ -26,7 +26,7 @@ u0_res  u0_cbit  u0_unit  u0_moat
 u9_res  u9_cbit  u9_unit  u9_moat
 ```
 
-导出层靠这些名字找人；改名会直接触发导出合同失败。
+导出层按这些名字取组件；改名会直接触发导出合同失败。
 
 ## 三个构建入口
 

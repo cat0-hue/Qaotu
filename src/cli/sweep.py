@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""cli/sweep.py —— qsim8 参数扫描包生成器（本地导出，内网批处理）。
+"""cli/sweep.py —— qaotu 参数扫描包生成器（本地导出，内网批处理）。
 
 子命令
 ------
@@ -34,6 +34,7 @@ import time
 from pathlib import Path
 
 from .. import spec
+from ..toolbox_python.console import safe_console
 
 HERE = Path(__file__).resolve().parent
 PROJECT_ROOT = HERE.parents[2]                  # 含 Qaotu 包的目录
@@ -50,8 +51,8 @@ def _find_repo(start: Path) -> Path:
 REPO = _find_repo(HERE)                         # 含 .venv / src/qiskit_metal
 
 BUILD_FLAGS = (
-    "--fresh --arc --fillet-after-unite --fillet-um 1.5 "
-    "--keep-etch --substrate --airbox --ports --solve"
+    "--fresh --keep-etch --substrate --airbox "
+    "--ports --port-termination lumped_rlc --solve"
 )
 
 
@@ -176,7 +177,7 @@ set "PYTHONUTF8=1"
 if not exist "aedt_work" mkdir "aedt_work"
 for %%f in ({pattern}) do (
   echo ==== %%~nf ====
-  python "..\\build_hfss.py" --json "%%f" {BUILD_FLAGS} --project "sweep_{prefix}_%%~nf" --project-dir "%~dp0aedt_work"{bridge_arg} >> "%%~nf.log" 2>&1
+  python "..\\build_hfss.py" --netlist "%%f" {BUILD_FLAGS} --project "sweep_{prefix}_%%~nf" --project-dir "%~dp0aedt_work"{bridge_arg} >> "%%~nf.log" 2>&1
 )
 echo done
 pause
@@ -279,7 +280,7 @@ def bridge_ab(args) -> int:
                 "f_ghz", "qc", "pass_freq_7_7p4", "pass_qc_ge1500",
                 "delta_f_vs_nobridge", "delta_qc_vs_nobridge"], rows)
     (pkg / "README.txt").write_text(
-        "qsim8 桥影响标定包\n"
+        "qaotu 桥影响标定包\n"
         "====================\n"
         "运行 with_bridges\\run_builds.bat 和 without_bridges\\run_builds.bat。\n"
         "在 AEDT 里手动 Run Setup1，填 compare.csv 的 f_ghz/qc，\n"
@@ -333,7 +334,7 @@ def stage1(args) -> int:
                ["variant", "coupling_um", "unit", "f_ghz", "qc",
                 "pass_qc", "chosen_coupling_um"], rows)
     (pkg / "README.txt").write_text(
-        "qsim8 扫参第一阶段：公共耦合长度\n"
+        "qaotu 扫参第一阶段：公共耦合长度\n"
         "================================\n"
         f"耦合长度取值：{', '.join(f'{v:g}um' for v in values)}\n"
         f"Qc 门槛：{args.qc_min:g}\n"
@@ -420,7 +421,7 @@ def stage2(args) -> int:
                ["unit", "coupling_um"],
                [[f"u{i}", f"{chosen_couplings[i]:g}"] for i in range(units)])
     (pkg / "README.txt").write_text(
-        "qsim8 扫参第二阶段：逐单元腔长\n"
+        "qaotu 扫参第二阶段：逐单元腔长\n"
         "==============================\n"
         "chosen_coupling_um 来自 stage1_results_used.csv\n"
         f"腔长：每颗基准 ±{args.span:g} µm，步长 {args.step:g} µm\n"
@@ -502,7 +503,7 @@ def final(args) -> int:
                ["variant", "unit", "length_mm", "coupling_um", "f_ghz",
                 "qc", "pass_freq_7_7p4", "pass_qc_ge1500"], rows)
     (pkg / "README.txt").write_text(
-        "qsim8 最终复核\n"
+        "qaotu 最终复核\n"
         "==============\n"
         f"桥状态：{'带桥' if args.bridges else '无桥'}\n"
         "1. 运行 final\\run_builds.bat\n"
@@ -525,12 +526,12 @@ def _add_common(ap):
     ap.add_argument("--lbus", default=spec.PF_OPTS["L_bus"])
     ap.add_argument("--bridge-mode", choices=("exact", "template"),
                     default="exact")
-    ap.add_argument("--tag", default="qsim8")
+    ap.add_argument("--tag", default="qaotu")
     ap.add_argument("--out", default=str(OUT / "sweep"))
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="qsim8 扫参包生成器")
+    ap = argparse.ArgumentParser(description="qaotu 扫参包生成器")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("bridge-ab", help="3 比特桥影响标定")
@@ -590,6 +591,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
+    safe_console()
     args = build_parser().parse_args(argv)
     return args.func(args)
 

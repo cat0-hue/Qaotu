@@ -1,6 +1,10 @@
 # 10 · 渲染性能：现状账与优化计划
 
 > 状态：**提议，尚未执行**（2026-11-25 记录）。
+> 2026-11-27：`render_netlist` 已加 `[perf]` 阶段计时（connect、ground、construct、
+> subtract、etch_cleanup、unite、fillet、pec、ports、bridges、boxes、etch_mesh、
+> solve_setup、release、total）。一次全量运行的日志就能替代下面“还缺的测量”里的
+> 变体矩阵；先跑一次看分段，再交替跑三次做基线。
 > 对象：`render_netlist` 在 u10 网表上的联机耗时。
 > 目标：在不改变物理设计、不牺牲 74 个倒角和 571 座桥的前提下，把总时间从
 > 1108.7 s 压回接近旧路径的 200–300 s 量级。
@@ -22,7 +26,7 @@
 | 新路径（140 张 sheet、75 原始负片、74 倒角、571 桥） | **1108.7 s** |
 | 新路径关倒角 + 关桥（`fillet 0/0 bridges 0/0`） | **596.9 s** |
 
-结论：**即使倒角和桥全关，新路径仍比旧路径慢一倍以上**；慢不是倒角或桥单独造成的。
+结论：**即使倒角和桥全关，新路径仍比旧路径慢一倍以上**。慢不是倒角或桥单独造成的。
 
 ## 2. 构造段的明细
 
@@ -87,7 +91,7 @@
 - **保留**原始 `etches` / `local_contours` 作审计和回退。
 - **渲染端**：优先用合并负片建约 11 张 sheet 并参与 `subtract`，不再建 60 张；
   `--keep-etch` 时也直接保留这些合并对象，不要二次 union。
-- **合同**：不违反 `qsim8-netlist` 合同——合同禁止的是预合并总线+支节和绝对
+- **合同**：不违反 `qaotu-netlist` 合同。合同禁止的是预合并总线+支节和绝对
   `fillet_targets`，负片合并是布尔输入。
 
 预期：构造 199.7 → 80–110 s；`subtract` tool 140 → 约 83；ground 更干净，
@@ -102,9 +106,8 @@ unite 和 fillet 同步变快。
 
 ### 5.3 local_contours 弧拟合 / 解析圆（第二优先）
 
-- 导出端对每个清洗后的 `local_rings` 调
-  [`arcfit.fit_and_check`](../../src/toolbox_metal/arcfit.py#L290)
-  （`TOL_UM=0.05`，`KNOWN_RADII` 已含 66 / 75 / 137 / 146）；
+- 旧路径导出端曾对每个清洗后的 `local_rings` 调 `arcfit.fit_and_check`
+  （已随旧路径删除；这里保留历史数据供对照）；
 - 通过则写 `local_rings[].segments`，同时保留 `rings` 作回退；
 - 渲染端 `_draw_local_sheet` 已支持 `sheet["segments"]`，不需要改主流程；
 - 纯圆（Moat、Q 盘、Cbit 盘）直接 `create_circle`，避免“首段是 Arc”的坑；

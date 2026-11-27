@@ -1,4 +1,4 @@
-# qsim8 新路径：网表驱动的芯片建模全流程
+# Qaotu 新路径：网表驱动的芯片建模全流程
 
 > 本文件夹只整理**新路径**（步骤 1 + 步骤 2）：用一份自包含网表把
 > 「已摆好的设计」和「AEDT 里的模型」隔开。旧路径（烤熟
@@ -39,7 +39,7 @@ spec.py ─► designs/assemble.py ─► export_netlist() ─► 网表 JSON �
 | 端口 | 2（`Port_pf_p1` / `Port_pf_p2`，50 Ω） |
 | 地平面 | C `[-30401.4602, -595, 30401.4602, 313]`；Q `[-14800, -595, 14800, 313]` |
 
-> unite 步数由 `unite_steps()` 实测为 25。其构成：
+> `unite_steps()` 实测 25 步，构成如下：
 > `pf_metal` 4 支节 → 总线、总线 → 地（5 步），`res_short_ground` 10 步，
 > `cbit_pad_ground` 10 步，合计 25；Q 层 `unite_with=None` 不出步骤。
 

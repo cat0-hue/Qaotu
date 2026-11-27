@@ -11,10 +11,12 @@
 
 ## 导出合同规则
 
+> 新导出写 `format="qaotu-netlist"`；旧值 `"qsim8-netlist"` 仍被接受一版。
+
 | # | 规则 | 失败信息（摘要） |
 |--:|:--|:--|
 | 1 | 必须是 dict | `网表不是对象` |
-| 2 | `format == "qsim8-netlist"` | `缺 format=qsim8-netlist` |
+| 2 | `format == "qaotu-netlist"` | `缺 format=qaotu-netlist` |
 | 3 | 必须有 `splice`，且与段同文件 | `拼接声明必须与段写在同一份文件` |
 | 4 | 必须有非空 `instances` | `缺段与实例` |
 | 5 | 必须有非空 `connections` | `缺连接` |
@@ -34,7 +36,7 @@
 
 | # | 规则 | 失败信息 |
 |--:|:--|:--|
-| 1 | `format == "qsim8-netlist"` 或至少有 `splice` | `not a qsim8 netlist` |
+| 1 | `format == "qaotu-netlist"` 或至少有 `splice` | `not a Qaotu netlist` |
 | 2 | `instances` 非空 | `missing instances` |
 | 3 | 有 `splice` | `missing splice declaration` |
 | 4 | 有 `ports` | `missing ports` |

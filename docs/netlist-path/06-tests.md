@@ -1,7 +1,7 @@
 # 06 · 测试与验收
 
 测试分两类：**离线门禁**（设计机，不连 AEDT）和**联机验收**
-（`QSIM8_RUN_AEDT=1` 才启动 AEDT）。所有测试都能当脚本直接跑，
+（`QAOTU_RUN_AEDT=1` 才启动 AEDT）。所有测试都能当脚本直接跑，
 输出 `OK / FAIL / SKIP` 与 `RESULT:`。
 
 ```bat
@@ -33,7 +33,7 @@ set PYTHONIOENCODING=utf-8
 | `test_export_no_modeling` | PASS 4 |
 | `test_render_plan` | PASS 4 |
 | `test_patches_replaced` | PASS 9 |
-| `test_source_butt_join` | **FAIL 1/2** — 见“本快照两个红” |
+| `test_source_butt_join` | PASS 2 |
 
 ### 步骤 2 / 3
 
@@ -46,40 +46,42 @@ set PYTHONIOENCODING=utf-8
 | [`test_bridge_groups.py`](../../src/tests/test_bridge_groups.py) | 布桥区间分组、`feed_M` 切分、模板复制 |
 | [`test_geometry.py`](../../src/tests/test_geometry.py) / [`test_regressions.py`](../../src/tests/test_regressions.py) | 器件几何与既有回归；改装配/器件后必跑 |
 
-缺 hook 时用 `HookSkip` / `HookMissing`：**skip，不 fail**。这是为了避免
-步骤 1 期间为了“先绿”去改布桥或提前实现步骤 2。
+本快照实测（2026-11-27）：`test_step2_gaps` PASS 27、`test_u10_replica` PASS 21、
+`test_sample_one_cavity` PASS 8、`test_swap_components` PASS 8。
+
+缺 hook 时用 `HookSkip` / `HookMissing`：**skip，不 fail**。这样步骤 1
+期间就不必为了“先绿”去改布桥或提前实现步骤 2。
 
 ### 本快照实测（`test_u10_replica`）
 
 | 条件 | 结果 |
 |:--|:--|
-| 直接跑 | **9/21**（12 条因 fixture CRLF，md5 与钉死值不符） |
-| 用 LF 基准（`QSIM8_REF_JSON`） | **20/21**；唯一失败是“冻结基准被改”守卫本身 |
+| 直接跑（fixture 已 LF，`.gitattributes` 钉住） | **21/21** |
 
-20 条通过包含：571 桥逐段、74 特征类、A/B 尖角、already_radiused 按特征、
+21 条通过包含：571 桥逐段、74 特征类、A/B 尖角、already_radiused 按特征、
 最小间隙、端口/对象数、Cbit 轮廓与 QM 原始一致、切点方向不变性、
-无 QM 交付包可渲染。见 [08-commands.md](08-commands.md) 的“本快照特有的两个红”。
+无 QM 交付包可渲染，以及冻结基准守卫本身。fixture 行尾问题见
+[08-commands.md](08-commands.md) 的“本快照特有的一个红（已修复）”。
 
 ## 联机验收
 
 | 文件 | 何时跑 | 验什么 |
 |:--|:--|:--|
-| [`test_render_netlist_live.py`](../../src/tests/test_render_netlist_live.py) | `QSIM8_RUN_AEDT=1` | `--netlist` 入口、74/74 倒角、切点 ≤0.05 µm、178 个非目标角保留、58/1771 对象、Eigenmode + 50 Ω RLC、无辐射边界、无 JJ |
-| [`test_fillet_live.py`](../../src/tests/test_fillet_live.py) | 同上 | 旧路径 66 目标对照、正式旗标与面板默认一致 |
+| [`test_render_netlist_live.py`](../../src/tests/test_render_netlist_live.py) | `QAOTU_RUN_AEDT=1` | `--netlist` 入口、74/74 倒角、切点 ≤0.05 µm、178 个非目标角保留、58/1771 对象、Eigenmode + 50 Ω RLC、无辐射边界、无 JJ |
 | [`aedt_fillet_readback.py`](../../src/tests/aedt_fillet_readback.py) | 由 live 调用 | 从 AEDT 读回实际顶点与倒角结果 |
 
 环境变量：
 
 ```bat
-set QSIM8_RUN_AEDT=1
-set QSIM8_NETLIST_JSON=D:\hch\qsim8\u10_netlist.json
-set QSIM8_AEDT_VERSION=2023.1
-set QSIM8_AEDT_PROJECT_DIR=D:\hch\qsim8
-set QSIM8_NON_GRAPHICAL=1
-set QSIM8_PYTHON=<建模机 Python>
+set QAOTU_RUN_AEDT=1
+set QAOTU_NETLIST_JSON=D:\hch\qsim8\u10_netlist.json
+set QAOTU_AEDT_VERSION=2023.1
+set QAOTU_AEDT_PROJECT_DIR=D:\hch\qsim8
+set QAOTU_NON_GRAPHICAL=1
+set QAOTU_PYTHON=<建模机 Python>
 ```
 
-不设 `QSIM8_RUN_AEDT=1` 时，联机用例 SKIP，但**离线断言仍跑**
+不设 `QAOTU_RUN_AEDT=1` 时，联机用例 SKIP，但**离线断言仍跑**
 （例如“命令里必须出现 `--netlist` 和正式旗标”）。
 
 ### 联机预期数字（2026-11-24 记录）

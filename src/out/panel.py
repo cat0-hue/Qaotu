@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""panel.py —— qsim8 图形建模助手（给不想敲命令行的人）。
+"""panel.py —— Qaotu 图形建模助手（给不想敲命令行的人）。
 
 用法
 ----
@@ -203,7 +203,7 @@ def _pad(values, n, fill):
 
 def _json_files() -> list[Path]:
     """out/ 里的导出 JSON，按修改时间从新到旧。"""
-    files = [p for p in HERE.glob("u*_nb*.json") if p.is_file()]
+    files = [p for p in HERE.glob("u*_netlist.json") if p.is_file()]
     return sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)
 
 
@@ -347,12 +347,7 @@ def save_state(st: dict) -> None:
 
 # ------------------------------------------------------------------ 命令拼装
 def export_name(st: dict, bridges: bool) -> Path:
-    suffix = ""
-    if bridges:
-        suffix = "_bridges"
-        if st.get("bridge_mode") == "template":
-            suffix += "_template"
-    return HERE / f"u{st['units']}_nb{suffix}.json"
+    return HERE / f"u{st['units']}_netlist.json"
 
 
 def export_cmd(st: dict, bridges: bool, out_path: Path) -> list[str]:
@@ -381,13 +376,11 @@ def export_cmd(st: dict, bridges: bool, out_path: Path) -> list[str]:
 
 def build_cmd(opts: dict) -> list[str]:
     opts = dict(DEFAULT_BUILD, **opts)
-    cmd = [_python(), str(HERE / "build_hfss.py"), "--json", str(opts["json"])]
+    cmd = [_python(), str(HERE / "build_hfss.py"), "--netlist", str(opts["json"])]
     if opts.get("fresh"):
         cmd.append("--fresh")
-    if opts.get("arc"):
-        cmd.append("--arc")
-    if opts.get("fillet_after"):
-        cmd += ["--fillet-after-unite", "--fillet-um", f"{float(opts['fillet_um']):g}"]
+    if not opts.get("fillet_after", True):
+        cmd.append("--no-fillet")
     if opts.get("keep_etch"):
         cmd.append("--keep-etch")
     if opts.get("bridges"):
@@ -512,7 +505,7 @@ def write_spec(st: dict) -> Path:
     new = render_spec(old, st)
     compile(new, str(SPEC_PATH), "exec")                 # 语法不过就不写
     backup = (Path(tempfile.gettempdir())
-              / f"qsim8_spec_{time.strftime('%Y%m%d_%H%M%S')}.py")
+              / f"qaotu_spec_{time.strftime('%Y%m%d_%H%M%S')}.py")
     backup.write_text(old, encoding="utf-8")
     SPEC_PATH.write_text(new, encoding="utf-8")
     return backup
@@ -615,7 +608,7 @@ class PanelApp:
 
     # ---------------------------------------------------------- 总布局
     def _build_ui(self):
-        self.root.title("qsim8 建模助手 — Quantum Metal")
+        self.root.title("Qaotu 建模助手 — Quantum Metal")
         self.root.geometry("1000x820")
         self.root.minsize(880, 660)
 
@@ -2417,7 +2410,7 @@ class PanelApp:
 # ================================================================== 文字菜单
 def text_menu() -> int:
     print("=" * 70)
-    print("qsim8 建模助手（文字模式）")
+    print("Qaotu 建模助手（文字模式）")
     print(f"目录：{HERE}")
     print("=" * 70)
 
@@ -2503,7 +2496,7 @@ def selftest() -> int:
     fr8 = _even_freqs(8)
     assert len(fr8) == 8 and fr8[0] == 7.0 and fr8[-1] == 7.4
     out = export_name(st, True)
-    assert out.name == "u3_nb_bridges.json", out.name
+    assert out.name == "u3_netlist.json", out.name
     cmd = export_cmd(st, True, out)
     for flag in ("--units", "--pitch", "--lengths", "--coupling-lengths",
                  "--bridge-mode", "--bridges", "--out",
@@ -2517,10 +2510,9 @@ def selftest() -> int:
 
     bopts = dict(DEFAULT_BUILD, json=str(out))
     bcmd = build_cmd(bopts)
-    for flag in ("--fresh", "--arc", "--fillet-after-unite", "--keep-etch",
+    for flag in ("--netlist", "--fresh", "--keep-etch",
                  "--substrate", "--airbox", "--ports", "--solve"):
         assert flag in bcmd, flag
-    assert bcmd[bcmd.index("--fillet-um") + 1] == "1.5"
     assert bcmd[bcmd.index("--port-termination") + 1] == "lumped_rlc"
     assert check_model_cmd()[-1].endswith("check_model.py")
     assert check_api_cmd()[-1] == "--check-api"

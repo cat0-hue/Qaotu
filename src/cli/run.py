@@ -21,6 +21,7 @@ import sys
 from pathlib import Path
 
 from .. import spec
+from ..toolbox_python.console import safe_console
 
 HERE = Path(__file__).resolve().parent
 OUT = HERE.parent / "out"
@@ -44,7 +45,7 @@ def cmd_define(args) -> int:
               f"最后一颗第一转弯→最近枝节 = {spec.PF_LAST_TURN_GAP}")
     print(f"  PF opts    = {spec.PF_OPTS}")
     print(f"  bridges    = {spec.BRIDGES}")
-    print(f"  out json   = {spec.OUT_JSON}")
+    print(f"  out netlist = {spec.OUT_NETLIST}")
     print("-" * 78)
     print(f"  {'u':>2}  {'腔长 L_res/mm':>14}  {'耦合长度':>12}  "
           f"{'等效 f/GHz':>10}  {'目标 f/GHz':>10}")
@@ -95,17 +96,12 @@ def cmd_assemble(args) -> int:
 
 def cmd_export(args) -> int:
     from ..exporters import export_ir
-    _suf = ""
-    if args.bridges:
-        _suf = "_bridges"
-        if getattr(args, "bridge_mode", "exact") == "template":
-            _suf += "_template"
-    out = args.out or str(OUT / f"u{args.units}_nb{_suf}.json")
     argv = ["--units", str(args.units), "--pitch", args.pitch,
             "--n", str(args.n), "--lbus", args.lbus,
             "--l-stub", args.l_stub,
-            "--bridge-mode", getattr(args, "bridge_mode", "exact"),
-            "--out", out]
+            "--bridge-mode", getattr(args, "bridge_mode", "exact")]
+    if args.out:
+        argv += ["--out", args.out]
     if args.freq is not None:
         argv += ["--freq", str(args.freq)]
     if args.freqs:
@@ -155,8 +151,20 @@ def cmd_check(args) -> int:
     return 0
 
 
+def passthrough_args(argv, cmd: str) -> list[str]:
+    """返回子命令之后的原始参数，保持顺序；供 build/check/gui 原样透传。"""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        i = argv.index(cmd)
+    except ValueError:
+        return []
+    return argv[i + 1:]
+
+
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="qsim8 五步流程")
+    safe_console()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    ap = argparse.ArgumentParser(description="Qaotu 五步流程")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("define", help="① 打印 spec")
@@ -196,7 +204,7 @@ def main(argv=None) -> int:
                     default=spec.BRIDGE_MODE,
                     help="exact=逐单元布桥(0误差)；template=u0模板复制(快)")
     p3.add_argument("--out", default=None,
-                    help="缺省 out/u<units>_nb[_bridges[_template]].json")
+                    help="缺省 out/u<units>_netlist.json")
 
     p4 = sub.add_parser("build", help="④ AEDT 建模（需 AEDT）")
     p4.add_argument("rest", nargs=argparse.REMAINDER,
@@ -207,12 +215,12 @@ def main(argv=None) -> int:
                     help="原样传给 out/check_model.py")
 
     args, extra = ap.parse_known_args(argv)
-    if extra:
-        # argparse.REMAINDER 遇到 --flag 会漏掉它们；这里补回去。
-        if args.cmd in ("build", "check", "gui"):
-            args.rest = list(getattr(args, "rest", []) or []) + extra
-        else:
-            ap.error("unrecognized arguments: " + " ".join(extra))
+    if args.cmd in ("build", "check", "gui"):
+        # REMAINDER 会把 "--json X" 拆成位置参数和 extra，拼回去会打乱顺序；
+        # 直接用子命令后的原始 argv 尾部。
+        args.rest = passthrough_args(argv, args.cmd)
+    elif extra:
+        ap.error("unrecognized arguments: " + " ".join(extra))
     return {"define": cmd_define, "assemble": cmd_assemble,
             "export": cmd_export, "build": cmd_build,
             "check": cmd_check, "gui": cmd_gui}[args.cmd](args)

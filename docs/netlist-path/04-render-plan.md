@@ -14,7 +14,7 @@
 ## 0. 识别网表
 
 ```python
-is_netlist(data)   # format == "qsim8-netlist" 或同时有 splice + instances
+is_netlist(data)   # format == "qaotu-netlist" 或同时有 splice + instances
 ```
 
 `load()` 遇到网表走新路径；否则要求旧 JSON 的 `meta/chips/objects`。
@@ -77,9 +77,9 @@ u10 实测：**140 张 = 65 金属 + 75 负片**。
 - 另有 [`drop_needle_vertices`](../../src/out/build_hfss.py#L2630)：
   去掉 0.1 µm 宽、夹角 < 5° 的零宽回折顶点。23° 尖角不受影响。
 
-为什么需要锚点逻辑：旧算法按遍历方向删短边后一个端点，会把 Cbit C/D
+为什么需要锚点逻辑：旧算法按遍历方向删短边后一个端点。它会把 Cbit C/D
 下角（y=−275）直边上的切点删掉，直边斜掉约 0.04 µm；联机切点偏差
-0.0573 µm，超过 0.05 µm 门限。锚点保护后偏差 ≤ 0.0156 µm。
+0.0573 µm，超过 0.05 µm 门限。加锚点保护后偏差 ≤ 0.0156 µm。
 
 ### 3.2 导出侧辅助
 
@@ -89,7 +89,7 @@ u10 实测：**140 张 = 65 金属 + 75 负片**。
 
 ## 4. `feature_fillet_targets()`：74 个倒角点
 
-不是从网表读坐标，而是从参数算，再按实例 frame 变换到全局：
+坐标从参数算，再按实例 frame 变换到全局：
 
 | class | 位置怎么算 |
 |:--|:--|

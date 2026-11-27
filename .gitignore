@@ -32,3 +32,6 @@ aedt-live-*/
 .DS_Store
 Thumbs.db
 *.swp
+
+# 测试中断留下的临时基准目录
+*_refguard_*/

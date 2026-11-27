@@ -10,7 +10,7 @@
 
 | 键 | 类型 | 含义 |
 |:--|:--|:--|
-| `format` | str | 固定 `"qsim8-netlist"` |
+| `format` | str | 固定 `"qaotu-netlist"`（旧值 `qsim8-netlist` 兼容一版） |
 | `version` | int | 当前 `1` |
 | `meta` | dict | `n_units`、`N`、`units` 等 |
 | `units` | dict | `{"length": "um"}` |

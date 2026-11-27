@@ -1,14 +1,15 @@
 # -*- coding: utf-8 -*-
-"""build_hfss_from_json.py —— 只靠 pyaedt + 一份 JSON 建 HFSS 模型（不需要 QM）。
+"""build_hfss.py —— 只靠 pyaedt + 一份网表建 HFSS 模型（不需要 QM）。
 
-配套 ``export_geometry.py``：那一步在本机（有 Qiskit Metal）把设计算成几何 JSON，
-本脚本在**只连内网、装不了 QM** 的机器上把它建成 AEDT 对象。
+网表由 ``exporters/netlist.py`` 在设计机（有 Qiskit Metal）生成；
+本脚本在**只连内网、装不了 QM** 的机器上按网表构造式建模。
+旧 ``--json`` 绝对坐标路径已停用。
 
 依赖
 ----
-* Python 3.x（纯标准库即可读 JSON、做自检）
+* Python 3.x（纯标准库即可读网表、做自检）
 * pyaedt（``pip install ansys-aedt-core``，或用离线 zip）——**只在真建时才 import**
-* 几何 JSON（``flipunit_geometry.json``）
+* 网表 JSON（``u10_netlist.json``）
 
 JSON 里有什么（单位 µm）
 ------------------------
@@ -51,32 +52,25 @@ except Exception:                                       # noqa: BLE001
 HERE = Path(__file__).resolve().parent
 
 
-def _default_json() -> Path:
-    """取 ``u<N>_nb*.json`` 里编号最大、且最新生成的那份。
-
-    ``u10_nb.json`` 与 ``u10_nb_bridges.json`` 编号相同，由 mtime 决定；
-    要固定选某一份，直接传 ``--json``。
-    """
-    def _key(p: Path):
-        m = re.search(r"u(\d+)_nb", p.name)
-        return (int(m.group(1)) if m else -1, p.stat().st_mtime)
-
-    cands = list(HERE.glob("u*_nb*.json"))
-    return max(cands, key=_key) if cands else HERE / "u8_nb.json"
 
 
-DEFAULT_JSON = _default_json()
+
+
+def _env(name: str):
+    """QAOTU_<name> 优先，回退旧名 QSIM8_<name>（兼容一版）。"""
+    return os.environ.get(f"QAOTU_{name}") or os.environ.get(f"QSIM8_{name}")
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
-    v = os.environ.get(name)
+    v = _env(name)
     if v is None or not v.strip():
         return default
     return v.strip().lower() in ("1", "true", "yes", "on")
 
 
-# 无界面模式：环境变量 QSIM8_NON_GRAPHICAL=1，或命令行 --non-graphical（--graphical 反之）
-NON_GRAPHICAL_ENV = "QSIM8_NON_GRAPHICAL"
+# 无界面模式：环境变量 QAOTU_NON_GRAPHICAL=1（旧名 QSIM8_NON_GRAPHICAL 兼容），
+# 或命令行 --non-graphical（--graphical 反之）
+NON_GRAPHICAL_ENV = "NON_GRAPHICAL"
 
 CONFIG = {
     "aedt_version": "2024.2",
@@ -163,66 +157,20 @@ def exit_code_for(failures) -> int:
 
 
 # ---------------------------------------------------------------- JSON
+NETLIST_FORMATS = frozenset({"qaotu-netlist", "qsim8-netlist"})
+
+
 def is_netlist(data: dict) -> bool:
     """干净网表（步骤 1 新路径），与现行绝对坐标 JSON 区分。"""
     if not isinstance(data, dict):
         return False
-    if data.get("format") == "qsim8-netlist":
+    if data.get("format") in NETLIST_FORMATS:
         return True
     return "splice" in data and "instances" in data
 
 
-def load(path: Path) -> dict:
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if is_netlist(data):
-        return data
-    for key in ("meta", "chips", "objects"):
-        if key not in data:
-            raise SystemExit(f"bad JSON: missing '{key}'")
-    return data
 
 
-def check(data: dict) -> list[str]:
-    """离线自检：环是否闭合/够点、subtract 是否有对应地平面、坐标是否为有限数。
-
-    干净网表走合同检查，不再要求绝对 fillet_targets 或烤熟 rings。
-    """
-    if is_netlist(data):
-        return check_netlist(data)
-    errs = []
-    chips = data["chips"]
-    if not chips:
-        errs.append("no chips")
-
-    for name, info in chips.items():
-        g = info.get("ground") or []
-        if len(g) != 4 or g[2] <= g[0] or g[3] <= g[1]:
-            errs.append(f"{name}: bad ground extent {g}")
-        sub = info.get("substrate", {})
-        if sub.get("dz_um", 0) <= 0:
-            errs.append(f"{name}: substrate dz<=0")
-
-    for o in data["objects"]:
-        nm = o.get("name", "?")
-        if o["chip"] not in chips:
-            errs.append(f"{nm}: unknown chip '{o['chip']}'")
-        rings = o.get("rings") or []
-        if not rings:
-            errs.append(f"{nm}: no rings")
-            continue
-        for i, ring in enumerate(rings):
-            if len(ring) < 4:
-                errs.append(f"{nm}: ring{i} has {len(ring)} pts (<4)")
-            if ring[0] != ring[-1]:
-                errs.append(f"{nm}: ring{i} not closed")
-            for x, y in ring:
-                if not (-1e7 < x < 1e7 and -1e7 < y < 1e7):
-                    errs.append(f"{nm}: ring{i} coordinate out of range")
-
-    for p in data.get("ports", []):
-        if len(p.get("quad", [])) != 4:
-            errs.append(f"{p.get('name','?')}: port quad needs 4 pts")
-    return errs
 
 
 def _unit_count(data: dict) -> int:
@@ -240,52 +188,6 @@ def _unit_count(data: dict) -> int:
         return 1
 
 
-def plan(data: dict, with_airbox: bool = False) -> None:
-    if is_netlist(data):
-        rp = render_plan(data, with_airbox=with_airbox)
-        print("=" * 72)
-        print("HFSS constructive render plan (no AEDT)")
-        print("=" * 72)
-        for step in rp["steps"]:
-            print(f"  {step.get('op')}: { {k: v for k, v in step.items() if k != 'op'} }")
-        return
-    print("=" * 72)
-    print("HFSS build plan (no AEDT)")
-    print("=" * 72)
-    print(f"source : {data['meta'].get('source')}")
-    print(f"created: {data['meta'].get('created')}")
-    print()
-    for chip, info in data["chips"].items():
-        n_metal = sum(1 for o in data["objects"] if o["chip"] == chip and not o["subtract"])
-        n_sub = sum(1 for o in data["objects"] if o["chip"] == chip and o["subtract"])
-        g = info["ground"]
-        print(f"  {chip:8s} z={info['z_um']:7.1f} um  metal={n_metal:2d} sub={n_sub:2d}  "
-              f"ground x[{g[0]:.0f},{g[2]:.0f}] y[{g[1]:.0f},{g[3]:.0f}]")
-    print(f"  objects={len(data['objects'])}  ports={len(data.get('ports', []))}")
-    xs, ys, zs = [], [], []
-    for info in data["chips"].values():
-        g = info["ground"]
-        xs += [g[0], g[2]]
-        ys += [g[1], g[3]]
-        zs.append(info["z_um"])
-    if with_airbox:
-        print(f"  airbox: x[{min(xs) - AIR_PAD_UM:.0f},{max(xs) + AIR_PAD_UM:.0f}] "
-              f"y[{min(ys) - AIR_PAD_UM:.0f},{max(ys) + AIR_PAD_UM:.0f}] "
-              f"z[{min(zs) - AIR_PAD_UM:.0f},{max(zs) + AIR_PAD_UM:.0f}]")
-    else:
-        print("  airbox: skipped（要建就加 --airbox）")
-    print()
-    print("objects:")
-    for o in data["objects"]:
-        holes = len(o["rings"]) - 1
-        tag = "SUB " if o["subtract"] else "    "
-        extra = ""
-        if o.get("unite_with"):
-            extra = f"  -> UNITE with {o['unite_with']} (contact {o.get('contact_um', 0):.2f} um)"
-        elif o.get("contact_um"):
-            extra = f"  (contact {o['contact_um']:.2f} um, not united)"
-        print(f"  {o['name']:<26} chip={o['chip']:<7} z={o['z_um']:6.1f} "
-              f"{tag}hole={holes}{extra}")
 
 
 # ---------------------------------------------------------------- AEDT
@@ -295,8 +197,8 @@ def plan(data: dict, with_airbox: bool = False) -> None:
 def check_netlist(data: dict) -> list[str]:
     """网表离线合同：不依赖绝对 fillet_targets，也不要求烤熟 rings。"""
     errs = []
-    if data.get("format") != "qsim8-netlist" and "splice" not in data:
-        errs.append("not a qsim8 netlist")
+    if data.get("format") not in NETLIST_FORMATS and "splice" not in data:
+        errs.append("not a qaotu netlist")
     if "instances" not in data or not data["instances"]:
         errs.append("missing instances")
     if "splice" not in data:
@@ -687,16 +589,6 @@ def add_sheet(modeler, name: str, rings: list, z_um: float):
     return made
 
 
-def add_circle(modeler, obj: dict):
-    """用 AEDT 的 CreateCircle 建解析圆（1 条曲边，而不是 1000 个折线点）。"""
-    cx, cy = obj["center"]
-    z = obj["z_um"]
-    try:
-        return modeler.create_circle(cs_axis="Z", origin=[cx, cy, z],
-                                     radius=obj["r"], name=obj["name"])
-    except Exception as exc:                            # noqa: BLE001
-        print(f"[circle] {obj['name']} 建圆失败 ({type(exc).__name__})，退回折线")
-        return add_sheet(modeler, obj["name"], obj["rings"], z)
 
 
 def _arc_mid(s):
@@ -714,29 +606,6 @@ def _arc_mid(s):
     return [s["c"][0] + s["r"] * math.cos(a), s["c"][1] + s["r"] * math.sin(a)], d
 
 
-def fillet_sheet_vertices(hfss, name: str, radius_um: float, min_deg: float = 150.0):
-    """对 sheet 的**顶点**倒角（2D 只能用 vertices，不能用 edges）。
-
-    对应 API：Polyline.fillet(vertices=[id...], edges=None, radius=..., setback=0)
-    底层 oEditor.Fillet；返回 bool，失败不抛异常，可安全跳过。
-    """
-    try:
-        obj = hfss.modeler[name]
-    except Exception:                                       # noqa: BLE001
-        print(f"[fillet] 找不到 {name}")
-        return 0
-    done = 0
-    for v in list(obj.vertices):
-        # 只倒"两条边交汇"的尖角；圆弧上的采样点不是尖角
-        try:
-            ok = obj.fillet(vertices=[v.id], radius=f"{radius_um}um")
-        except Exception as exc:                            # noqa: BLE001
-            print(f"[fillet] {name} vertex {v.id} 异常 {type(exc).__name__}")
-            continue
-        if ok:
-            done += 1
-    print(f"[fillet] {name}: {done} 个顶点已倒角（r={radius_um:g} µm）")
-    return done
 
 
 def _vertex_table(obj):
@@ -965,106 +834,13 @@ def fillet_after_unite(hfss, obj_name: str, targets, radius_um: float = 1.5,
     return done, failed
 
 
-def dump_fillet_candidates(hfss, data, tol_um: float = 5.0):
-    """只打印每个目标附近的候选顶点，不调用 fillet。
-
-    用来对比“自动选的顶点”和“HFSS 里手动选的顶点”到底差在哪。
-    """
-    print("[fillet-probe] 候选顶点（不建倒角）")
-    for chip in data["chips"]:
-        obj_name = f"ground_{chip}"
-        try:
-            obj = hfss.modeler[obj_name]
-            table = _vertex_table(obj)
-        except Exception:                               # noqa: BLE001
-            continue
-        angles = _vertex_angles(obj, table)
-        targets = data["chips"][chip].get("fillet_targets") or []
-        for t in targets:
-            cands = []
-            for vid, p in table:
-                d = ((p[0] - t[0]) ** 2 + (p[1] - t[1]) ** 2) ** 0.5
-                if d <= tol_um:
-                    cands.append((d, vid, p, angles.get(vid)))
-            cands.sort(key=lambda x: x[0])
-            print(f"[probe] {obj_name} 目标 ({t[0]:.2f},{t[1]:.2f}) "
-                  f"附近 {len(cands)} 个顶点")
-            for d, vid, p, a in cands[:10]:
-                a_txt = f"{a:.1f}°" if a is not None else "?"
-                print(f"    id={vid} "
-                      f"({p[0]:8.3f},{p[1]:8.3f}) "
-                      f"d={d:6.2f}um 夹角={a_txt}")
 
 
 
-def audit_boundaries(hfss):
-    """列出 AEDT 里**真实存在**的边界（PEC 是否真的赋上了）。"""
-    print("[边界审计] 当前工程的边界：")
-    total = 0
-    try:
-        bmod = hfss.odesign.GetModule("BoundarySetup")
-        names = list(bmod.GetBoundaries())
-    except Exception as exc:                            # noqa: BLE001
-        print(f"[边界审计] GetBoundaries 失败 {type(exc).__name__}: {exc}")
-        return
-    if not names:
-        print("[边界审计] ⚠ 一个边界都没有！")
-        return
-    for n in names:
-        cnt = "?"
-        try:
-            # 取该边界的对象/面数量
-            props = bmod.GetBoundaryAssignment(n) if hasattr(bmod, "GetBoundaryAssignment") else None
-        except Exception:                               # noqa: BLE001
-            props = None
-        try:
-            b = hfss.boundaries if isinstance(hfss.boundaries, (list, tuple)) else []
-        except Exception:                               # noqa: BLE001
-            b = []
-        print(f"   ✓ {n}")
-        total += 1
-    print(f"[边界审计] 共 {total} 个边界")
-    # pyaedt 视角再看一遍类型
-    try:
-        for bd in hfss.boundaries:
-            nm = getattr(bd, "name", str(bd))
-            ty = getattr(bd, "type", "?")
-            print(f"   {nm:<22s} type={ty}")
-    except Exception as exc:                            # noqa: BLE001
-        print(f"[边界审计] pyaedt 遍历失败 {type(exc).__name__}")
 
 
-def audit_edges(hfss, names):
-    """打印每个对象的边数、曲线边数（验证 --arc 是否真的把弧合成了曲线边）。"""
-    print("[edges] 对象                边数   曲线边")
-    for n in names:
-        try:
-            obj = hfss.modeler[n]
-            edges = list(obj.edges)
-        except Exception:                                   # noqa: BLE001
-            continue
-        curved = 0
-        for e in edges:
-            try:
-                if getattr(e, "is_curved", False):
-                    curved += 1
-            except Exception:                               # noqa: BLE001
-                pass
-        print(f"[edges] {n:<20} {len(edges):5d} {curved:7d}")
 
 
-def add_spline_sheet(modeler, obj: dict):
-    """把整条边界建成**一条样条曲线**（AEDT 里就是 1 条边）。
-
-    用 pyaedt 的 create_polyline(segment_type="Spline", close_surface=True)，
-    points 是整圈边界采样点；闭合由 close_surface 处理，不重复首点。
-    """
-    pts = [[p[0], p[1], obj["z_um"]] for p in obj["rings"][0][:-1]]
-    made = modeler.create_polyline(pts, segment_type="Spline",
-                                   cover_surface=True, close_surface=True,
-                                   name=obj["name"])
-    print(f"[spline] {obj['name']}: {len(pts)} 点 → 1 条闭合样条（1 条边）")
-    return made
 
 
 def add_polyline_segments(modeler, obj):
@@ -1242,42 +1018,10 @@ def add_ports(data: dict, hfss, boundary, cfg: dict | None = None):
 
 
 
-def _ring_key(o, tol=0.01):
-    """形状指纹：把环平移到 bbox 左下角再四舍五入，位置不同的同样形状得到同一个 key。"""
-    rings = o["rings"]
-    xs = [p[0] for p in rings[0]]
-    ys = [p[1] for p in rings[0]]
-    x0, y0 = min(xs), min(ys)
-    sig = tuple(sorted(
-        tuple((round(x - x0, 2), round(y - y0, 2)) for x, y in ring) for ring in rings))
-    return (o["chip"], o["z_um"], sig)
 
 
-def _dup_groups(objs):
-    """把"形状相同 + 沿 x 等距"的金属分组成可复制的批次。"""
-    groups = {}
-    for o in objs:
-        groups.setdefault(_ring_key(o), []).append(o)
-    batches = []
-    for _, members in groups.items():
-        if len(members) < 2:
-            continue
-        members.sort(key=lambda o: min(p[0] for p in o["rings"][0]))
-        xs = [min(p[0] for p in o["rings"][0]) for o in members]
-        ds = [round(xs[i + 1] - xs[i], 3) for i in range(len(xs) - 1)]
-        if len(set(ds)) == 1 and ds[0] > 0:
-            batches.append((members, ds[0]))
-    return batches
 
 
-def _duplicate_along_x(hfss, name, pitch_um, n_clones):
-    """raw DuplicateAlongLine：一次调用生成 n_clones 个副本（skill 推荐）。"""
-    hfss.modeler.oeditor.DuplicateAlongLine(
-        ["NAME:Selections", "Selections:=", name, "NewPartsModelFlag:=", "Model"],
-        ["NAME:DuplicateToAlongLineParameters", "CreateNewObjects:=", True,
-         "XComponent:=", f"{pitch_um}um", "YComponent:=", "0um", "ZComponent:=", "0um",
-         "Numclones:=", str(n_clones)],
-        ["NAME:Options", "DuplicateAssignments:=", True])
 
 
 def _all_object_names(hfss):
@@ -1293,7 +1037,7 @@ def _all_object_names(hfss):
 
 
 # 各类对象的颜色（R,G,B）和透明度
-_COLOR_ON = False      # 由 cfg['color'] 在 build() 开头设置
+_COLOR_ON = False      # 由 cfg['color'] 在渲染入口设置
 COLORS = {
     # 名称关键字 -> ((R, G, B), 透明度)；按**最长关键字**匹配，避免误撞
     # 不用灰色；透明度只给需要透视的体（基底/空气盒/负片），且不超过 0.65
@@ -1347,21 +1091,6 @@ def set_color(hfss, obj, rgb, transparency: float = 0.0) -> None:
         print(f"[color] {obj} 上色失败 ({type(exc).__name__})")
 
 
-def recolor_all(hfss) -> int:
-    """unite/fillet 会继承操作数的颜色和透明度，最后统一按名字重刷一遍。
-
-    这样最终对象的颜色/透明度只由 ``COLORS`` 决定，不受布尔运算顺序影响。
-    """
-    if not _COLOR_ON:
-        return 0
-    done = 0
-    for name in _all_object_names(hfss):
-        try:
-            set_color(hfss, name, *_color_for(name))
-            done += 1
-        except Exception:                               # noqa: BLE001
-            pass
-    return done
 
 
 
@@ -1712,7 +1441,7 @@ def build_bridges(hfss, data, cfg):
             orientation="XY",
             origin=[f"{b['xc'] - a / 2}um", f"{b['yc'] - bb / 2}um", f"{z + h}um"],
             sizes=[f"{a}um", f"{bb}um"], name=f"{base}_plate")
-        # 颜色统一由 build() 末尾的 recolor_all() 处理，这里少 3 次 RPC/桥。
+        # 颜色由渲染入口统一处理，这里少 3 次 RPC/桥。
         # 材料已由属性记录写入（pec）
         outs.append(plate)
         for k, sgn in enumerate((-1, +1)):
@@ -1839,419 +1568,6 @@ def build_bridges(hfss, data, cfg):
     print(f"[bridge] 共 {built} 座桥，种子 {len(seeds)} 段")
     return built
 
-def build(data: dict, hfss, cfg: dict, with_ports=True, with_substrate=False,
-          with_airbox=False):
-    """按芯片分桶建模；减少重复筛选、颜色 RPC 和跨芯片布尔误操作。"""
-    timings = {"几何": 0.0, "布尔": 0.0, "边界": 0.0, "端口": 0.0, "桥": 0.0, "求解": 0.0}
-    t0 = time.time()
-    print(f"[build] 开始：{len(data['objects'])} 个对象，"
-          f"{len(data['chips'])} 片芯片，ports={with_ports}，"
-          f"substrate={cfg.get('substrate')}，airbox={cfg.get('airbox')}，"
-          f"bridges={cfg.get('bridges')}", flush=True)
-    metal_all, ground_all = [], []
-    failures = []
-
-    def _fail(msg: str) -> None:
-        print(msg)
-        failures.append(msg)
-
-    use_dup = bool(cfg.get("dup", False))
-    use_color = True     # 每个对象都上色（创建时的 Color 记录在 gRPC 下不生效，改建完再设）
-
-    global _COLOR_ON
-    _COLOR_ON = bool(cfg.get("color", False))
-
-    # 一次性分桶，避免每片芯片都扫描完整 objects 列表。
-    by_chip = {chip: {"metal": [], "subtract": []} for chip in data["chips"]}
-    for obj in data["objects"]:
-        bucket = by_chip[obj["chip"]]["subtract" if obj.get("subtract") else "metal"]
-        bucket.append(obj)
-
-    for chip, info in data["chips"].items():
-        t = time.time()
-        g = add_ground(hfss.modeler, chip, info)
-        if not g:
-            raise RuntimeError(f"ground creation failed: {chip}")
-        ground_all.append(g)
-        if use_color:
-            set_color(hfss, g, *_color_for(getattr(g, 'name', g)))
-
-        subs = by_chip[chip]["subtract"]
-        metals = by_chip[chip]["metal"]
-        chip_metal_names = []
-        done = set()
-
-        if use_dup:
-            for members, pitch_um in _dup_groups(metals):
-                base = members[0]
-                base_name = add_sheet(hfss.modeler, base["name"], base["rings"], base["z_um"])
-                if not base_name:
-                    continue
-                try:
-                    _duplicate_along_x(hfss, base_name, pitch_um, len(members) - 1)
-                    # 以 AEDT 实际对象列表核验副本，不假定副本命名必然成功。
-                    actual = set(_all_object_names(hfss))
-                    candidates = [f"{base_name}_{k}" for k in range(1, len(members))]
-                    clones = [n for n in candidates if n in actual]
-                    chip_metal_names.append(base_name)
-                    chip_metal_names.extend(clones)
-                    if len(clones) != len(members) - 1:
-                        print(f"[dup] {base_name}: expected {len(members)-1}, found {len(clones)}; missing clones rebuilt")
-                        for member, candidate in zip(members[1:], candidates):
-                            if candidate not in actual:
-                                made = add_sheet(hfss.modeler, member["name"], member["rings"], member["z_um"])
-                                if made:
-                                    chip_metal_names.append(made)
-                except Exception as exc:  # noqa: BLE001
-                    print(f"[dup] {base_name} failed ({type(exc).__name__}); rebuild individually")
-                    for member in members[1:]:
-                        made = add_sheet(hfss.modeler, member["name"], member["rings"], member["z_um"])
-                        if made:
-                            chip_metal_names.append(made)
-                done.update(id(member) for member in members)
-
-        for obj in metals:
-            if id(obj) in done:
-                continue
-            if cfg.get("spline"):
-                made = add_spline_sheet(hfss.modeler, obj)
-                if cfg.get("arc_test"):
-                    print(f"[arc-test] 只建了 {obj['name']} 就退出")
-                    return dict(metal=[made.name if hasattr(made, "name") else made],
-                                ground=[g] if isinstance(g, str) else [])
-            elif cfg.get("arc") and obj.get("segments"):
-                made = add_polyline_segments(hfss.modeler, obj)
-                if cfg.get("arc_test"):
-                    print(f"[arc-test] 只建了 {obj['name']} 就退出（格式验证模式）")
-                    return dict(metal=[made.name if hasattr(made, "name") else made],
-                                ground=[g] if isinstance(g, str) else [])
-            else:
-                made = add_sheet(hfss.modeler, obj["name"], obj["rings"], obj["z_um"])
-            if made:
-                chip_metal_names.append(made.name if hasattr(made, "name") else made)
-                if use_color:
-                    set_color(hfss, made, *_color_for(getattr(made, 'name', made)))
-
-        # 负片对象先创建，之后将其与本芯片的金属一起从本芯片 ground 中扣除。
-        subtract_names = []
-        for obj in subs:
-            # --etch-poly：负片强制用折线（金属仍用弧段）。
-            # 用来隔离"是不是负片的弧边破坏了 unite 的接触边匹配"。
-            if cfg.get("arc") and obj.get("segments") and not cfg.get("etch_poly"):
-                made = add_polyline_segments(hfss.modeler, obj)
-            else:
-                made = add_sheet(hfss.modeler, obj["name"], obj["rings"], obj["z_um"])
-            if made:
-                subtract_names.append(made.name if hasattr(made, "name") else made)
-                if use_color:
-                    set_color(hfss, made, *_color_for(getattr(made, 'name', made)))
-        timings["几何"] += time.time() - t
-
-        t = time.time()
-        # 负片 + **本片金属**一起当 tool：先把金属从地面里减掉，
-        # 保证地面与金属永不共面重叠（共面重叠时 Parasolid 的 unite 必报错）。
-        # keep_originals=True → 金属原件保留，减完只删负片。
-        # 默认把"要 unite 的金属"也一起减掉：洞的边界与金属边界逐一相同，
-        # 之后 unite 就是把同一块缝回去，不会出现共面重叠。
-        # --keep-unite-metal 则不减这些金属（对方建议的做法，仅用于对比实验）。
-        _unite_names = [obj["name"] for obj in metals if obj.get("unite_with") == g]
-        if cfg.get("keep_unite_metal"):
-            _sub_metal = [n for n in chip_metal_names if n not in _unite_names]
-            print(f"[subtract] 保留 {len(_unite_names)} 个要 unite 的金属不减")
-        else:
-            _sub_metal = chip_metal_names
-        tools = subtract_names + _sub_metal
-        if tools:
-            try:
-                hfss.modeler.subtract(g, tools, keep_originals=True)
-            except TypeError:
-                # 旧版 API 若不支持 keep_originals，不能贸然执行，否则可能删掉金属工具体。
-                raise RuntimeError("当前 PyAEDT subtract 不支持 keep_originals=True；为避免删除金属，已中止地平面布尔")
-            except Exception as exc:  # noqa: BLE001
-                print(f"[{chip}] ground subtract failed ({type(exc).__name__}: {exc})")
-                raise
-            # 负片默认切完删除（否则模型里多一堆 sheet）；--keep-etch 可保留
-            if subtract_names:
-                if cfg.get("keep_etch"):
-                    print(f"[{chip}] 保留负片 {len(subtract_names)} 张")
-                else:
-                    hfss.modeler.delete(subtract_names)
-
-        to_unite = [obj["name"] for obj in metals if obj.get("unite_with") == g]
-        print(f"[{chip}] unite 关系 {len(to_unite)} 个", flush=True)
-        if to_unite and cfg.get("unite", True):
-            existing = set(_all_object_names(hfss))
-            to_unite = [n for n in to_unite if n in existing]
-            # 默认**逐个**两两合并：三张共面 sheet 一起并时，Parasolid 要同时
-            # 处理"两张金属互相重叠"和"金属与地相接"，必报 Error in uniting objects。
-            # 逐个并每次只有一对关系，实测成功。
-            if to_unite and not cfg.get("unite_all"):
-                # 逐个合并：定位是哪个对象与地面合不了
-                for _n in to_unite:
-                    try:
-                        hfss.modeler.unite([g, _n])
-                        print(f"[unite] {g} + {_n} -> OK")
-                    except Exception as _e:            # noqa: BLE001
-                        _fail(f"[unite] {g} + {_n} FAILED ({type(_e).__name__}): {_e}")
-                to_unite = []
-            if to_unite:
-                try:
-                    hfss.modeler.unite([g] + to_unite)
-                except Exception as exc:  # noqa: BLE001
-                    _fail(f"[unite] {chip} failed ({type(exc).__name__}): {exc}")
-        elif to_unite:
-            print(f"[unite] {chip}: skipped (--no-unite)")
-        timings["布尔"] += time.time() - t
-
-        metal_all.extend(chip_metal_names)
-        print(f"[{chip}] metal={len(chip_metal_names)} subtract={len(subtract_names)}")
-
-        if with_substrate:
-            sub = info["substrate"]
-            x0, y0, x1, y1 = info["ground"]
-            _c, _t = _color_for("Base_Silicon")
-            try:
-                hfss.modeler.create_box([x0, y0, sub["z0_um"]],
-                                        [x1-x0, y1-y0, sub["dz_um"]],
-                                        name=f"sub_{chip}", matname=sub["material"],
-                                        color=_c, transparency=_t)
-            except Exception as exc:                    # noqa: BLE001
-                _fail(f"[基底] sub_{chip} 建体失败 {type(exc).__name__}: {exc}")
-
-    def _pec(sheets, bname):
-        """对最终仍存活的二维金属 Sheet 施加 Perfect E 边界。"""
-        return _assign_pec_sheets(hfss, sheets, boundary_name=f"{bname}_PEC")
-
-    t = time.time()
-    # 只给实际成功创建且仍存在的对象赋 PEC。
-    actual = set(_all_object_names(hfss))
-    if cfg.get("fillet"):
-        for _g in ground_all:
-            fillet_sheet_vertices(hfss, _g, float(cfg.get("fillet_um", 1.5)))
-    # ---- PF 合并（metal→metal→ground）----
-    #   ① stub1/stub2 并到 bus_pf（T 形接点）
-    #   ② bus_pf 再并到 ground（支节末端齐平短路）
-    # 全部逐个两两做：三张共面 sheet 一起并会失败（见 DEVLOG 坑清单）。
-    if cfg.get("unite", True):
-        _actual = set(_all_object_names(hfss))
-        if "bus_pf" in _actual:
-            # 自动识别所有支节（N=2/4 通用）
-            _stubs = sorted((n for n in _actual
-                             if re.match(r"^stub\d+_pf$", n)),
-                            key=lambda x: int(re.findall(r"\d+", x)[0]))
-            for _n in _stubs:
-                if _n in _actual:
-                    try:
-                        hfss.modeler.unite(["bus_pf", _n])
-                        print(f"[unite] bus_pf + {_n} -> OK")
-                    except Exception as _e:            # noqa: BLE001
-                        _fail(f"[unite] bus_pf + {_n} FAILED ({type(_e).__name__})")
-            _g = next((f"ground_{c}" for c in data["chips"]
-                       if f"ground_{c}" in _actual), None)
-            if _g:
-                try:
-                    hfss.modeler.unite([_g, "bus_pf"])
-                    print(f"[unite] {_g} + bus_pf -> OK  （支节末端短路接地）")
-                except Exception as _e:                # noqa: BLE001
-                    _fail(f"[unite] {_g} + bus_pf FAILED ({type(_e).__name__})")
-
-    # ---- 全部 unite 完成之后，再做顶点倒角 ----
-    # 顺序必须是：建几何 → 减负片 → unite（含 PF 支节→总线→地）→ 倒角 → PEC。
-    # 台阶角是 unite 才产生的，放在循环里会"找不到顶点"。
-    if cfg.get("fillet_probe"):
-        dump_fillet_candidates(hfss, data)
-    if cfg.get("fillet_after_unite") and not cfg.get("fillet_probe"):
-        _actual2 = set(_all_object_names(hfss))
-        for _chip in data["chips"]:
-            _tg = data["chips"][_chip].get("fillet_targets")
-            _gn = f"ground_{_chip}"
-            if not _tg or _gn not in _actual2:
-                continue
-            try:
-                _done, _nfail = fillet_after_unite(
-                    hfss, _gn, [tuple(x) for x in _tg],
-                    float(cfg.get("fillet_um", 1.5)))
-                if _nfail:
-                    _fail(f"[fillet] {_gn} 有 {_nfail} 个倒角目标失败"
-                          f"（成功 {_done}）")
-            except Exception as _fe:                   # noqa: BLE001
-                _fail(f"[fillet] {_gn} 倒角失败：{type(_fe).__name__}: {_fe}")
-
-    # unite/fillet 之后颜色可能继承自操作数，最后按名字统一重刷，消除跳变
-    if cfg.get("color", True):
-        _n_color = recolor_all(hfss)
-        print(f"[color] 最终统一上色 {_n_color} 个对象")
-
-    # unite 之后 bus_pf / stub*_pf 已并入地面，必须**重新**取存活对象
-    _alive = set(_all_object_names(hfss))
-    _wanted = metal_all + ground_all
-    all_pec = [n for n in _wanted if n in _alive]
-    _gone = [n for n in _wanted if n not in _alive]
-    if _gone:
-        print(f"[boundary] 已并入其他对象、跳过 PEC: {len(_gone)} 个 "
-              f"({_gone[:4]}{' …' if len(_gone) > 4 else ''})")
-    if all_pec:
-        _pec(all_pec, "PEC")
-    timings["边界"] += time.time() - t
-
-    if with_airbox:
-        xs, ys, zs = [], [], []
-        for info in data["chips"].values():
-            x0, y0, x1, y1 = info["ground"]
-            xs.extend((x0, x1)); ys.extend((y0, y1)); zs.append(info["z_um"])
-        x0, x1 = min(xs)-AIR_PAD_UM, max(xs)+AIR_PAD_UM
-        y0, y1 = min(ys)-AIR_PAD_UM, max(ys)+AIR_PAD_UM
-        z0, z1 = min(zs)-AIR_PAD_UM, max(zs)+AIR_PAD_UM
-        _ab = hfss.modeler.create_box([x0, y0, z0], [x1-x0, y1-y0, z1-z0],
-                                      name="airbox", matname="vacuum")
-        set_color(hfss, _ab, *_color_for("airbox"))
-        hfss.assign_radiation_boundary_to_objects("airbox", name="Rad_airbox")
-
-    if with_ports:
-        t = time.time()
-        boundary = hfss.odesign.GetModule("BoundarySetup")
-        add_ports(data, hfss, boundary, cfg)
-        timings["端口"] += time.time() - t
-
-    # ---- 基底：base 下方（Si）+ flip 上方（Si, 500 µm）----
-    if cfg.get("substrate"):
-        mat = make_si_material(hfss)
-        # ① base（C_chip）下方
-        g = data["chips"]["C_chip"]["ground"]
-        t_base = cfg.get("substrate_t", 500.0)
-        try:
-            _b = hfss.modeler.create_box(
-                [f"{g[0]}um", f"{g[1]}um", f"{-t_base}um"],
-                [f"{g[2] - g[0]}um", f"{g[3] - g[1]}um", f"{t_base}um"],
-                name="Base_Silicon")
-            _set_solid_material(hfss, "Base_Silicon", mat)
-            set_color(hfss, _b, *_color_for("Base_Silicon"))
-            print(f"[基底] Base_Silicon: {g[2] - g[0]:.0f}×{g[3] - g[1]:.0f}×{t_base:.0f} µm"
-                  f"（z 0 → {-t_base:.0f}），材料请求={mat}")
-        except Exception as exc:                        # noqa: BLE001
-            _fail(f"[基底] Base 建体失败 {type(exc).__name__}: {exc}")
-        # ② flip（Q_chip）上方
-        q = data["chips"]["Q_chip"]
-        qg = q["ground"]
-        z_flip = q["z_um"]
-        t_flip = cfg.get("flip_substrate_t", 500.0)
-        try:
-            _fb = hfss.modeler.create_box(
-                [f"{qg[0]}um", f"{qg[1]}um", f"{z_flip}um"],
-                [f"{qg[2] - qg[0]}um", f"{qg[3] - qg[1]}um", f"{t_flip}um"],
-                name="Flip_Silicon")
-            _set_solid_material(hfss, "Flip_Silicon", mat)
-            set_color(hfss, _fb, *_color_for("Flip_Silicon"))
-            print(f"[基底] Flip_Silicon: {qg[2] - qg[0]:.0f}×{qg[3] - qg[1]:.0f}×{t_flip:.0f} µm"
-                  f"（z {z_flip:.0f} → {z_flip + t_flip:.0f}），材料请求={mat}")
-        except Exception as exc:                        # noqa: BLE001
-            _fail(f"[基底] Flip 建体失败 {type(exc).__name__}: {exc}")
-
-    # ---- 空气盒：底面在 Base_Silicon 底面，顶面与 Flip_Silicon 顶面齐平 ----
-    if cfg.get("airbox"):
-        _g = data["chips"]["C_chip"]["ground"]
-        _t_base = float(cfg.get("substrate_t", 500.0))
-        _q = data["chips"]["Q_chip"]
-        _z_flip = _q["z_um"]
-        _t_flip = float(cfg.get("flip_substrate_t", 500.0))
-        _z0 = -_t_base
-        _z1 = _z_flip + _t_flip          # 刚好到 flip 衬底顶面，不再额外留 1200um
-        try:
-            box = hfss.modeler.create_box(
-                [f"{_g[0]}um", f"{_g[1]}um", f"{_z0}um"],
-                [f"{_g[2] - _g[0]}um", f"{_g[3] - _g[1]}um", f"{_z1 - _z0}um"],
-                name="airbox", matname="vacuum")
-            set_color(hfss, box, *_color_for("airbox"))
-            # 按要求：空气盒只建体，**不加边界条件**
-            print(f"[空气盒] {_g[2]-_g[0]:.0f}×{_g[3]-_g[1]:.0f}×{_z1-_z0:.0f} um"
-                  f"（z {_z0:.0f} → {_z1:.0f}），顶面与 Flip_Silicon 齐平，不加边界")
-        except Exception as exc:                        # noqa: BLE001
-            _fail(f"[空气盒] 建体失败 {type(exc).__name__}: {exc}")
-
-    if cfg.get("bridges"):
-        t = time.time()
-        build_bridges(hfss, data, cfg)
-        timings["桥"] += time.time() - t
-
-    # ---- 负片：non-model + 10 µm 长度网格 ----
-    # 放在所有几何（基底/空气盒/桥）之后：AEDT 在几何被修改后会作废已建的网格
-    # 操作，放到最后才能保证 Gap_Mesh_10um 活下来。
-    # 多比特时 Q_chip 的负片叫 etch_Q_chip_0/1/...，不能写死成 etch_Q_chip。
-    if cfg.get("keep_etch"):
-        _alive = set(_all_object_names(hfss))
-        _ets = [n for n in data.get("_etch_names", []) if n in _alive]
-        if not _ets:
-            _ets = [o["name"] for o in data.get("objects", [])
-                    if o.get("subtract") and o["name"] in _alive]
-        if not _ets:
-            _ets = [n for n in ("etch_C_chip", "etch_Q_chip") if n in _alive]
-        if _ets:
-            etch_nonmodel_and_mesh(hfss, _ets,
-                                   f"{cfg.get('etch_mesh_um', 10.0):.0f}um")
-        else:
-            print("[etch] 没有找到可用的负片对象")
-
-    if cfg.get("audit_boundaries"):
-        audit_boundaries(hfss)  # 只在 --audit-boundaries 时审计（GetBoundaries 较慢）
-
-    if cfg.get("solve"):
-        t = time.time()
-        setup_initial_mesh(hfss)        # 先设全局初始网格
-        try:
-            print(f"[求解] 当前设计类型: {hfss.solution_type}", flush=True)
-            # 同名 Setup1 已存在时，create_setup/update 可能弹窗或长时间等待。
-            print("[求解] 检查已有 Setup1 ...", flush=True)
-            try:
-                _old = [s for s in list(hfss.setups)
-                        if getattr(s, "name", "") == "Setup1"]
-                for _s in _old:
-                    print("[求解] 删除已有 Setup1 ...", flush=True)
-                    try:
-                        _s.delete()
-                    except Exception:                   # noqa: BLE001
-                        hfss.oanalysis.DeleteSetup(["Setup1"])
-                if _old:
-                    print("[求解] 旧 Setup1 已清理", flush=True)
-            except Exception as _cl:                    # noqa: BLE001
-                print(f"[求解] 清理旧 Setup1 跳过 "
-                      f"({type(_cl).__name__}: {_cl})", flush=True)
-            print("[求解] 创建 Setup1 ...", flush=True)
-            try:
-                setup = hfss.create_setup("Setup1", setup_type="Eigenmode")
-            except Exception as exc0:                   # noqa: BLE001
-                print(f"[求解] Eigenmode 建 setup 失败({type(exc0).__name__})，试默认",
-                      flush=True)
-                setup = hfss.create_setup("Setup1")
-            print("[求解] Setup1 已创建，写入属性 ...", flush=True)
-            _n_units = _unit_count(data)
-            _modes = int(cfg.get("eigen_modes") or _n_units)
-            _min_ghz = float(cfg.get("eigen_min_ghz") or 6.5)
-            _passes = int(cfg.get("eigen_passes") or 99)
-            _delta = float(cfg.get("eigen_delta") or 1.0)
-            setup.props["MinimumFrequency"] = f"{_min_ghz:.3f}GHz"
-            setup.props["NumModes"] = _modes
-            setup.props["MaximumPasses"] = _passes
-            setup.props["MaxDeltaFreq"] = _delta
-            try:
-                setup.props["ConvergeOnRealFreq"] = True
-            except Exception:                           # noqa: BLE001
-                pass
-            print("[求解] setup.update() ...", flush=True)
-            setup.update()
-            print(f"[求解] Setup1 (Eigenmode): 最低 {_min_ghz:.1f} GHz，"
-                  f"{_modes} 个模式（= {_n_units} 比特），"
-                  f"{_passes} passes，"
-                  f"ΔF {_delta:g}%，仅收敛实频",
-                  flush=True)
-        except Exception as exc:                        # noqa: BLE001
-            _fail(f"[求解] Eigenmode 设置失败 {type(exc).__name__}: {exc}")
-            import traceback as _tb
-            _tb.print_exc()
-        timings["求解"] += time.time() - t
-
-    print("[time] " + "  ".join(f"{k} {v:.1f}s" for k, v in timings.items())
-          + f"  total {time.time()-t0:.1f}s")
-    return dict(metal=metal_all, ground=ground_all, failures=failures)
 
 
 # =====================================================================
@@ -2939,6 +2255,23 @@ def _draw_ground(hfss, chip: str, info: dict) -> str:
                                            "z_um": float(info.get("z_um", 0.0))})
 
 
+def _perf_record(timings: dict, name: str, seconds: float, **extra) -> None:
+    timings[name] = round(timings.get(name, 0.0) + seconds, 1)
+    tail = " ".join(f"{k}={v}" for k, v in extra.items())
+    print(f"[perf] {name:<14} {seconds:8.1f}s" + (f"  {tail}" if tail else ""), flush=True)
+
+
+def _perf_print(timings: dict) -> None:
+    print("[perf] ---------- stage breakdown ----------", flush=True)
+    total = float(timings.get("total") or 0.0)
+    for name, sec in sorted(timings.items(), key=lambda kv: kv[1], reverse=True):
+        if name == "total":
+            continue
+        pct = (100.0 * sec / total) if total else 0.0
+        print(f"[perf] {name:<14} {sec:8.1f}s {pct:5.1f}%", flush=True)
+    print(f"[perf] {'total':<14} {total:8.1f}s", flush=True)
+
+
 def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                    with_ports: bool = True, with_bridges: bool = True,
                    with_substrate: bool = False, with_airbox: bool = False,
@@ -2981,14 +2314,18 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
               "未连 AEDT（传 hfss= 或 cfg={'connect': True}）。")
         return summary
 
+    timings: dict[str, float] = {}
+    t_all = time.perf_counter()
     own = hfss is None
+    t = time.perf_counter()
     if own:
         _own_desktop_cfg(cfg)
         hfss = connect(cfg)
     else:
         _patch_material_check(hfss.modeler)
+    _perf_record(timings, "connect", time.perf_counter() - t, own=own)
     failures = []
-    t0 = time.time()
+    t0 = time.perf_counter()
     chips = netlist.get("chips") or {}
     name_of = {}                       # merge 成员名 → AEDT 对象名
     metals = {c: [] for c in chips}
@@ -2996,11 +2333,14 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
     etch_keep = []                     # --keep-etch：合并后的负片名（etch_C_chip / etch_Q_chip_i）
     try:
         # ---- 1) 地平面（Global） ----
+        t = time.perf_counter()
         _set_wcs(hfss, "Global")
         for chip, info in chips.items():
             gname = _draw_ground(hfss, chip, info)
             name_of[f"ground_{chip}"] = gname
+        _perf_record(timings, "ground", time.perf_counter() - t, chips=len(chips))
         # ---- 2) 实例相对 CS + 构造（卫生已在 construct_sheets 里做） ----
+        t = time.perf_counter()
         by_inst = {}
         for sh in sheets:
             by_inst.setdefault(sh["inst"], []).append(sh)
@@ -3020,17 +2360,22 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                     name_of[sh["member"]] = made
             _set_wcs(hfss, "Global")
         _PART_CS = "Global"
-        print(f"[render] 构造 {len(sheets)} 张，用时 {time.time() - t0:.1f}s", flush=True)
+        _perf_record(timings, "construct", time.perf_counter() - t, sheets=len(sheets))
+        print(f"[render] 构造 {len(sheets)} 张，用时 {time.perf_counter() - t0:.1f}s", flush=True)
         # ---- 3) 减负片：地 − (负片 ∪ 金属)，再删负片 ----
+        t_sub = t_clean = 0.0
         for chip in chips:
             gnd = name_of[f"ground_{chip}"]
             tools = etches.get(chip, []) + metals.get(chip, [])
             if not tools:
                 continue
+            t = time.perf_counter()
             try:
                 hfss.modeler.subtract(gnd, tools, keep_originals=True)
             except Exception as exc:                        # noqa: BLE001
                 failures.append(f"subtract {chip}: {type(exc).__name__}: {exc}")
+            t_sub += time.perf_counter() - t
+            t = time.perf_counter()
             if etches.get(chip) and not cfg.get("keep_etch"):
                 try:
                     hfss.modeler.delete(etches[chip])
@@ -3038,7 +2383,11 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                     failures.append(f"delete etches {chip}: {type(exc).__name__}")
             elif etches.get(chip):
                 etch_keep += _merge_kept_etches(hfss, chip, etches[chip], failures)
+            t_clean += time.perf_counter() - t
+        _perf_record(timings, "subtract", t_sub, chips=len(chips))
+        _perf_record(timings, "etch_cleanup", t_clean, kept=len(etch_keep))
         # ---- 4) unite：按 merge_groups 成对 ----
+        t = time.perf_counter()
         unite_fail = 0
         for blank, tool in steps:
             a, b = name_of.get(blank), name_of.get(tool)
@@ -3057,7 +2406,10 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
             name_of[tool] = a
         alive = set(_all_object_names(hfss))
         unite_ok = unite_fail == 0
+        _perf_record(timings, "unite", time.perf_counter() - t,
+                     steps=len(steps), failed=unite_fail)
         # ---- 5) 特征类倒角（unite 之后，地面上） ----
+        t = time.perf_counter()
         f_done = f_fail = 0
         if fillet:
             radius = float(((netlist.get("splice") or {}).get("fillet") or {})
@@ -3072,39 +2424,56 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                 f_done += d
                 f_fail += f
         fillet_ok = (f_fail == 0) if fillet else None
+        _perf_record(timings, "fillet", time.perf_counter() - t,
+                     targets=sum(len(v) for v in targets.values()),
+                     done=f_done, failed=f_fail)
         # ---- PEC：活着的地 + 金属 sheet ----
+        t = time.perf_counter()
         alive = set(_all_object_names(hfss))
         pec = [n for n in dict.fromkeys(list(name_of.values())
                                         + [m for ms in metals.values() for m in ms])
                if n in alive]
         _assign_pec_sheets(hfss, pec, boundary_name="Metal_PEC")
+        _perf_record(timings, "pec", time.perf_counter() - t, objects=len(pec))
         # ---- 6) 端口（公式） ----
+        t = time.perf_counter()
         made_ports = []
         if with_ports and ports:
             made_ports = add_ports({"ports": ports}, hfss, hfss.odesign.GetModule("BoundarySetup"),
                                    cfg)
             if len(made_ports) != len(ports):
                 failures.append(f"ports {len(made_ports)}/{len(ports)}")
+        _perf_record(timings, "ports", time.perf_counter() - t, made=len(made_ports))
         # ---- 7) 种子桥 + DuplicateAlongLine ----
+        t = time.perf_counter()
         built = 0
         if with_bridges and bridges:
             built = build_bridges(hfss, {"bridges": bridges}, cfg)
         bridges_ok = (built == len(bridges)) if with_bridges else None
+        _perf_record(timings, "bridges", time.perf_counter() - t,
+                     built=built, expected=len(bridges))
         if with_bridges and not bridges_ok:
             failures.append(f"bridges {built}/{len(bridges)}")
         # ---- 可选：衬底 / 空气盒（无辐射边界） ----
+        t = time.perf_counter()
         if with_substrate or with_airbox:
             _render_boxes(hfss, netlist, with_substrate, with_airbox, failures, cfg)
+        _perf_record(timings, "boxes", time.perf_counter() - t,
+                     substrate=with_substrate, airbox=with_airbox)
         # ---- 负片 non-model + 网格（几何全部建完后，与旧路径同序） ----
+        t = time.perf_counter()
         if etch_keep:
             _alive = set(_all_object_names(hfss))
             _ets = [n for n in etch_keep if n in _alive]
             if _ets:
                 etch_nonmodel_and_mesh(hfss, _ets, f"{cfg.get('etch_mesh_um', 10.0):.0f}um")
+        _perf_record(timings, "etch_mesh", time.perf_counter() - t, kept=len(etch_keep))
         # ---- 求解设置：Eigenmode Setup1（只建 setup，不 analyze） ----
+        t = time.perf_counter()
         solve_ok = None
         if cfg.get("solve"):
             solve_ok = _netlist_eigen_setup(hfss, netlist, cfg, failures)
+        _perf_record(timings, "solve_setup", time.perf_counter() - t, solve=solve_ok)
         if unite_fail:
             failures.append(f"unite failed {unite_fail}/{len(steps)}")
         if fillet and f_fail:
@@ -3112,16 +2481,21 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         summary.update(live=True, failures=failures, unite_ok=unite_ok,
                        fillet_ok=fillet_ok, fillet_done=f_done, fillet_failed=f_fail,
                        bridges_ok=bridges_ok, n_bridges_built=built, solve_ok=solve_ok,
-                       etch_kept=etch_keep,
-                       ports_made=made_ports, seconds=round(time.time() - t0, 1))
+                       etch_kept=etch_keep, timings=timings,
+                       ports_made=made_ports, seconds=round(time.perf_counter() - t0, 1))
         print(f"[render] 完成：failures={len(failures)} unite_ok={unite_ok} "
               f"fillet {f_done}/{f_done + f_fail} bridges {built}/{len(bridges)} "
-              f"用时 {time.time() - t0:.1f}s", flush=True)
+              f"用时 {time.perf_counter() - t0:.1f}s", flush=True)
         return summary
     finally:
         _PART_CS = "Global"
+        t = time.perf_counter()
         if own and cfg.get("release", False):
             finish_session(hfss, cfg)
+        _perf_record(timings, "release", time.perf_counter() - t,
+                     session=own and bool(cfg.get("release", False)))
+        timings["total"] = round(time.perf_counter() - t_all, 1)
+        _perf_print(timings)
 
 
 def _render_boxes(hfss, netlist, with_substrate, with_airbox, failures, cfg=None):
@@ -3231,23 +2605,6 @@ def _netlist_eigen_setup(hfss, netlist, cfg, failures) -> bool:
         return False
 
 
-def setup_solve(hfss, start_ghz=4.0, stop_ghz=8.0, step_ghz=0.05, max_passes=20):
-    # skill：不要 pokesetup.props["AdaptiveSettings"]（2024R2 gRPC 下会 KeyError），
-    # 用专用 API
-    setup = hfss.create_setup("Setup1", setup_type="HFSSDriven")
-    try:
-        setup.enable_adaptive_setup_broadband(f"{start_ghz}GHz", f"{stop_ghz}GHz",
-                                              max_passes=max_passes, max_delta_s=0.02)
-    except Exception:                                   # noqa: BLE001
-        setup.props["Frequency"] = f"{0.5 * (start_ghz + stop_ghz):.3f}GHz"
-        setup.props["MaximumPasses"] = max_passes
-        setup.update()
-    hfss.create_linear_count_sweep(
-        setup="Setup1", units="GHz", start_frequency=start_ghz,
-        stop_frequency=stop_ghz,
-        num_of_freq_points=int((stop_ghz - start_ghz) / step_ghz) + 1,
-        name="Sweep1", sweep_type="Interpolating", save_fields=False)
-    print(f"[solve] Setup1 + Sweep1 ({start_ghz}-{stop_ghz} GHz)")
 
 
 def check_api() -> int:
@@ -3308,12 +2665,14 @@ def check_api() -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="build HFSS from geometry JSON (no QM)")
-    ap.add_argument("--json", default=str(DEFAULT_JSON))
+    ap.add_argument("--json", default=None,
+                    help="已退役：旧路径 JSON 不再支持，请用 --netlist")
     ap.add_argument("--netlist", default=None,
-                    help="干净网表（如 out/u10_netlist.json）→ render_netlist 构造式建模")
+                    help="干净网表（缺省取 out/u10_netlist.json）→ render_netlist 构造式建模")
     ap.add_argument("--non-graphical", dest="non_graphical", action="store_true",
                     default=CONFIG["non_graphical"],
-                    help=f"AEDT 无界面启动（也可设环境变量 {NON_GRAPHICAL_ENV}=1）")
+                    help=f"AEDT 无界面启动（也可设环境变量 QAOTU_{NON_GRAPHICAL_ENV}=1；"
+                         f"旧名 QSIM8_{NON_GRAPHICAL_ENV}=1 兼容）")
     ap.add_argument("--graphical", dest="non_graphical", action="store_false",
                     help="强制带界面（覆盖环境变量）")
     ap.add_argument("--no-fillet", action="store_true",
@@ -3400,97 +2759,26 @@ def main(argv=None) -> int:
     if args.check_api:
         return check_api()
 
-    if args.netlist or is_netlist(_peek_json(args.json)):
-        return _main_netlist(args)
-
-    path = Path(args.json)
-    if not path.exists():
-        raise SystemExit(f"JSON not found: {path}")
-    data = load(path)
-    errs = check(data)
-    if errs:
-        print(f"[check] {len(errs)} problem(s):")
-        for e in errs[:40]:
-            print("  -", e)
-        return 1
-    print(f"[check] JSON ok: {len(data['objects'])} objects, "
-          f"{len(data.get('ports', []))} ports")
-
-    if args.check:
-        return 0
-    if args.dry_run:
-        plan(data, with_airbox=args.airbox)
-        return 0
-
-    # 默认每次新建工程：名字带时间戳，pyaedt 找不到该文件就会新建，
-    # 于是现有工程一个都不会被改。
-    stamp = time.strftime("%Y%m%d_%H%M%S")
-    proj = args.project if args.reuse_project else f"{args.project}_{stamp}"
-    cfg = dict(CONFIG, project=proj, design=args.design,
-               verbose=args.verbose, dup=args.dup, unite=not args.no_unite, color=args.color, bridges=args.bridges, keep_etch=args.keep_etch, gap_nonmodel=args.gap_nonmodel, audit_boundaries=args.audit_boundaries, substrate=args.substrate, solve=args.solve, airbox=args.airbox, air_um=1200.0, arc=(args.arc or args.arc_test), spline=args.spline, audit_edges=args.audit_edges, arc_test=args.arc_test, etch_poly=args.etch_poly, keep_unite_metal=args.keep_unite_metal, unite_all=args.unite_all, fillet=args.fillet, fillet_after_unite=args.fillet_after_unite, fillet_um=args.fillet_um, fillet_probe=args.fillet_probe,
-               project_dir=args.project_dir, aedt_version=args.aedt_version,
-               machine=args.machine, port=args.port,
-               port_termination=args.port_termination, port_ohm=args.port_ohm,
-               eigen_min_ghz=args.eigen_min_ghz,
-               eigen_modes=args.eigen_modes,
-               eigen_passes=args.eigen_passes,
-               eigen_delta=args.eigen_delta,
-               close_desktop=args.close_desktop,
-               non_graphical=bool(args.non_graphical))
-    cfg.setdefault("substrate_t", chip_thickness_um(data, "C_chip", 500.0))
-    cfg.setdefault("flip_substrate_t", chip_thickness_um(data, "Q_chip", 500.0))
-    if args.solve:
-        cfg["solution_type"] = "Eigenmode"      # 模式求解：设计类型必须是 Eigenmode
-    hfss = None
-    try:
-        print("[main] 连接 AEDT ...", flush=True)
-        hfss = connect(cfg)
-        if args.fresh:
-            print(f"[main] 新建设计 {cfg['design']} ...", flush=True)
-            try:
-                hfss.insert_design(cfg["design"], solution_type=cfg["solution_type"])
-            except TypeError:                          # 老签名只接受名字
-                hfss.insert_design(cfg["design"])
-            print(f"[new] design {cfg['design']}", flush=True)
-            if args.solve and "Eigen" not in str(hfss.solution_type):
-                try:
-                    hfss.solution_type = "Eigenmode"
-                except Exception as _e:
-                    print(f"[求解] 设 Eigenmode 失败 {type(_e).__name__}: {_e}", flush=True)
-                print(f"[求解] design solution_type = {hfss.solution_type}", flush=True)
-        print("[main] 开始建模 ...", flush=True)
-        out = build(data, hfss, cfg, with_ports=args.ports,
-                    with_substrate=False,   # 基底由 cfg["substrate"] 的新代码统一建（base+flip）
-                    with_airbox=False)      # 空气盒由 cfg["airbox"] 统一建；不加辐射
-        # 求解设置已由 build() 里的 cfg["solve"] 分支处理（Eigenmode）
-        print("=" * 72)
-        print(f"done: metal {len(out['metal'])} sheets, ground {len(out['ground'])}")
-        failures = list(out.get("failures") or [])
-        if failures:
-            print(f"[main] {len(failures)} 个关键步骤失败：")
-            for msg in failures:
-                print("  -", msg)
-            return exit_code_for(failures)
-        return 0
-    finally:
-        release_session(hfss, close_desktop=bool(cfg.get("close_desktop")))
-
-
-def _peek_json(path) -> dict:
-    try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
-    except Exception:                                   # noqa: BLE001
-        return {}
+    if args.json:
+        print("[错误] --json 旧路径已退役，请用 --netlist <u10_netlist.json>")
+        return 2
+    if not args.netlist:
+        cands = sorted(HERE.glob("u*_netlist.json"))
+        if not cands:
+            print("[错误] 找不到网表；请用 --netlist <u10_netlist.json>")
+            return 2
+        args.netlist = str(cands[-1])
+    return _main_netlist(args)
 
 
 def _main_netlist(args) -> int:
     """``--netlist`` 入口：干净网表 → render_netlist（相对 CS 构造 → 减 → unite → 倒角 → 端口 → 种子桥）。"""
-    path = Path(args.netlist or args.json)
+    path = Path(args.netlist)
     if not path.exists():
         raise SystemExit(f"netlist not found: {path}")
     data = json.loads(path.read_text(encoding="utf-8"))
     if not is_netlist(data):
-        raise SystemExit(f"{path} 不是 qsim8 网表（用 --json 走旧的绝对坐标路径）")
+        raise SystemExit(f"{path} 不是 qaotu 网表")
     errs = check_netlist(data)
     if errs:
         print(f"[check] {len(errs)} problem(s):")
