@@ -39,6 +39,8 @@ QUICK = [
     "test_replica_groups",
     "test_source_guards",
     "test_delivery_hashes",
+    "test_hygiene_parity",
+    "test_bare_out",
 ]
 SLOW = [
     "test_step2_gaps",

@@ -1,5 +1,17 @@
 # 变更说明
 
+## 2026-11-30 P2 bare-out 收尾
+
+- 新增 `tests/test_bare_out.py`：把 `build_hfss.py`/`check_model.py`/`panel.py`
+  拷到隔离目录、清空 `PYTHONPATH`，跑 `--check`、`--dry-run` 和 panel
+  `--selftest`；并静态检查三个文件没有顶层 import `Qaotu`/`qiskit_metal`。
+- 新增 `tests/test_hygiene_parity.py`：导出端与渲染端的卫生实现逐轮廓比对
+  （u10/sample/swapped，>100 环，容差 1e-9），钉住 bare-out 要求的两份拷贝。
+- panel：网表下拉改为 `*_netlist.json`（sample/swapped 可见）；空气桥默认
+  勾选改为读网表的 `bridges` 块，不再靠文件名里的 `_bridges`；文字菜单提示
+  同步；`--selftest` 覆盖 bridges 判定。
+
+
 ## 2026-11-30 Q 近圆合并面弧拟合的实测
 
 - 内网全量：366.9 → **217.9 s**。subtract 95.3 → **35.7**（Q 片 59.8 → **0.6**，

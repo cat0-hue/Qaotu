@@ -202,9 +202,27 @@ def _pad(values, n, fill):
 
 
 def _json_files() -> list[Path]:
-    """out/ 里的导出 JSON，按修改时间从新到旧。"""
-    files = [p for p in HERE.glob("u*_netlist.json") if p.is_file()]
+    """out/ 里的导出网表，按修改时间从新到旧（含 sample/swapped）。"""
+    files = [p for p in HERE.glob("*_netlist.json") if p.is_file()]
     return sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def _netlist_has_bridges(path: Path | None) -> bool | None:
+    """读网表的 bridges 块判断要不要默认勾选空气桥；读不了返回 None。"""
+    if path is None or not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:                                   # noqa: BLE001
+        return None
+    block = data.get("bridges")
+    if isinstance(block, dict):
+        if block.get("seeds"):
+            return True
+        if block.get("items"):
+            return True
+        return bool(block.get("count"))
+    return bool(block)
 
 
 def _load_spec_module():
@@ -1548,7 +1566,9 @@ class PanelApp:
             if is_last and self._last_export_bridges is not None:
                 bridges = bool(self._last_export_bridges)
             else:
-                bridges = "_bridges" in name
+                p = HERE / name if (HERE / name).is_file() else Path(name)
+                found = _netlist_has_bridges(p)
+                bridges = found if found is not None else ("_bridges" in name)
             self._build_vars["bridges"].set(bridges)
         self._refresh_cmd_preview()
 
@@ -2417,7 +2437,7 @@ def text_menu() -> int:
     def pick_json() -> Path | None:
         files = _json_files()
         if not files:
-            print("out/ 里没有 u*_nb*.json，请先把 JSON 拷过来。")
+            print("out/ 里没有 *_netlist.json，请先把网表拷过来。")
             return None
         for i, path in enumerate(files, 1):
             print(f"  {i}) {path.name}  ({path.stat().st_size / 1024:.0f} KB)")
@@ -2543,6 +2563,16 @@ def selftest() -> int:
                      "rendered_spec_off", "exec"), ns_off)  # noqa: S102
         assert ns_off["PF_FIRST_UNIT"] is None
         assert ns_off["PF_FIRST_TURN_GAP"] is None
+
+    # 网表 bridges 块决定空气桥默认勾选，不再靠文件名猜。
+    with tempfile.TemporaryDirectory() as td:
+        probe = Path(td) / "probe_netlist.json"
+        probe.write_text('{"bridges": {"seeds": [{"segment": "x"}]}}',
+                         encoding="utf-8")
+        assert _netlist_has_bridges(probe) is True
+        probe.write_text('{"bridges": {"seeds": []}}', encoding="utf-8")
+        assert _netlist_has_bridges(probe) is False
+        assert _netlist_has_bridges(probe.with_name("missing.json")) is None
 
     print(f"[selftest] LOCAL={LOCAL}  HERE={HERE}")
     print(f"[selftest] JSON 文件 {len(_json_files())} 个")
