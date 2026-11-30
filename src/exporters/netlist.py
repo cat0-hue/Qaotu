@@ -401,20 +401,35 @@ def _fit_ring_arcs(ring):
     return segs
 
 
+# 只给“近圆”合并面写弧：段数超过这个值的合并面通常与相邻切片共边，
+# 弧的微小偏差会让边界不再严格重合，--keep-etch 的 etch 合组 Unite 会失败。
+# C 片的合并面与 cut_uN_res 共边 31.6 µm，Q 片的近圆面不与他物相接。
+MERGED_ARC_MAX_SEGMENTS = 8
+
+
+def _fit_small_ring(ring):
+    """拟合后段数足够少的环才返回弧段，否则 None（保留折线）。"""
+    segs = _fit_ring_arcs(ring)
+    if not segs or len(segs) > MERGED_ARC_MAX_SEGMENTS:
+        return None
+    return segs
+
+
 def _fit_surface_arcs(surfaces):
-    """给合并面的外环/孔拟合弧段；整环失败不写，``exterior``/``holes`` 不动。
+    """给合并面的外环/孔拟合弧段；整环失败或段数过多不写，点列不动。
 
     与 ``local_rings`` 同 schema：``arc_segments`` 对应外环，``hole_arc_segments``
-    与 ``holes`` 逐项对齐，没有弧的孔为 None。合并面渲染端直接用点列建 sheet，
-    不过卫生，故这里就按 ``_geometry_rings`` 的原始点列拟合。
+    与 ``holes`` 逐项对齐，没有弧的孔为 None。只接受近圆面（段数
+    ≤ MERGED_ARC_MAX_SEGMENTS）：多段合并面与相邻切片共边，弧偏差会破坏
+    严格重合，导致 --keep-etch 的 etch 合组 Unite 失败。
     """
     for surf in surfaces:
-        extr = _fit_ring_arcs(surf.get("exterior") or [])
+        extr = _fit_small_ring(surf.get("exterior") or [])
         if extr:
             surf["arc_segments"] = extr
         holes = surf.get("holes") or []
         if holes:
-            hole_arcs = [_fit_ring_arcs(h) for h in holes]
+            hole_arcs = [_fit_small_ring(h) for h in holes]
             if any(hole_arcs):
                 surf["hole_arc_segments"] = hole_arcs
     return surfaces

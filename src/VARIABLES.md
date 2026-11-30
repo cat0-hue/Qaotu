@@ -57,9 +57,9 @@
 
 | 文件 | 字节 | sha256 |
 |:--|--:|:--|
-| `u10_netlist.json` | 7 429 647 | `a98b9b4a51f2e39224e183cc96e41d0b87f750ac98360fda5e13a7a97addbc04` |
-| `sample_netlist.json` | 750 730 | `7a8ede8b2569b50b2d2d174f2f2b494302214b3fc0dc5e9e78f753ac1338c3ed` |
-| `swapped_netlist.json` | 7 427 366 | `40b72aaff41e73736d170349efcb8206e94e667e3cb3fd6c9bd4781f26adabcf` |
+| `u10_netlist.json` | 7 153 862 | `ef5239cd64fe87feb29c4a49c6142c82f8a1d50baa3708bc7d0ceefea6a45b5a` |
+| `sample_netlist.json` | 724 848 | `9bcdada4d950301315dd21186228ed02a90bfe946a44d699bf5239cd3652f423` |
+| `swapped_netlist.json` | 7 151 581 | `4efb9db3f96c8250cb341b4c11d047fdcc9d0823726f8d4d9be5067ea5be18cb` |
 
 ## 2. 每单元独立变量
 
@@ -85,7 +85,7 @@
 
 | 项目 | `u10_netlist.json` |
 |:--|--:|
-| 文件大小 (B) | 7,429,647 |
+| 文件大小 (B) | 7,153,862 |
 | 实例数 | 41 |
 | 构造段 | 58 |
 | 桥种子 / 桥座 | 57 / 571 |
@@ -94,7 +94,7 @@
 | unite 步 | 25 |
 | 倒角目标 | 74 |
 | 端口 | 2 |
-| SHA256 | `a98b9b4a51f2e39224e183cc96e41d0b87f750ac98360fda5e13a7a97addbc04` |
+| SHA256 | `ef5239cd64fe87feb29c4a49c6142c82f8a1d50baa3708bc7d0ceefea6a45b5a` |
 
 ## 4. 建模脚本
 
