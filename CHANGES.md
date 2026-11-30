@@ -1,5 +1,19 @@
 # 变更说明
 
+## 2026-11-30 P3b 贡献层：段实例
+
+- `InstanceContribution` 增加 `segments`（多边形实例为空）；`to_instance`
+  按 kind 显式键序序列化，PF 的 `object_name` 仍在第 3 位，参数在
+  `already_radiused` / `segments` 之前。
+- 新增 `pf_contribution` / `resonator_contribution`：PF 与 MeanderHanger 的
+  参数、构造段从 `netlist._pf_instance` / `_resonator_instance` 原样搬入。
+  两个旧函数缩成转调；枚举、端口、连接、桥仍留在 `export_netlist`（P5 再拆）。
+- 等价性：u10/sample/swapped/transmon_swap 的 canonical JSON sha256 与改动前
+  相同；u10 导出经 LF 归一后与 `out/u10_netlist.json` 逐字节一致
+  （6,726,065 字符；交付文件在 Windows 上为 CRLF）。
+- `test_contribution` 扩到 12 项：PF/谐振器贡献与旧实现逐键且键顺序相等，
+  `segments` 默认空，缺省参数与缺必填字段行为与旧实现一致。
+
 ## 2026-11-30 P3a 贡献层
 
 - 新增 `exporters/contribution.py`：`Part` / `InstanceContribution` /

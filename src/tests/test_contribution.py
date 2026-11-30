@@ -14,15 +14,24 @@ from __future__ import annotations
 import pandas as pd
 from shapely.geometry import Point, Polygon
 
+from Qaotu.src import spec
 from Qaotu.src.exporters import netlist as NL
 from Qaotu.src.exporters.contribution import (
     InstanceContribution,
     Part,
+    pf_contribution,
     polygon_contribution,
+    resonator_contribution,
     to_instance,
 )
 from Qaotu.src.tests.arch_hooks import run_as_script
 from Qaotu.src.tests.netlist_fixtures import assembled_design
+
+
+def _truthy(v) -> bool:
+    if isinstance(v, str):
+        return v.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(v)
 
 
 def _legacy_polygon_instance(design, name: str, kind: str, already_radiused) -> dict:
@@ -82,6 +91,167 @@ def _legacy_polygon_instance(design, name: str, kind: str, already_radiused) -> 
         for key in ("r_pad", "feed_width", "gap"):
             inst[f"{key}_um"] = NL._opt_um(design, comp, key)
     return inst
+
+
+def _legacy_resonator_instance(design, i: int) -> dict:
+    """改动前的 ``_resonator_instance``，作为等价性对照。"""
+    name = f"u{i}_res"
+    res = design.components[name]
+    ox = NL._um(design, res.options.pos_x)
+    oy = NL._um(design, res.options.pos_y)
+    ang = NL._orient_deg(res)
+    cl = NL._um(design, res.options.coupling_length)
+    arm = NL._um(design, res.options.arm_length)
+    n_arms = int(float(res.options.n_arms))
+    pitch = NL._um(design, res.options.pitch)
+    fillet = NL._um(design, res.options.fillet) if "fillet" in res.options else NL._um(
+        design, spec.TURN_FILLET)
+    first_gap = (NL._um(design, res.options.first_turn_gap)
+                 if "first_turn_gap" in res.options
+                 else NL._um(design, spec.FIRST_TURN_GAP))
+    last_extra = (NL._um(design, res.options.last_arm_extra)
+                  if "last_arm_extra" in res.options
+                  else NL._um(design, spec.RES_END_EXTENSION))
+    w = NL._um(design, res.options.trace_width)
+    g = NL._um(design, res.options.trace_gap)
+    bw = NL._um(design, res.options.bus_width)
+    bg = NL._um(design, res.options.bus_gap)
+    y_top = -0.5 * bw
+    yc = y_top - bg - 0.5 * w
+    x0, x1 = -0.5 * cl, +0.5 * cl
+    xl = x1 - arm
+    segments = [{
+        "id": "coupling",
+        "kind": "straight",
+        "role": "coupling",
+        "x0_local_um": x0, "x1_local_um": x1, "y_local_um": yc,
+        "width_um": w, "gap_um": g,
+        "already_radiused": False,
+    }]
+    cur_x = x1
+    for k in range(1, n_arms + 1):
+        y = yc - (first_gap + (k - 1) * pitch)
+        x_start, x_end = cur_x, (xl if k % 2 == 1 else x1)
+        if k == n_arms and last_extra:
+            sign = 1.0 if x_end >= x_start else -1.0
+            x_end = x_end + (1.0 if (xl if k % 2 == 1 else x1) >= cur_x else -1.0) * 0
+            direction = 1.0 if x_end - x_start >= 0 else -1.0
+            direction = 1.0 if (xl if k % 2 == 1 else x1) - cur_x >= 0 else -1.0
+            x_end = (xl if k % 2 == 1 else x1) + direction * last_extra
+        segments.append({
+            "id": f"res_run{k - 1}",
+            "kind": "straight",
+            "role": "arm",
+            "index": k - 1,
+            "x0_local_um": cur_x,
+            "x1_local_um": x_end,
+            "y_local_um": y,
+            "width_um": w, "gap_um": g,
+            "already_radiused": ["turn_fillet_25um"],
+        })
+        cur_x = xl if k % 2 == 1 else x1
+    return {
+        "name": name,
+        "kind": "meander_hanger",
+        "object_name": f"trace_u{i}_res",
+        "chip": str(res.options.chip),
+        "layer": "C",
+        "z_um": NL._chip_z_um(design, str(res.options.chip)),
+        "pos_x_um": ox,
+        "pos_y_um": oy,
+        "orientation_deg": ang,
+        "coupling_length_um": cl,
+        "arm_length_um": arm,
+        "n_arms": n_arms,
+        "pitch_um": pitch,
+        "fillet_um": fillet,
+        "first_turn_gap_um": first_gap,
+        "last_arm_extra_um": last_extra,
+        "trace_width_um": w,
+        "trace_gap_um": g,
+        "bus_width_um": bw,
+        "bus_gap_um": bg,
+        "termination": str(res.options.get("termination", "open")),
+        "ground_short": _truthy(res.options.get("ground_short", True)),
+        "pin_overlap_um": NL._opt_um(design, res, "pin_overlap", 0.0) or 0.0,
+        "mirror": _truthy(res.options.get("mirror", False)),
+        "already_radiused": ["turn_fillet_25um"],
+        "segments": segments,
+    }
+
+
+def _legacy_pf_instance(design) -> dict:
+    """改动前的 ``_pf_instance``，作为等价性对照。"""
+    from Qaotu.src.qlibrary.purcell_filter import stub_layout
+    pf = design.components["pf"]
+    Lb = NL._um(design, pf.options.L_bus)
+    Le = NL._um(design, pf.options.L_ext)
+    w = NL._um(design, pf.options.w)
+    gb = NL._um(design, pf.options.gap_bus)
+    ws = NL._um(design, pf.options.w_stub)
+    gs = NL._um(design, pf.options.gap_stub)
+    d = NL._um(design, pf.options.d)
+    R = NL._um(design, pf.options.R)
+    n = int(pf.options.n_stubs)
+    off = NL._opt_um(design, pf, "stub_offset", 0.0) or 0.0
+    L1 = NL._um(design, pf.options.L1)
+    L2 = NL._um(design, pf.options.L2) if "L2" in pf.options else L1
+    L3 = NL._um(design, pf.options.L3) if "L3" in pf.options else L1
+    L4 = NL._um(design, pf.options.L4) if "L4" in pf.options else L2
+    lay = stub_layout(Lb, L1, L2, L3, L4, off, n)
+    xj1, xj2 = -0.5 * Lb, 0.5 * Lb
+    xl, xr = xj1 - Le, xj2 + Le
+    segments = [
+        {"id": "feed_L", "kind": "straight", "role": "bus",
+         "x0_um": xl, "x1_um": xj1, "y_um": 0.0,
+         "width_um": w, "gap_um": gb, "already_radiused": False},
+        {"id": "feed_M", "kind": "straight", "role": "bus",
+         "x0_um": xj1, "x1_um": xj2, "y_um": 0.0,
+         "width_um": w, "gap_um": gb, "already_radiused": False},
+        {"id": "feed_R", "kind": "straight", "role": "bus",
+         "x0_um": xj2, "x1_um": xr, "y_um": 0.0,
+         "width_um": w, "gap_um": gb, "already_radiused": False},
+    ]
+    for i, (xj, side, sy, length) in enumerate(lay):
+        segments.append({
+            "id": f"stub{i + 1}",
+            "kind": "stub",
+            "role": "stub",
+            "xj_um": xj,
+            "length_um": length,
+            "side": int(side),
+            "sy": int(sy),
+            "d_um": d,
+            "R_um": R,
+            "width_um": ws,
+            "gap_um": gs,
+            "butt_join": "bus_edge",
+            "already_radiused": ["pf_stub_R"],
+        })
+    return {
+        "name": "pf",
+        "kind": "purcell_filter",
+        "object_name": "pf",
+        "chip": str(pf.options.chip),
+        "layer": "C",
+        "z_um": NL._chip_z_um(design, str(pf.options.chip)),
+        "pos_x_um": NL._opt_um(design, pf, "pos_x", 0.0) or 0.0,
+        "pos_y_um": NL._opt_um(design, pf, "pos_y", 0.0) or 0.0,
+        "orientation_deg": NL._orient_deg(pf),
+        "L_bus_um": Lb,
+        "L_ext_um": Le,
+        "w_um": w,
+        "gap_bus_um": gb,
+        "w_stub_um": ws,
+        "gap_stub_um": gs,
+        "d_um": d,
+        "R_um": R,
+        "n_stubs": n,
+        "stub_offset_um": off,
+        "L1_um": L1, "L2_um": L2, "L3_um": L3, "L4_um": L4,
+        "already_radiused": ["pf_stub_R"],
+        "segments": segments,
+    }
 
 
 def _assert_kind_matches(name: str, kind: str, already_radiused):
@@ -157,6 +327,130 @@ class _Design:
         if text.endswith("mm"):
             return float(text[:-2]) * 1e-3
         return float(text)
+
+
+class _MultiDesign(_Design):
+    def __init__(self, components):
+        self.components = components
+        self.chips = {"T_chip": {"size": {"size_z": "0mm"}}}
+
+
+def _pf_options(**extra):
+    opts = {
+        "L_bus": "30000um", "L_ext": "4200um", "w": "10um",
+        "gap_bus": "5um", "w_stub": "20um", "gap_stub": "3um",
+        "d": "100um", "R": "50um", "n_stubs": 4, "L1": "11280um",
+        "chip": "T_chip",
+    }
+    opts.update(extra)
+    return opts
+
+
+def _res_options(**extra):
+    opts = {
+        "pos_x": "0um", "pos_y": "0um", "coupling_length": "200um",
+        "arm_length": "1000um", "n_arms": 2, "pitch": "50um",
+        "trace_width": "10um", "trace_gap": "5um",
+        "bus_width": "10um", "bus_gap": "5um", "chip": "T_chip",
+    }
+    opts.update(extra)
+    return opts
+
+
+def _exc_type(fn):
+    try:
+        fn()
+    except Exception as exc:                            # noqa: BLE001
+        return type(exc)
+    return None
+
+
+def test_pf_contribution_matches_legacy_instance():
+    design = assembled_design()
+    got = NL._pf_instance(design)
+    exp = _legacy_pf_instance(design)
+    assert list(got) == list(exp), (list(got), list(exp))
+    assert got == exp
+
+    contrib = pf_contribution(design)
+    assert isinstance(contrib, InstanceContribution)
+    assert contrib.parts == []
+    assert contrib.segments == got["segments"]
+    assert list(to_instance(contrib)) == list(got)
+    assert to_instance(contrib) == got
+
+
+def test_resonator_contribution_matches_legacy_instance():
+    design = assembled_design()
+    for i in (0, 1):
+        got = NL._resonator_instance(design, i)
+        exp = _legacy_resonator_instance(design, i)
+        assert list(got) == list(exp), (i, list(got), list(exp))
+        assert got == exp
+
+        contrib = resonator_contribution(design, i)
+        assert isinstance(contrib, InstanceContribution)
+        assert contrib.parts == []
+        assert contrib.segments == got["segments"]
+        assert list(to_instance(contrib)) == list(got)
+        assert to_instance(contrib) == got
+
+
+def test_segments_default_empty():
+    contrib = InstanceContribution(
+        name="x", kind="cbit", chip="C_chip", layer="C", z_um=0.0,
+        pos_x_um=0.0, pos_y_um=0.0, orientation_deg=0.0,
+        already_radiused=False, parts=[])
+    assert contrib.segments == []
+    assert to_instance(contrib)["segments"] == []
+
+    design = assembled_design()
+    poly = polygon_contribution(
+        design, design.components["u0_cbit"], "u0_cbit", "cbit",
+        ["cbit_neck_AB"])
+    assert poly.segments == []
+
+
+def test_pf_missing_optional_fields_matches_legacy():
+    design = _MultiDesign({"pf": _Component(_pf_options(), None)})
+    got = NL._pf_instance(design)
+    exp = _legacy_pf_instance(design)
+    assert list(got) == list(exp) and got == exp
+    assert got["L2_um"] == got["L1_um"]
+    assert got["L3_um"] == got["L1_um"]
+    assert got["L4_um"] == got["L2_um"]
+    assert got["stub_offset_um"] == 0.0
+    assert got["pos_x_um"] == 0.0 and got["pos_y_um"] == 0.0
+
+
+def test_resonator_missing_optional_fields_matches_legacy():
+    design = _MultiDesign({"u0_res": _Component(_res_options(), None)})
+    got = NL._resonator_instance(design, 0)
+    exp = _legacy_resonator_instance(design, 0)
+    assert list(got) == list(exp) and got == exp
+    assert got["fillet_um"] == NL._um(design, spec.TURN_FILLET)
+    assert got["first_turn_gap_um"] == NL._um(design, spec.FIRST_TURN_GAP)
+    assert got["last_arm_extra_um"] == NL._um(design, spec.RES_END_EXTENSION)
+    assert got["termination"] == "open"
+    assert got["ground_short"] is True
+    assert got["pin_overlap_um"] == 0.0
+    assert got["mirror"] is False
+
+
+def test_missing_required_field_raises_like_legacy():
+    pf_opts = _pf_options()
+    del pf_opts["L_bus"]
+    pf_design = _MultiDesign({"pf": _Component(pf_opts, None)})
+    assert _exc_type(lambda: _legacy_pf_instance(pf_design)) is AttributeError
+    assert _exc_type(lambda: pf_contribution(pf_design)) is AttributeError
+
+    res_opts = _res_options()
+    del res_opts["coupling_length"]
+    res_design = _MultiDesign({"u0_res": _Component(res_opts, None)})
+    assert _exc_type(
+        lambda: _legacy_resonator_instance(res_design, 0)) is AttributeError
+    assert _exc_type(
+        lambda: resonator_contribution(res_design, 0)) is AttributeError
 
 
 def test_non_polygon_row_matches_legacy():

@@ -21,7 +21,12 @@ from shapely.ops import unary_union
 
 from .. import spec
 from ..toolbox_metal import bridges as BR
-from .contribution import polygon_contribution, to_instance
+from .contribution import (
+    pf_contribution,
+    polygon_contribution,
+    resonator_contribution,
+    to_instance,
+)
 
 FORMAT = "qaotu-netlist"
 LEGACY_FORMATS = frozenset({"qsim8-netlist"})
@@ -481,177 +486,11 @@ def _seed_from_spread(tag, interval, size_key, yc, orient="x", end_clear=0.0,
 
 
 def _resonator_instance(design, i: int) -> dict:
-    name = f"u{i}_res"
-    res = design.components[name]
-    ox = _um(design, res.options.pos_x)
-    oy = _um(design, res.options.pos_y)
-    ang = _orient_deg(res)
-    cl = _um(design, res.options.coupling_length)
-    arm = _um(design, res.options.arm_length)
-    n_arms = int(float(res.options.n_arms))
-    pitch = _um(design, res.options.pitch)
-    fillet = _um(design, res.options.fillet) if "fillet" in res.options else _um(
-        design, spec.TURN_FILLET)
-    first_gap = (_um(design, res.options.first_turn_gap)
-                 if "first_turn_gap" in res.options
-                 else _um(design, spec.FIRST_TURN_GAP))
-    last_extra = (_um(design, res.options.last_arm_extra)
-                  if "last_arm_extra" in res.options
-                  else _um(design, spec.RES_END_EXTENSION))
-    w = _um(design, res.options.trace_width)
-    g = _um(design, res.options.trace_gap)
-    bw = _um(design, res.options.bus_width)
-    bg = _um(design, res.options.bus_gap)
-    # 局部 µm（源层几何，已含 25 µm 转弯半径政策）
-    y_top = -0.5 * bw
-    yc = y_top - bg - 0.5 * w
-    x0, x1 = -0.5 * cl, +0.5 * cl
-    xl = x1 - arm
-    segments = [{
-        "id": "coupling",
-        "kind": "straight",
-        "role": "coupling",
-        "x0_local_um": x0, "x1_local_um": x1, "y_local_um": yc,
-        "width_um": w, "gap_um": g,
-        # 耦合段承载 23° 尖角与短接端：按特征判，不整段排除
-        "already_radiused": False,
-    }]
-    cur_x = x1
-    for k in range(1, n_arms + 1):
-        y = yc - (first_gap + (k - 1) * pitch)
-        x_start, x_end = cur_x, (xl if k % 2 == 1 else x1)
-        if k == n_arms and last_extra:
-            # 末段在臂远端再延长 last_arm_extra（方向沿当前臂）
-            sign = 1.0 if x_end >= x_start else -1.0
-            # 与源一致：先走到臂端，再沿最后一段方向延长
-            x_end = x_end + (1.0 if (xl if k % 2 == 1 else x1) >= cur_x else -1.0) * 0
-            # last extra is applied after the last arm point, along last segment dir
-            direction = 1.0 if x_end - x_start >= 0 else -1.0
-            # In hanger: last points go to cur_x after append, then extra along last dir
-            # last dir is from (cur_x_before_update, y) to (new cur_x, y)
-            direction = 1.0 if (xl if k % 2 == 1 else x1) - cur_x >= 0 else -1.0
-            x_end = (xl if k % 2 == 1 else x1) + direction * last_extra
-        segments.append({
-            "id": f"res_run{k - 1}",
-            "kind": "straight",
-            "role": "arm",
-            "index": k - 1,
-            "x0_local_um": cur_x,
-            "x1_local_um": x_end,
-            "y_local_um": y,
-            "width_um": w, "gap_um": g,
-            "already_radiused": ["turn_fillet_25um"],
-        })
-        cur_x = xl if k % 2 == 1 else x1
-    return {
-        "name": name,
-        "kind": "meander_hanger",
-        "object_name": f"trace_u{i}_res",
-        "chip": str(res.options.chip),
-        "layer": "C",
-        "z_um": _chip_z_um(design, str(res.options.chip)),
-        "pos_x_um": ox,
-        "pos_y_um": oy,
-        "orientation_deg": ang,
-        "coupling_length_um": cl,
-        "arm_length_um": arm,
-        "n_arms": n_arms,
-        "pitch_um": pitch,
-        "fillet_um": fillet,
-        "first_turn_gap_um": first_gap,
-        "last_arm_extra_um": last_extra,
-        "trace_width_um": w,
-        "trace_gap_um": g,
-        "bus_width_um": bw,
-        "bus_gap_um": bg,
-        # 渲染端构造缝/端头需要的拓扑开关（源层 MeanderHanger 选项原样搬过来）
-        "termination": str(res.options.get("termination", "open")),
-        "ground_short": _truthy(res.options.get("ground_short", True)),
-        "pin_overlap_um": _opt_um(design, res, "pin_overlap", 0.0) or 0.0,
-        "mirror": _truthy(res.options.get("mirror", False)),
-        # 按特征：只有 25 µm 转弯本身已带圆角
-        "already_radiused": ["turn_fillet_25um"],
-        "segments": segments,
-    }
-
-
-def _truthy(v) -> bool:
-    if isinstance(v, str):
-        return v.strip().lower() in {"1", "true", "yes", "on"}
-    return bool(v)
+    return to_instance(resonator_contribution(design, i))
 
 
 def _pf_instance(design) -> dict:
-    pf = design.components["pf"]
-    Lb = _um(design, pf.options.L_bus)
-    Le = _um(design, pf.options.L_ext)
-    w = _um(design, pf.options.w)
-    gb = _um(design, pf.options.gap_bus)
-    ws = _um(design, pf.options.w_stub)
-    gs = _um(design, pf.options.gap_stub)
-    d = _um(design, pf.options.d)
-    R = _um(design, pf.options.R)
-    n = int(pf.options.n_stubs)
-    off = _opt_um(design, pf, "stub_offset", 0.0) or 0.0
-    L1 = _um(design, pf.options.L1)
-    L2 = _um(design, pf.options.L2) if "L2" in pf.options else L1
-    L3 = _um(design, pf.options.L3) if "L3" in pf.options else L1
-    L4 = _um(design, pf.options.L4) if "L4" in pf.options else L2
-    from ..qlibrary.purcell_filter import stub_layout
-    lay = stub_layout(Lb, L1, L2, L3, L4, off, n)
-    xj1, xj2 = -0.5 * Lb, 0.5 * Lb
-    xl, xr = xj1 - Le, xj2 + Le
-    segments = [
-        {"id": "feed_L", "kind": "straight", "role": "bus",
-         "x0_um": xl, "x1_um": xj1, "y_um": 0.0,
-         "width_um": w, "gap_um": gb, "already_radiused": False},
-        {"id": "feed_M", "kind": "straight", "role": "bus",
-         "x0_um": xj1, "x1_um": xj2, "y_um": 0.0,
-         "width_um": w, "gap_um": gb, "already_radiused": False},
-        {"id": "feed_R", "kind": "straight", "role": "bus",
-         "x0_um": xj2, "x1_um": xr, "y_um": 0.0,
-         "width_um": w, "gap_um": gb, "already_radiused": False},
-    ]
-    for i, (xj, side, sy, length) in enumerate(lay):
-        segments.append({
-            "id": f"stub{i + 1}",
-            "kind": "stub",
-            "role": "stub",
-            "xj_um": xj,
-            "length_um": length,
-            "side": int(side),
-            "sy": int(sy),
-            "d_um": d,
-            "R_um": R,
-            "width_um": ws,
-            "gap_um": gs,
-            "butt_join": "bus_edge",
-            "already_radiused": ["pf_stub_R"],  # 支节自身 R
-        })
-    return {
-        "name": "pf",
-        "kind": "purcell_filter",
-        "object_name": "pf",
-        "chip": str(pf.options.chip),
-        "layer": "C",
-        "z_um": _chip_z_um(design, str(pf.options.chip)),
-        "pos_x_um": _opt_um(design, pf, "pos_x", 0.0) or 0.0,
-        "pos_y_um": _opt_um(design, pf, "pos_y", 0.0) or 0.0,
-        "orientation_deg": _orient_deg(pf),
-        "L_bus_um": Lb,
-        "L_ext_um": Le,
-        "w_um": w,
-        "gap_bus_um": gb,
-        "w_stub_um": ws,
-        "gap_stub_um": gs,
-        "d_um": d,
-        "R_um": R,
-        "n_stubs": n,
-        "stub_offset_um": off,
-        "L1_um": L1, "L2_um": L2, "L3_um": L3, "L4_um": L4,
-        "already_radiused": ["pf_stub_R"],
-        "segments": segments,
-    }
+    return to_instance(pf_contribution(design))
 
 
 def _polygon_instance(design, name: str, kind: str, already_radiused) -> dict:
