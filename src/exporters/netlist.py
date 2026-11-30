@@ -21,6 +21,7 @@ from shapely.ops import unary_union
 
 from .. import spec
 from ..toolbox_metal import bridges as BR
+from .contribution import polygon_contribution, to_instance
 
 FORMAT = "qaotu-netlist"
 LEGACY_FORMATS = frozenset({"qsim8-netlist"})
@@ -654,62 +655,8 @@ def _pf_instance(design) -> dict:
 
 
 def _polygon_instance(design, name: str, kind: str, already_radiused) -> dict:
-    comp = design.components[name]
-    ox = _um(design, comp.options.pos_x)
-    oy = _um(design, comp.options.pos_y)
-    ang = _orient_deg(comp)
-    chip = str(comp.options.chip)
-    contours = []
-    table = comp.qgeometry_table("poly")
-    for _, row in table.iterrows():
-        is_metal = not bool(row["subtract"])
-        local_rings = []
-        for ringinfo in _rings_um(row.geometry):
-            lr = {
-                "exterior": _world_to_local_ring(ringinfo["exterior"], ox, oy, ang),
-                "holes": [_world_to_local_ring(h, ox, oy, ang) for h in ringinfo["holes"]],
-            }
-            if is_metal:
-                # 只给金属轮廓写弧段；负片与合并负片走原路径。
-                # 在卫生后的点列上拟合，渲染端实际建的就是这份几何。
-                ext_clean = _hygienic_metal_ring(lr["exterior"])
-                ext_arcs = _fit_ring_arcs(ext_clean) if ext_clean else None
-                if ext_arcs:
-                    lr["arc_segments"] = ext_arcs
-                if lr["holes"]:
-                    hole_arcs = []
-                    for h in lr["holes"]:
-                        hclean = _hygienic_metal_ring(h)
-                        hole_arcs.append(_fit_ring_arcs(hclean) if hclean else None)
-                    if any(hole_arcs):
-                        # 与 holes 逐项对齐；没有弧的孔为 None，渲染端回落点列。
-                        lr["hole_arc_segments"] = hole_arcs
-            local_rings.append(lr)
-        contours.append({
-            "row": str(row["name"]),
-            "subtract": bool(row["subtract"]),
-            "local_rings": local_rings,
-        })
-    inst = {
-        "name": name,
-        "kind": kind,
-        "chip": chip,
-        "layer": "Q" if "Q" in chip or "Flip" in chip or kind in ("flip_unit", "qubit_moat") else "C",
-        "z_um": _chip_z_um(design, chip),
-        "pos_x_um": ox,
-        "pos_y_um": oy,
-        "orientation_deg": ang,
-        "already_radiused": already_radiused,
-        "local_contours": contours,
-        "segments": [],
-    }
-    if kind == "cbit":
-        inst["object_name"] = f"pad_{name}" if False else name
-        inst["neck_fillet_um"] = _opt_um(design, comp, "neck_fillet")
-        # 渲染端算 Cbit 脖子–圆盘缝 C/D 角（特征类 cbit_gap_CD）用的参数
-        for key in ("r_pad", "feed_width", "gap"):
-            inst[f"{key}_um"] = _opt_um(design, comp, key)
-    return inst
+    return to_instance(polygon_contribution(
+        design, design.components[name], name, kind, already_radiused))
 
 
 # =====================================================================

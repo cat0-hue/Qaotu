@@ -1,5 +1,19 @@
 # 变更说明
 
+## 2026-11-30 P3a 贡献层
+
+- 新增 `exporters/contribution.py`：`Part` / `InstanceContribution` /
+  `polygon_contribution` / `to_instance`。Cbit / FlipUnit / QubitMoat 的
+  世界→局部、金属环卫生与弧拟合、逐行拆 Part，从 `netlist._polygon_instance`
+  原样搬入；实例序列化的键与顺序不变。
+- `_polygon_instance` 缩成两行转调；枚举与 kind 赋值仍留在 `export_netlist`
+  （P5 再拆）。删掉旧实现里的死表达式 `f"pad_{name}" if False else name`。
+- 等价性：u10/sample/swapped/transmon_swap 的 canonical JSON sha256 与改动前
+  完全相同；u10 导出与交付文件逐字节一致（6,726,065 B）。
+- 新增 `tests/test_contribution.py`（6 项，含旧实现对照）；run_all 现为
+  15 快 / 20 全。
+
+
 ## 2026-11-30 TransmonStar 换组件门禁
 
 - 新增 `assemble.build_transmon_swap()`：在 u10 上把 `u0_unit` 换成上游
