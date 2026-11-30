@@ -31,7 +31,7 @@
 | 几何来源 | 导出端用 Shapely 算完 `rings`，渲染端照着画 | 渲染端用中心线 + 线宽/缝宽 + 圆弧参数现场构造（`construct_sheets`） | 几何和源层参数不再经过两次转换 |
 | PF 总线/支节 | `unary_union` 预合并成 `bus_pf`（[exporters/export_ir.py:242](../../src/exporters/export_ir.py#L242)） | 保留 `feed_L/M/R` 与 `stub1..4` 独立段，`butt_join=bus_edge`（[netlist.py:262-287](../../src/exporters/netlist.py#L262-L287)） | 渲染端按 `merge_groups` 成对 unite，能控顺序、能查错 |
 | 倒角 | 导出端算 66 个绝对 `fillet_targets`（[exporters/export_ir.py:595](../../src/exporters/export_ir.py#L595)），PF A/B 还在 Shapely 里预倒 | 6 个倒角特征类 + 每类个数，半径 1.5 µm；坐标由渲染端 unite 后按参数算（[netlist.py:379-395](../../src/exporters/netlist.py#L379-L395)、[build_hfss.py:2731](../../src/out/build_hfss.py#L2731)） | 几何一改，绝对点就漂；特征类只随参数变 |
-| 倒角总数 | 66（5N+4n） | 74 = 66 + 8 个 PF A/B（5N+6n） | A/B 不再靠导出端预倒，改在 AEDT 里沿边倒 |
+| 倒角总数 | 66（5N+4n） | 82 = 66 + 8 PF A/B + 8 支节金属尖端 | A/B 与尖端不再靠导出端预倒，改在 AEDT 里沿边倒 |
 | 伪边/卫生 | 导出端 `simplify(0.10)` / `buffer(0)` 改轮廓（[exporters/export_ir.py:453-505](../../src/exporters/export_ir.py#L453-L505)） | 布尔前伪边塌缩，锚点保护，失败中止（[build_hfss.py:323](../../src/out/build_hfss.py#L323)） | 不再静默改几何交差；直边切点不漂 |
 | 空气桥 | 烤 571 个世界坐标 `(xc, yc)` | 57 颗种子 + 区间 + 座数 + 节距，渲染端 `DuplicateAlongLine`（[netlist.py:498](../../src/exporters/netlist.py#L498)） | 桥位规则可读、可核对；不是一堆点 |
 | 端口 | 烤熟四角 + 积分线 | 公式 `x_end/width/gap/orientation`（[netlist.py:604](../../src/exporters/netlist.py#L604)） | 改 PF 尺寸后端口自动跟着走 |
@@ -55,7 +55,7 @@
 4. 渲染端自建七段、减负片、按顺序并，再从 `xj / w / w_stub`
    算出 8 个 A/B 点倒角。
 
-结果相同：无桥 58 个对象、有桥 1771 个、571 座桥、74/74 倒角。
+结果：无桥 58 个对象、有桥 1771 个、571 座桥、82/82 倒角。
 **变的是契约，不是芯片。**
 
 ## 哪些没变

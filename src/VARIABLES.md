@@ -45,8 +45,8 @@
 | Moat | `MOAT_CLEARANCE` | 20 | µm | 相对 JJ 枝节末端的余量 |
 | Moat | 实际半径 | 176 | µm | JJ 枝节 156 + 20 |
 | 倒角 | 半径 | 1.5 | µm | 网表 `splice.fillet` 特征类 |
-| 倒角 | 目标数 | 74 | 个 | 5×N + 6×n（N=10, n=4；含 PF A/B 8 个） |
-| 倒角 | 23° 线–弧尖角 | 10 | 个 | 每单元 1 个，含在 74 内 |
+| 倒角 | 目标数 | 82 | 个 | 5×N + 8×n（N=10, n=4；含 PF A/B 8 个、支节尖端 8 个） |
+| 倒角 | 23° 线–弧尖角 | 10 | 个 | 每单元 1 个，含在 82 内 |
 | 导出 | `BRIDGES` | — | — | 网表总是声明桥；渲染端 `--bridges` 决定是否建 |
 | 导出 | `BRIDGE_MODE` | exact | — | 每单元按自己的 trace 布桥 |
 | 导出 | `OUT_NETLIST` | `out/u10_netlist.json` | — | 唯一导出文件名 |
@@ -57,9 +57,9 @@
 
 | 文件 | 字节 | sha256 |
 |:--|--:|:--|
-| `u10_netlist.json` | 7 298 459 | `6a8724c10fa501a1c0d4ec437f780625b4b4f94d5a2f636f8de6b9c422577450` |
-| `sample_netlist.json` | 746 705 | `50c39a2cbd7466f26aa27e9bb155369523c12ee4d01b2dc7433257f5a8b23ec8` |
-| `swapped_netlist.json` | 7 288 438 | `ff0d35b9eb7c30ab66ae24e1fb4f8e54bcd22a9df61c8767b401dee5b58b2c58` |
+| `u10_netlist.json` | 7 299 956 | `15abc3b652086c8761186401296d26536bdefa7cc53c0c63f1aefa0b868008a2` |
+| `sample_netlist.json` | 747 662 | `38e742fcc08df79cede7403dbcfb0f5a6ecb03152479be0452f74b68fe088f13` |
+| `swapped_netlist.json` | 7 289 395 | `cbd1889573528eeee31c78dd14de96dbac8721b2528933acd2c57ec2b1cacfa7` |
 
 ## 2. 每单元独立变量
 
@@ -85,16 +85,16 @@
 
 | 项目 | `u10_netlist.json` |
 |:--|--:|
-| 文件大小 (B) | 7,298,459 |
+| 文件大小 (B) | 7,299,956 |
 | 实例数 | 41 |
 | 构造段 | 58 |
 | 桥种子 / 桥座 | 57 / 571 |
 | 构造片（默认合并负片） | 100 = 65 金属 + 20 合并负片 + 15 段原生负片 |
 | 负片总数 | 35（旧原始路径 75；`--raw-etch` 回到 140 张构造片） |
 | unite 步 | 25 |
-| 倒角目标 | 74（顶层 `features`） |
+| 倒角目标 | 82（顶层 `features`） |
 | 端口 | 2 |
-| SHA256 | `6a8724c10fa501a1c0d4ec437f780625b4b4f94d5a2f636f8de6b9c422577450` |
+| SHA256 | `15abc3b652086c8761186401296d26536bdefa7cc53c0c63f1aefa0b868008a2` |
 
 ## 4. 建模脚本
 

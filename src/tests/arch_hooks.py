@@ -1333,6 +1333,8 @@ U10_FILLET_TOTAL = 66  # 5N+4n, N=10, n=4（不含 PF A/B；步骤 1 / 旧 JSON 
 # (±15000±10, +5)、(±19000±10, −5)，与网表 stub 段 (xj ± w_stub/2, sy·w/2) 逐点一致。
 U10_PF_AB_PER_STUB = 2
 U10_FILLET_TOTAL_STEP2 = 74
+#: P4b 之后当前模型的目标数：+ 2n 个支节金属尖端（缝隙末端与中心导体交界）。
+U10_FILLET_TOTAL_MODEL = 82
 U10_PORT_COUNT = 2
 # 对象数：三个数含义不同，不要混用
 U10_JSON_OBJECTS = 72              # 旧交付 JSON 的 objects 条数（C_chip 22 + Q_chip 50），不是 AEDT 数

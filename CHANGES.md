@@ -1,5 +1,17 @@
 # 变更说明
 
+## 2026-11-30 支节金属尖端倒角
+
+- 新增特征类 `stub_tip_metal`：缝隙末端与中心导体之间构成的 90° 直角，
+  每根支节 2 点；u10 倒角目标 74 → 82。
+- 导出端在 `cpw.pf_stub_feature_points` 生成 `(xt, sy·(d±w_stub/2))`；
+  合同不变，交付网表重新导出。
+- `test_render_netlist_live` 的参考表补 8 行（按参考地面真角与解析切点），
+  非目标真角 178 → 170；新增 `U10_FILLET_TOTAL_MODEL = 82`，旧路径基准
+  仍为 74。
+- 文档计数同步（02/04/05/06/00、VARIABLES）。
+
+
 ## 2026-11-30 P4b 渲染端只认声明
 
 - 网表顶层新增 `features: [{class, owner, chip, xy}]`：`xy` 是世界坐标

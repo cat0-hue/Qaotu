@@ -119,12 +119,13 @@ exporters/export_ir.py   ← 公共 hook / CLI / 旧路径（façade）
 | `res_shorted_end_ground` | unit | 2 | 谐振器短接端、地面上 |
 | `cbit_gap_CD` | unit | 2 | Cbit 脖子–圆盘缝的 C/D 角 |
 | `tip_23deg` | unit | 1 | 第一转弯弧与直线缝的 23° 交点 |
-| `stub_tip_ground` | stub | 2 | 支节末端短接处 |
+| `stub_tip_ground` | stub | 2 | 支节末端短接处（缝隙外沿） |
+| `stub_tip_metal` | stub | 2 | 缝隙末端与中心导体的直角 |
 | `stub_base_gap_CD` | stub | 2 | 支节基部缝角 |
 | `pf_metal_AB` | stub | 2 | PF T 结金属角，`method="aedt_feature_edge"` |
 
-总数 = `5N + 6n`。u10：`5×10 + 6×4 = 74`。
-其中 A/B 是 `2n = 8`；其余 `5N + 4n = 66`，与旧路径的 66 个目标一致。
+总数 = `5N + 8n`。u10：`5×10 + 8×4 = 82`。
+其中 A/B 与支节金属尖端各 `2n = 8`；其余 `5N + 4n = 66` 与旧路径一致。
 
 ### 6. `bridges`：种子 + 座数
 

@@ -370842,6 +370842,13 @@
      "count_per": 2
     },
     {
+     "class": "stub_tip_metal",
+     "radius_um": 1.5,
+     "after": "unite_ground",
+     "per": "stub",
+     "count_per": 2
+    },
+    {
      "class": "stub_base_gap_CD",
      "radius_um": 1.5,
      "after": "unite_ground",
@@ -370895,6 +370902,13 @@
     "count_per": 2
    },
    {
+    "class": "stub_tip_metal",
+    "radius_um": 1.5,
+    "after": "unite_ground",
+    "per": "stub",
+    "count_per": 2
+   },
+   {
     "class": "stub_base_gap_CD",
     "radius_um": 1.5,
     "after": "unite_ground",
@@ -370934,6 +370948,13 @@
    },
    {
     "class": "stub_tip_ground",
+    "radius_um": 1.5,
+    "after": "unite_ground",
+    "per": "stub",
+    "count_per": 2
+   },
+   {
+    "class": "stub_tip_metal",
     "radius_um": 1.5,
     "after": "unite_ground",
     "per": "stub",
@@ -371440,6 +371461,24 @@
    ]
   },
   {
+   "class": "stub_tip_metal",
+   "owner": "stub1",
+   "chip": "C_chip",
+   "xy": [
+    -26201.460184,
+    90.0
+   ]
+  },
+  {
+   "class": "stub_tip_metal",
+   "owner": "stub1",
+   "chip": "C_chip",
+   "xy": [
+    -26201.460184,
+    110.0
+   ]
+  },
+  {
    "class": "pf_metal_AB",
    "owner": "stub1",
    "chip": "C_chip",
@@ -371491,6 +371530,24 @@
    "xy": [
     26201.460184,
     113.0
+   ]
+  },
+  {
+   "class": "stub_tip_metal",
+   "owner": "stub2",
+   "chip": "C_chip",
+   "xy": [
+    26201.460184,
+    90.0
+   ]
+  },
+  {
+   "class": "stub_tip_metal",
+   "owner": "stub2",
+   "chip": "C_chip",
+   "xy": [
+    26201.460184,
+    110.0
    ]
   },
   {

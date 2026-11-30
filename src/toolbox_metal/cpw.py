@@ -408,6 +408,11 @@ def pf_stub_feature_points(pf: dict, seg: dict, classes=None):
     if classes is None or "stub_tip_ground" in classes:
         out.append(("stub_tip_ground", (q["xt"], sy * (q["d"] - he))))
         out.append(("stub_tip_ground", (q["xt"], sy * (q["d"] + he))))
+    if classes is None or "stub_tip_metal" in classes:
+        # 缝隙末端与中心导体之间构成的直角（金属尖端两角）
+        hw = q["ws"] / 2
+        out.append(("stub_tip_metal", (q["xt"], sy * (q["d"] - hw))))
+        out.append(("stub_tip_metal", (q["xt"], sy * (q["d"] + hw))))
     if classes is None or "pf_metal_AB" in classes:
         y_m = sy * float(pf["w_um"]) / 2
         for dx in (-q["ws"] / 2, q["ws"] / 2):

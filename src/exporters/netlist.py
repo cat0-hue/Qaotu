@@ -809,6 +809,8 @@ def _splice(design, n_units: int, pf: dict,
          "after": "unite_ground", "per": "unit", "count_per": 1},
         {"class": "stub_tip_ground", "radius_um": spec.POST_SPLICE_FILLET_UM,
          "after": "unite_ground", "per": "stub", "count_per": 2},
+        {"class": "stub_tip_metal", "radius_um": spec.POST_SPLICE_FILLET_UM,
+         "after": "unite_ground", "per": "stub", "count_per": 2},
         {"class": "stub_base_gap_CD", "radius_um": spec.POST_SPLICE_FILLET_UM,
          "after": "unite_ground", "per": "stub", "count_per": 2},
         # 用户 11-24 决定：PF T 结 A/B 金属角也倒 1.5 µm，在 AEDT 里 unite 后沿边倒，

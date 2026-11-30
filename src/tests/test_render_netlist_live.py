@@ -118,8 +118,27 @@ def _ref_json() -> dict:
     return ge.reference()
 
 
+def _add_stub_tip_metal(ref: dict, data: dict) -> None:
+    """P4b 新增的支节金属尖端：old-path 基准没有这 8 个目标，按参考地面的真角补行。"""
+    pts = [f["xy"] for f in data.get("features") or []
+           if f.get("class") == "stub_tip_metal"]
+    have = {tuple(r["corner"]["p"]) for r in ref["rows"] if r.get("corner")}
+    for p in pts:
+        near = [c for c in ref["corners"] if math.dist(c["p"], p) <= fc.PICK_TOL_UM]
+        assert near, f"支节尖端 {p} 在参考地面上没有真顶点"
+        c = min(near, key=lambda c: math.dist(c["p"], p))
+        if c["p"] in have:
+            continue
+        g = fc.fillet_tangents(c)
+        ref["rows"].append(dict(
+            target=list(p), status="resolved", corner=c,
+            tangent_um=min(g["d_prev"], g["d_next"]), tangent_pts=g["pts"], fillet=g))
+
+
 def _reference() -> dict:
-    return fc.resolve_targets(_ref_json(), include_ab=True)
+    ref = fc.resolve_targets(_ref_json(), include_ab=True)
+    _add_stub_tip_metal(ref, _load_netlist())
+    return ref
 
 
 def new_cmd(bridges: bool, netlist: Path | str = "X") -> list[str]:
@@ -155,8 +174,9 @@ def test_reference_expectations_with_ab():
     ref = _reference()
     rows = ref["rows"]
     assert fc.expected_fillet_count_with_ab(d) == ah.U10_FILLET_TOTAL_STEP2 == 74
+    assert len(rows) == ah.U10_FILLET_TOTAL_MODEL == 82
     assert len(ref["ab"]) == 8 and len(set(ref["ab"])) == 8, ref["ab"]
-    assert [r["status"] for r in rows].count("resolved") == 74, \
+    assert [r["status"] for r in rows].count("resolved") == 82, \
         {r["status"] for r in rows}
     for r in rows:
         if any(math.dist(r["target"], p) < 1e-6 for p in ref["ab"]):
@@ -170,7 +190,7 @@ def test_reference_expectations_with_ab():
         assert abs(g["d_prev"] - 4.776) < 0.01 and abs(g["d_next"] - 4.676) < 0.01, g
     done = [r["corner"]["p"] for r in rows]
     nt = [k for k in ref["corners"] if not any(math.dist(k["p"], c) < 1e-6 for c in done)]
-    assert len(nt) == 178, len(nt)
+    assert len(nt) == 170, len(nt)
     old = fc.resolve_targets(d)
     assert sum(r["status"] == "pending_user_decision_AB" for r in old["rows"]) == 0
     assert sum(r["status"] == "resolved" for r in old["rows"]) == 66
@@ -199,11 +219,11 @@ def _fake_readback(ref, keep_sharp=(), drop_nontarget=0):
 def test_live_asserts_catch_unfilleted_ab_offline():
     """离线：同一套联机断言对"A/B 没倒"和"误倒非目标角"必红，对正确结果必绿。"""
     ref = _reference()
-    lc.assert_ground_fillets("", _fake_readback(ref), ref, expect_n=74)
+    lc.assert_ground_fillets("", _fake_readback(ref), ref, expect_n=ah.U10_FILLET_TOTAL_MODEL)
     for kw, why in ((dict(keep_sharp=ref["ab"][:1]), "尖角仍在"),
                     (dict(drop_nontarget=1), "非目标真角")):
         try:
-            lc.assert_ground_fillets("", _fake_readback(ref, **kw), ref, expect_n=74)
+            lc.assert_ground_fillets("", _fake_readback(ref, **kw), ref, expect_n=ah.U10_FILLET_TOTAL_MODEL)
         except AssertionError as exc:
             assert why in str(exc), exc
         else:
@@ -266,7 +286,7 @@ def _assert_common(r):
     assert any(calls.get(n) for n in NEW_ENTRIES), f"没走新渲染入口：{calls}"
     assert not calls.get("build"), f"新路径不应调用旧 build()：{calls}"
     lc.assert_ground_fillets(r["log"], r["rb"], _reference(), where=r["dir"],
-                             expect_n=ah.U10_FILLET_TOTAL_STEP2)
+                             expect_n=ah.U10_FILLET_TOTAL_MODEL)
     lc.assert_eigen_rlc(r["rb"])
     lc.assert_no_radiation_no_jj(r["rb"])
     assert_saved(r["rb"])

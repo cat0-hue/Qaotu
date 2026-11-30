@@ -87,7 +87,7 @@ u10 实测：**140 张 = 65 金属 + 75 负片**。
 是更简单的 Shapely/环列表版本，供测试和 hook 使用；算法没有渲染端的
 锚点保护。**联机渲染以 `build_hfss` 版本为准。**
 
-## 4. `feature_fillet_targets()`：74 个倒角点
+## 4. `feature_fillet_targets()`：82 个倒角点
 
 坐标由导出端算好写进顶层 `features`（世界坐标，6 位小数）；渲染端只按
 `ground_<chip>` 分组。下表是导出端 `toolbox_metal/cpw.py` 的算法：
@@ -98,10 +98,11 @@ u10 实测：**140 张 = 65 金属 + 75 负片**。
 | `tip_23deg` | 第一转弯外沿圆弧与总线缝下沿 `y=−(bus_w/2+bus_gap)` 的交点，取靠近耦合段末端的一侧 |
 | `cbit_gap_CD` | `hg=feed_width/2+gap`，`yg=−√((r_pad+gap)²−hg²)`，取 `x=±hg` 两点 |
 | `stub_tip_ground` | `(xt, sy·(d±(w_stub/2+gap_stub)))` |
+| `stub_tip_metal` | `(xt, sy·(d±w_stub/2))`，缝隙末端与中心导体的直角 |
 | `stub_base_gap_CD` | `(xj±he, sy·(w/2+gap_bus))`，`he=w_stub/2+gap_stub` |
 | `pf_metal_AB` | `(xj±w_stub/2, sy·w/2)` |
 
-u10 合计 **74 个**，全部落在 `ground_C_chip`。渲染端只在 unite 之后、
+u10 合计 **82 个**，全部落在 `ground_C_chip`。渲染端只在 unite 之后、
 对存活的地面对象执行倒角。已倒圆特征（25 µm 转弯、Cbit 颈部、支节 R）
 不在目标里。
 
@@ -147,7 +148,7 @@ set PYTHONIOENCODING=utf-8
 
 ```text
 [check] netlist ok: 41 instances
-[render] 离线：140 张构造片，unite 25 步，倒角目标 {'ground_C_chip': 74}，端口 2，桥 571 座（57 颗种子）。
+[render] 离线：100 张构造片，unite 25 步，倒角目标 {'ground_C_chip': 82}，端口 2，桥 571 座（57 颗种子）。
 ```
 
 下一步：真正连 AEDT，见 [05-render.md](05-render.md)。

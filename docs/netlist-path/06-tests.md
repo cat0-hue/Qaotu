@@ -67,7 +67,7 @@ set PYTHONIOENCODING=utf-8
 
 | 文件 | 何时跑 | 验什么 |
 |:--|:--|:--|
-| [`test_render_netlist_live.py`](../../src/tests/test_render_netlist_live.py) | `QAOTU_RUN_AEDT=1` | `--netlist` 入口、74/74 倒角、切点 ≤0.05 µm、178 个非目标角保留、58/1771 对象、Eigenmode + 50 Ω RLC、无辐射边界、无 JJ |
+| [`test_render_netlist_live.py`](../../src/tests/test_render_netlist_live.py) | `QAOTU_RUN_AEDT=1` | `--netlist` 入口、82/82 倒角、切点 ≤0.05 µm、170 个非目标角保留、58/1771 对象、Eigenmode + 50 Ω RLC、无辐射边界、无 JJ |
 | [`aedt_fillet_readback.py`](../../src/tests/aedt_fillet_readback.py) | 由 live 调用 | 从 AEDT 读回实际顶点与倒角结果 |
 
 环境变量：
@@ -88,7 +88,7 @@ set QAOTU_PYTHON=<建模机 Python>
 
 | 项 | 值 |
 |:--|--:|
-| 倒角目标 | 74 = 66 + 8 A/B |
+| 倒角目标 | 82 = 66 + 8 A/B + 8 支节尖端 |
 | 切点偏差 | ≤ 0.0156 µm（门限 0.05） |
 | 非目标真角 | 178 个原样保留 |
 | 无桥对象 | 58 |
