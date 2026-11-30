@@ -57,9 +57,9 @@
 
 | 文件 | 字节 | sha256 |
 |:--|--:|:--|
-| `u10_netlist.json` | 7 153 862 | `ef5239cd64fe87feb29c4a49c6142c82f8a1d50baa3708bc7d0ceefea6a45b5a` |
-| `sample_netlist.json` | 724 848 | `9bcdada4d950301315dd21186228ed02a90bfe946a44d699bf5239cd3652f423` |
-| `swapped_netlist.json` | 7 151 581 | `4efb9db3f96c8250cb341b4c11d047fdcc9d0823726f8d4d9be5067ea5be18cb` |
+| `u10_netlist.json` | 7 288 556 | `3ee415b745d3d0450d70852c11ee94877a374c40d7211d58af3912e4e154c4a3` |
+| `sample_netlist.json` | 744 467 | `06a60275b049c9854a9c1511150c67d67e2b2000a1a4179ec204c57fcbc003a7` |
+| `swapped_netlist.json` | 7 280 107 | `7e6b95e27ef820d7ab48641dae7e44f123bdb43c41a2437801c914d4375f18c0` |
 
 ## 2. 每单元独立变量
 
@@ -85,7 +85,7 @@
 
 | 项目 | `u10_netlist.json` |
 |:--|--:|
-| 文件大小 (B) | 7,153,862 |
+| 文件大小 (B) | 7,288,556 |
 | 实例数 | 41 |
 | 构造段 | 58 |
 | 桥种子 / 桥座 | 57 / 571 |
@@ -94,13 +94,13 @@
 | unite 步 | 25 |
 | 倒角目标 | 74 |
 | 端口 | 2 |
-| SHA256 | `ef5239cd64fe87feb29c4a49c6142c82f8a1d50baa3708bc7d0ceefea6a45b5a` |
+| SHA256 | `3ee415b745d3d0450d70852c11ee94877a374c40d7211d58af3912e4e154c4a3` |
 
 ## 4. 建模脚本
 
 | 文件 | 大小 (B) | SHA256 |
 |:--|--:|:--|
-| `build_hfss.py` | 178,854 | `266528024eceacdf792af26f20a9071cb53af55d6b34317bb1e94636bac33010` |
+| `build_hfss.py` | 180,924 | `568370dbd2782d3ef701d9f283e965bb0377700b86e3ee1d1b5fbeaa4c87a9dd` |
 | `check_model.py` | 8,427 | `C296319E32A95C24A691F7ACA8578FD3F3B6F017B63A4B6BEEECBD571449C3B9` |
 
 正式建模参数：

@@ -318,6 +318,46 @@ def _segment_instance(contrib: InstanceContribution) -> dict:
     return inst
 
 
+def segment_sheets(inst: dict) -> list[dict]:
+    """PF / 谐振器实例的图元配方：渲染端可直接逐张建面。
+
+    返回 ``[{name, member, subtract, segments}]``，命名与旧渲染
+    ``construct_sheets`` 完全一致；``member`` 是被 unite / 合并组引用的名字，
+    负片为 ``None``。``segments`` 是渲染端 ``add_polyline_segments`` 直接吃的
+    段列表（直线 + 圆弧，µm，实例局部坐标）。几何来自 ``toolbox_metal.cpw``，
+    与 ``out/build_hfss`` 的 bare-``out/`` 副本由测试逐点钉住。
+    """
+    from ..toolbox_metal import cpw
+
+    kind = inst.get("kind")
+    name = inst["name"]
+    if kind == "purcell_filter":
+        sheets = [
+            {"name": f"bus_{name}", "member": "bus", "subtract": False,
+             "segments": cpw.pf_bus_segments(inst, False)},
+            {"name": f"gap_bus_{name}", "member": None, "subtract": True,
+             "segments": cpw.pf_bus_segments(inst, True)},
+        ]
+        for seg in inst.get("segments") or []:
+            if seg.get("role") != "stub":
+                continue
+            sid = seg["id"]
+            sheets.append({"name": f"{sid}_{name}", "member": sid, "subtract": False,
+                           "segments": cpw.pf_stub_segments(inst, seg, False)})
+            sheets.append({"name": f"gap_{sid}_{name}", "member": None, "subtract": True,
+                           "segments": cpw.pf_stub_segments(inst, seg, True)})
+        return sheets
+    if kind == "meander_hanger":
+        obj = inst.get("object_name") or f"trace_{name}"
+        return [
+            {"name": obj, "member": name, "subtract": False,
+             "segments": cpw.resonator_segments(inst, False)},
+            {"name": f"cut_{name}", "member": None, "subtract": True,
+             "segments": cpw.resonator_segments(inst, True)},
+        ]
+    raise ValueError(f"{name}: kind={kind} 没有构造段配方")
+
+
 def to_instance(contrib: InstanceContribution) -> dict:
     """序列化成 v1 实例 dict；键与顺序与旧实现按 kind 逐一相同。"""
     if contrib.kind in SEGMENT_KINDS:

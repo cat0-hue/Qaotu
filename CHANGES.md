@@ -1,5 +1,18 @@
 # 变更说明
 
+## 2026-11-30 P4a 图元配方
+
+- 新增 `toolbox_metal/cpw.py`：PF/谐振器的纯 CPW 段代数（bus/stub/trace、
+  圆弧、偏移、闭合检查）从 `build_hfss.py` 原样搬入；`build_hfss.py` 保留
+  副本（bare-out 约束），parity 测试逐段钉住。
+- 网表 PF/谐振器实例新增 `sheets: [{name, member, subtract, segments}]`，
+  导出端用 cpw.py 计算；合同校验名称唯一、subtract 布尔、段首尾闭合。
+- 渲染端 `construct_sheets` 优先按 `sheets` 建面，无配方才走旧 kind 分支
+  （分支保留到 P4b）。`feature_fillet_targets` 本轮未动。
+- 等价性：四个网表新旧路径逐对象 1e-9 一致；`--dry-run` 的构造片、unite、
+  74 倒角、2 端口、571 桥不变；u10/sample/swapped 重新导出，哈希已更新。
+
+
 ## 2026-11-30 P3b 贡献层：段实例
 
 - `InstanceContribution` 增加 `segments`（多边形实例为空）；`to_instance`

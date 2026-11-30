@@ -227,6 +227,8 @@ def check_netlist(data: dict) -> list[str]:
     units = data.get("units") or {}
     if units.get("length") not in ("um", "µm"):
         errs.append("units.length must be um")
+    for inst in data.get("instances") or []:
+        errs.extend(_segment_sheets_contract(inst))
     errs.extend(_replica_contract(data))
     return errs
 
@@ -2384,6 +2386,44 @@ def check_closed_segments(segs, tol=1e-6):
     return True
 
 
+def _segment_sheets_contract(inst: dict) -> list[str]:
+    """实例图元配方 ``sheets`` 的基本形态；缺省（旧网表）不校验。
+
+    与 exporters/netlist._segment_sheets_contract 同一套规则：name 唯一、
+    subtract 是布尔、segments 首尾相接闭合。坏块拒绝进模型。
+    """
+    sheets = inst.get("sheets")
+    if sheets is None:
+        return []
+    name = inst.get("name") or "?"
+    if not isinstance(sheets, list) or not sheets:
+        return [f"{name}: sheets 须是非空列表"]
+    errs: list[str] = []
+    seen: set[str] = set()
+    for k, sh in enumerate(sheets):
+        if not isinstance(sh, dict):
+            errs.append(f"{name}: sheets[{k}] 不是对象")
+            continue
+        sname = sh.get("name")
+        if not sname:
+            errs.append(f"{name}: sheets[{k}] 缺 name")
+            continue
+        if sname in seen:
+            errs.append(f"{name}: sheets 名字重复 {sname}")
+        seen.add(sname)
+        if not isinstance(sh.get("subtract"), bool):
+            errs.append(f"{name}/{sname}: subtract 须是布尔")
+        segs = sh.get("segments")
+        if not isinstance(segs, list) or not segs:
+            errs.append(f"{name}/{sname}: 缺 segments")
+            continue
+        try:
+            check_closed_segments(segs)
+        except ValueError as exc:
+            errs.append(f"{name}/{sname}: {exc}")
+    return errs
+
+
 def segments_to_ring(segs, sagitta_um: float = NETLIST_ARC_SAGITTA_UM):
     """段列表 → 折线环（不重复首点）。圆弧按弦高 ≤ sagitta 离散。"""
     pts = []
@@ -2750,6 +2790,14 @@ def construct_sheets(netlist: dict):
         frame = _inst_frame(inst)
         base = dict(inst=name, chip=inst.get("chip"), z_um=float(inst.get("z_um", 0.0)),
                     frame=frame)
+        if inst.get("sheets"):
+            # P4a：组件声明的图元配方优先。逐张照抄 name/member/subtract/segments，
+            # 其余（inst/chip/z_um/frame）取自实例，与旧 kind 分支输出逐对象一致。
+            for sh in inst["sheets"]:
+                sheets.append(dict(base, name=sh["name"], member=sh.get("member"),
+                                   subtract=bool(sh["subtract"]),
+                                   segments=sh["segments"]))
+            continue
         if kind == "purcell_filter":
             sheets.append(dict(base, name=f"bus_{name}", member="bus", subtract=False,
                                segments=pf_bus_segments(inst, False)))

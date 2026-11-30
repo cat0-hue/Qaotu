@@ -21,10 +21,13 @@ from shapely.ops import unary_union
 
 from .. import spec
 from ..toolbox_metal import bridges as BR
+from ..toolbox_metal import cpw
 from .contribution import (
+    SEGMENT_KINDS,
     pf_contribution,
     polygon_contribution,
     resonator_contribution,
+    segment_sheets,
     to_instance,
 )
 
@@ -1316,6 +1319,11 @@ def export_netlist(design=None, *, bridges: bool = True,
             instances.append(_polygon_instance(
                 design, f"u{i}_moat", "qubit_moat", already_radiused=False))
 
+    # 构造段实例（PF / 谐振器）附加图元配方：渲染端优先按 ``sheets`` 逐张建面。
+    for inst in instances:
+        if inst.get("kind") in SEGMENT_KINDS:
+            inst["sheets"] = segment_sheets(inst)
+
     keepouts = _keepouts(design, n_units)
     mode = bridge_mode or spec.BRIDGE_MODE
     if bridges:
@@ -1446,8 +1454,44 @@ def check_netlist_contract(data: dict) -> list[str]:
             bad.append(f"端口 {p.get('name')} 缺少公式")
     if not (data.get("chips") or data.get("derived")):
         bad.append("缺芯片与派生参数")
+    for i in inst:
+        bad.extend(_segment_sheets_contract(i))
     bad.extend(_merged_etch_contract(data))
     bad.extend(_replica_contract(data))
+    return bad
+
+
+def _segment_sheets_contract(inst: dict) -> list[str]:
+    """实例图元配方 ``sheets`` 的基本形态；缺省（旧网表）不校验。"""
+    sheets = inst.get("sheets")
+    if sheets is None:
+        return []
+    name = inst.get("name") or "?"
+    if not isinstance(sheets, list) or not sheets:
+        return [f"{name}: sheets 须是非空列表"]
+    bad: list[str] = []
+    seen: set[str] = set()
+    for k, sh in enumerate(sheets):
+        if not isinstance(sh, dict):
+            bad.append(f"{name}: sheets[{k}] 不是对象")
+            continue
+        sname = sh.get("name")
+        if not sname:
+            bad.append(f"{name}: sheets[{k}] 缺 name")
+            continue
+        if sname in seen:
+            bad.append(f"{name}: sheets 名字重复 {sname}")
+        seen.add(sname)
+        if not isinstance(sh.get("subtract"), bool):
+            bad.append(f"{name}/{sname}: subtract 须是布尔")
+        segs = sh.get("segments")
+        if not isinstance(segs, list) or not segs:
+            bad.append(f"{name}/{sname}: 缺 segments")
+            continue
+        try:
+            cpw.check_closed_segments(segs)
+        except ValueError as exc:
+            bad.append(f"{name}/{sname}: {exc}")
     return bad
 
 
