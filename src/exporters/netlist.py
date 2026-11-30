@@ -103,6 +103,302 @@ def _rings_um(geom) -> list[list[list[float]]]:
     return rings
 
 
+# =====================================================================
+# 金属轮廓弧拟合（导出端）
+#
+# local_contours 的金属环是密折线，渲染端 `add_sheet` 会把它建成上百条
+# B-rep 边，AEDT subtract 随边数线性变慢。这里在导出端把逐段可识别成
+# 直线/圆弧的环压成「直线 + 原生圆弧」，写进每个 ring 的 `arc_segments`；
+# `exterior` / `holes` 的点列原样保留，供渲染端回退与审计。
+#
+# 只处理 subtract=False 的金属轮廓（Cbit / FlipUnit / 其它金属行）。
+# 合并负片和 subtract=True 轮廓完全不碰。
+#
+# 拟合在「卫生后的环」上做：渲染端 construct_sheets/contour_rings 实际建的就是
+# 这份点列（与 merge_etches 同一份卫生算法）。不能用未卫生的 exterior 拟合——
+# 那样会把卫生已经消掉的伪针重新带回来（u2–u8 Cbit 焊盘实测差 0.249 µm）。
+#
+# 门禁（整环全过才写）：
+#   * 把弧按点的角度回采样，到点的最大偏差 <= ARC_GATE_DEV_UM；
+#   * 整环面积变化、重建多边形与原多边形的对称差面积都 <= ARC_GATE_AREA_REL；
+#   * Hausdorff 距离 <= ARC_GATE_HAUS_UM；
+#   * 段数至少减半（ARC_MIN_REDUCTION）。
+# 任何一段失败，整环不写；渲染端没有 `arc_segments` 时走原密折线。
+# =====================================================================
+
+ARC_FIT_TOL_UM = 0.005        # 内部拟合接受阈值；比 0.05 门禁更严，给面积留余量
+ARC_GATE_DEV_UM = 0.05
+ARC_GATE_AREA_REL = 1e-4      # 0.01%
+ARC_GATE_HAUS_UM = 0.05
+ARC_MIN_REDUCTION = 2.0       # 至少减半，否则不写（Cbit 焊盘约 2.07x）
+ARC_RECON_STEP_UM = 0.02
+
+
+def _solve3(mat, rhs):
+    """3x3 高斯消元；奇异返回 None。"""
+    m = [list(mat[i]) + [rhs[i]] for i in range(3)]
+    for col in range(3):
+        pivot = max(range(col, 3), key=lambda r: abs(m[r][col]))
+        if abs(m[pivot][col]) < 1e-18:
+            return None
+        m[col], m[pivot] = m[pivot], m[col]
+        pv = m[col][col]
+        for j in range(col, 4):
+            m[col][j] /= pv
+        for r in range(3):
+            if r == col:
+                continue
+            f = m[r][col]
+            if f:
+                for j in range(col, 4):
+                    m[r][j] -= f * m[col][j]
+    return [m[i][3] for i in range(3)]
+
+
+def _kasa_circle(pts):
+    """最小二乘圆（Kasa 代数拟合）：返回 (cx, cy, r)，退化返回 None。"""
+    n = len(pts)
+    if n < 3:
+        return None
+    sx = sy = sxx = syy = sxy = sxz = syz = sz = 0.0
+    for x, y in pts:
+        z = x * x + y * y
+        sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y
+        sxz += x * z; syz += y * z; sz += z
+    sol = _solve3([[sxx, sxy, sx], [sxy, syy, sy], [sx, sy, n]],
+                  [-sxz, -syz, -sz])
+    if not sol:
+        return None
+    d, e, f = sol
+    cx, cy = -d / 2.0, -e / 2.0
+    v = cx * cx + cy * cy - f
+    if v <= 0:
+        return None
+    return cx, cy, math.sqrt(v)
+
+
+def _constrain_circle(p0, p1, cx, cy):
+    """把圆心投到 p0-p1 中垂线上，使圆弧严格过原始端点；返回 (c, r)。"""
+    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+    chord = math.hypot(dx, dy)
+    if chord < 1e-9:
+        return None
+    mx, my = (p0[0] + p1[0]) / 2.0, (p0[1] + p1[1]) / 2.0
+    nx, ny = -dy / chord, dx / chord
+    t = (cx - mx) * nx + (cy - my) * ny
+    c = (mx + t * nx, my + t * ny)
+    return c, math.dist(p0, c)
+
+
+def _line_fit(win, tol):
+    p0, p1 = win[0], win[-1]
+    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+    length = math.hypot(dx, dy)
+    if length < 1e-12:
+        return None
+    nx, ny = -dy / length, dx / length
+    dev = max(abs((x - p0[0]) * nx + (y - p0[1]) * ny) for x, y in win)
+    if dev > tol:
+        return None
+    return {"kind": "line", "p0": [p0[0], p0[1]], "p1": [p1[0], p1[1]],
+            "_dev": dev}
+
+
+def _sweep(a0, a1, ccw):
+    d = a1 - a0
+    if ccw:
+        while d <= 0:
+            d += 2.0 * math.pi
+    else:
+        while d >= 0:
+            d -= 2.0 * math.pi
+    return d
+
+
+def _in_sweep(p, a0, a1, ccw, c):
+    angle = math.atan2(p[1] - c[1], p[0] - c[0])
+    if ccw:
+        return (angle - a0) % (2.0 * math.pi) <= (a1 - a0) % (2.0 * math.pi) + 1e-12
+    return (a0 - angle) % (2.0 * math.pi) <= (a0 - a1) % (2.0 * math.pi) + 1e-12
+
+
+def _arc_fit(win, tol):
+    """一段点 -> 过首尾端点的最小二乘圆弧；过门禁返回段字典。"""
+    if len(win) < 3:
+        return None
+    p0, p1 = win[0], win[-1]
+    if math.dist(p0, p1) < 1e-9:
+        return None
+    fit = _kasa_circle(win)
+    if not fit:
+        return None
+    con = _constrain_circle(p0, p1, fit[0], fit[1])
+    if not con:
+        return None
+    c, r = con
+    dev = max(abs(math.dist(p, c) - r) for p in win)
+    if dev > tol:
+        return None
+    a0 = math.atan2(p0[1] - c[1], p0[0] - c[0])
+    a1 = math.atan2(p1[1] - c[1], p1[0] - c[0])
+    amid = math.atan2(win[len(win) // 2][1] - c[1], win[len(win) // 2][0] - c[0])
+    ccw = (amid - a0) % (2.0 * math.pi) <= (a1 - a0) % (2.0 * math.pi)
+    if abs(_sweep(a0, a1, ccw)) > math.pi - 1e-9:
+        # 单段不超过半圆：AEDT 三点弧更稳，也避免首尾重合的整圆歧义。
+        return None
+    for p in win:
+        if not _in_sweep(p, a0, a1, ccw, c):
+            return None
+    # 折线每条边都必须贴着弧（弧高 <= tol），否则圆弧会跨过真实折线。
+    for k in range(len(win) - 1):
+        p, q = win[k], win[k + 1]
+        ap = math.atan2(p[1] - c[1], p[0] - c[0])
+        aq = math.atan2(q[1] - c[1], q[0] - c[0])
+        dth = ((aq - ap) if ccw else (ap - aq)) % (2.0 * math.pi)
+        if dth > math.pi:
+            return None
+        if r * (1.0 - math.cos(dth / 2.0)) > tol:
+            return None
+    return {"kind": "arc", "p0": [p0[0], p0[1]], "p1": [p1[0], p1[1]],
+            "a0": a0, "a1": a1, "ccw": bool(ccw),
+            "c": [c[0], c[1]], "r": r, "_dev": dev}
+
+
+def _ring_body(ring):
+    """去连续重复点、去闭合点，得到可索引的点列。"""
+    body = []
+    for p in ring or []:
+        x, y = float(p[0]), float(p[1])
+        if not body or abs(x - body[-1][0]) > 1e-9 or abs(y - body[-1][1]) > 1e-9:
+            body.append([x, y])
+    if len(body) > 1 and abs(body[0][0] - body[-1][0]) <= 1e-9 \
+            and abs(body[0][1] - body[-1][1]) <= 1e-9:
+        body.pop()
+    return body
+
+
+def _turn_angle(body, i):
+    n = len(body)
+    a, b, c = body[i - 1], body[i], body[(i + 1) % n]
+    u = (b[0] - a[0], b[1] - a[1])
+    v = (c[0] - b[0], c[1] - b[1])
+    lu, lv = math.hypot(*u), math.hypot(*v)
+    if lu == 0 or lv == 0:
+        return 0.0
+    return abs(math.atan2(u[0] * v[1] - u[1] * v[0], u[0] * v[0] + u[1] * v[1]))
+
+
+def _fit_ring_segments(body):
+    """贪心切成最长的直线/圆弧段；返回 (segs, maxdev) 或 None。"""
+    n = len(body)
+    if n < 12:
+        return None
+    # 从最尖的角开始，避免把一段弧从中间劈开。
+    start = max(range(n), key=lambda i: _turn_angle(body, i))
+    seq = [body[(start + k) % n] for k in range(n + 1)]
+    segs = []
+    i = 0
+    while i < n:
+        candidates = []
+        for fn, min_edges in ((_line_fit, 1), (_arc_fit, 2)):
+            e = i + min_edges
+            best = None
+            while e <= n:
+                seg = fn(seq[i:e + 1], ARC_FIT_TOL_UM)
+                if seg is None:
+                    break
+                best = (e, seg)
+                e += 1
+            if best is not None:
+                candidates.append(best)
+        if not candidates:
+            # 退化边：强制一条单边直线，保证前进且不吞几何。
+            if i + 1 > n or math.dist(seq[i], seq[i + 1]) <= 1e-12:
+                return None
+            seg = {"kind": "line", "p0": [seq[i][0], seq[i][1]],
+                   "p1": [seq[i + 1][0], seq[i + 1][1]], "_dev": 0.0}
+            best_e = i + 1
+            best_seg = seg
+        else:
+            # 同样长度时优先直线（更稳、更少弧）。
+            best_e, best_seg = max(candidates, key=lambda t: (t[0], t[1]["kind"] == "line"))
+        if best_e <= i:
+            return None
+        segs.append(best_seg)
+        i = best_e
+    if len(segs) < 2:
+        return None
+    for k, seg in enumerate(segs):
+        nxt = segs[(k + 1) % len(segs)]
+        if math.dist(seg["p1"], nxt["p0"]) > 1e-6:
+            return None
+    maxdev = max(seg.pop("_dev") for seg in segs)
+    return segs, maxdev
+
+
+def _segments_to_points(segs, step_um=ARC_RECON_STEP_UM):
+    """由直线 + 圆弧段重建细折线（不重复首点），用于面积/偏差门禁。"""
+    pts = []
+    for seg in segs:
+        if seg["kind"] == "line":
+            pts.append((seg["p0"][0], seg["p0"][1]))
+            continue
+        c, r = seg["c"], seg["r"]
+        a0, a1 = seg["a0"], seg["a1"]
+        d = _sweep(a0, a1, seg["ccw"])
+        n = max(2, int(math.ceil(abs(d) * r / max(step_um, 1e-9))))
+        for k in range(n):
+            a = a0 + d * k / n
+            pts.append((c[0] + r * math.cos(a), c[1] + r * math.sin(a)))
+    out = []
+    for p in pts:
+        if not out or math.dist(p, out[-1]) > 1e-9:
+            out.append(p)
+    if len(out) > 1 and math.dist(out[0], out[-1]) <= 1e-9:
+        out.pop()
+    return out
+
+
+def _arc_ring_passes(body, segs, maxdev):
+    if maxdev > ARC_GATE_DEV_UM:
+        return False
+    if len(segs) * ARC_MIN_REDUCTION > len(body):
+        return False
+    orig = Polygon(body)
+    recon = Polygon(_segments_to_points(segs))
+    if not orig.is_valid or not recon.is_valid or orig.area <= 0:
+        return False
+    area_rel = abs(recon.area - orig.area) / orig.area
+    sym_rel = orig.symmetric_difference(recon).area / orig.area
+    if area_rel > ARC_GATE_AREA_REL or sym_rel > ARC_GATE_AREA_REL:
+        return False
+    return orig.hausdorff_distance(recon) <= ARC_GATE_HAUS_UM
+
+
+def _hygienic_metal_ring(ring):
+    """与渲染端同一份卫生算法处理金属环；失败返回 None（该环不拟合）。"""
+    try:
+        return _hygienic_rings([ring], float(spec.HYGIENE_COLLAPSE_UM),
+                               float(spec.HYGIENE_KEEP_EDGE_UM))[0]
+    except ValueError:
+        return None
+
+
+def _fit_ring_arcs(ring):
+    """整环弧拟合（在卫生后的点列上）；任一段或门禁失败返回 None。"""
+    body = _ring_body(ring)
+    fitted = _fit_ring_segments(body)
+    if not fitted:
+        return None
+    segs, maxdev = fitted
+    # 渲染端靠 close_surface 补最后一段直线；至少留一条直线才能安全收口。
+    if not any(seg["kind"] == "line" for seg in segs):
+        return None
+    if not _arc_ring_passes(body, segs, maxdev):
+        return None
+    return segs
+
+
 def _row_comp(design, row):
     return design._components.get(int(row["component"]))
 
@@ -330,12 +626,29 @@ def _polygon_instance(design, name: str, kind: str, already_radiused) -> dict:
     contours = []
     table = comp.qgeometry_table("poly")
     for _, row in table.iterrows():
+        is_metal = not bool(row["subtract"])
         local_rings = []
         for ringinfo in _rings_um(row.geometry):
-            local_rings.append({
+            lr = {
                 "exterior": _world_to_local_ring(ringinfo["exterior"], ox, oy, ang),
                 "holes": [_world_to_local_ring(h, ox, oy, ang) for h in ringinfo["holes"]],
-            })
+            }
+            if is_metal:
+                # 只给金属轮廓写弧段；负片与合并负片走原路径。
+                # 在卫生后的点列上拟合，渲染端实际建的就是这份几何。
+                ext_clean = _hygienic_metal_ring(lr["exterior"])
+                ext_arcs = _fit_ring_arcs(ext_clean) if ext_clean else None
+                if ext_arcs:
+                    lr["arc_segments"] = ext_arcs
+                if lr["holes"]:
+                    hole_arcs = []
+                    for h in lr["holes"]:
+                        hclean = _hygienic_metal_ring(h)
+                        hole_arcs.append(_fit_ring_arcs(hclean) if hclean else None)
+                    if any(hole_arcs):
+                        # 与 holes 逐项对齐；没有弧的孔为 None，渲染端回落点列。
+                        lr["hole_arc_segments"] = hole_arcs
+            local_rings.append(lr)
         contours.append({
             "row": str(row["name"]),
             "subtract": bool(row["subtract"]),

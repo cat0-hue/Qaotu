@@ -52,6 +52,7 @@ class _Modeler:
         self.deleted: list[str] = []
         self.oeditor = _OEditor(self)
         self.hole_error = False
+        self.polyline_calls: list[dict] = []
 
     def _add(self, name):
         obj = _Obj(name)
@@ -66,8 +67,14 @@ class _Modeler:
         obj.material_name = material
         return obj
 
-    def create_polyline(self, pts, close_surface=False, cover_surface=False, name=None):
-        return self._add(name)
+    def create_polyline(self, pts, close_surface=False, cover_surface=False,
+                        name=None, segment_type=None):
+        kinds = list(segment_type) if segment_type else None
+        self.polyline_calls.append({"name": name, "segment_type": kinds,
+                                    "n_pts": len(pts)})
+        obj = self._add(name)
+        obj.segment_type = kinds
+        return obj
 
     def __getitem__(self, name):
         return self.objs[name]
@@ -125,6 +132,17 @@ class _LiarModeler(_Modeler):
 
     def duplicate_along_line(self, names, vector, clones=0, duplicate_assignment=True):
         return ["AB_phantom"]
+
+
+class _ArcFailModeler(_Modeler):
+    """一看到 segment_type 就抛错：模拟 AEDT 拒绝三点弧组合。"""
+
+    def create_polyline(self, pts, close_surface=False, cover_surface=False,
+                        name=None, segment_type=None):
+        if segment_type:
+            raise RuntimeError("injected arc failure")
+        return super().create_polyline(pts, close_surface=close_surface,
+                                       cover_surface=cover_surface, name=name)
 
 
 # ---------------- 桥墩材料：创建时一次赋值 + 一次回读 ----------------
@@ -283,6 +301,21 @@ def _square(x0=0.0, y0=0.0, s=1.0):
     return [(x0, y0), (x0 + s, y0), (x0 + s, y0 + s), (x0, y0 + s)]
 
 
+def _line_arc_loop():
+    """三条直线 + 半圆组成的闭合环：首末段都是直线，可安全 close_surface。"""
+    import math
+    pts = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+    segs = [
+        {"kind": "line", "p0": [0.0, 0.0], "p1": [10.0, 0.0]},
+        {"kind": "line", "p0": [10.0, 0.0], "p1": [10.0, 10.0]},
+        {"kind": "line", "p0": [10.0, 10.0], "p1": [0.0, 10.0]},
+        {"kind": "arc", "p0": [0.0, 10.0], "p1": [0.0, 0.0],
+         "a0": math.pi / 2, "a1": 3 * math.pi / 2, "ccw": True,
+         "c": [0.0, 5.0], "r": 5.0},
+    ]
+    return pts, segs
+
+
 def _bridge(xc, name):
     return {"a": 10.0, "b": 4.0, "c": 2.0, "d": 6.0, "h": 5.0,
             "xc": xc, "yc": 0.0, "s": 8.0, "segment": "bus_pf",
@@ -339,6 +372,53 @@ def test_add_sheet_drops_the_sheet_when_a_hole_ring_is_degenerate():
     made = BH.add_sheet(m, "s", [_square(), [(0.2, 0.2), (0.3, 0.3)]], 0.0)
     assert made is None
     assert "s" not in m.objs
+
+
+# ---------------- 3b) 金属环：原生弧 / 回退 ----------------
+
+def test_add_sheet_uses_native_arcs_for_arc_ring():
+    """带 arc_segments 的环走 create_polyline(segment_type=Arc...)。"""
+    m = _Modeler()
+    pts, segs = _line_arc_loop()
+    made = BH.add_sheet(m, "s", [{"points": pts, "arc_segments": segs}], 0.0)
+    assert made == "s"
+    assert m.objs["s"].segment_type.count("Arc") == 1, m.objs["s"].segment_type
+    assert m.polyline_calls[-1]["segment_type"].count("Arc") == 1
+    assert m.deleted == []
+
+
+def test_add_sheet_falls_back_to_polyline_when_arc_build_fails():
+    """AEDT 拒绝弧组合：删半成品、回退点列建面，sheet 仍存在。"""
+    m = _ArcFailModeler()
+    pts, segs = _line_arc_loop()
+    made = BH.add_sheet(m, "s", [{"points": pts, "arc_segments": segs}], 0.0)
+    assert made == "s"
+    assert m.objs["s"].segment_type is None
+    assert any(c["segment_type"] is None for c in m.polyline_calls)
+    assert set(m.objs) == {"s"}
+
+
+def test_add_sheet_without_arcs_is_unchanged():
+    """无弧环仍走原来的点列路径，不产生 segment_type。"""
+    m = _Modeler()
+    made = BH.add_sheet(m, "s", [_square()], 0.0)
+    assert made == "s"
+    assert m.objs["s"].segment_type is None
+    assert len(m.polyline_calls) == 1
+
+
+def test_add_sheet_arc_rings_keep_object_count():
+    """外环带弧、孔不带弧：对象数与纯点列路径一致（外环 + 孔）。"""
+    pts, segs = _line_arc_loop()
+    plain = _Modeler()
+    BH.add_sheet(plain, "s", [pts, _square(-0.5, -0.5, 0.2)], 0.0)
+    arced = _Modeler()
+    BH.add_sheet(arced, "s", [{"points": pts, "arc_segments": segs},
+                              _square(-0.5, -0.5, 0.2)], 0.0)
+    assert set(arced.objs) == set(plain.objs) == {"s", "s_h0"}
+    assert len(arced.polyline_calls) == len(plain.polyline_calls) == 2
+    assert arced.polyline_calls[0]["segment_type"].count("Arc") == 1
+    assert arced.polyline_calls[1]["segment_type"] is None
 
 
 # ---------------- 4) 桥复制与自检 ----------------

@@ -251,8 +251,24 @@ def test_merged_etch_absent_when_disabled():
     assert (use, merged, drop) == (False, [], set())
 
 
+def _strip_arc_hints(instances):
+    """去掉渲染提示 arc_segments / hole_arc_segments，只留物理语义字段。
+
+    弧段由同一份 exterior/holes 点列拟合而来，加它是导出端的渲染优化，
+    不改任何点、段、连接、倒角或桥；语义哈希比较时剔除。
+    """
+    out = copy.deepcopy(instances or [])
+    for inst in out:
+        for row in inst.get("local_contours") or []:
+            for lr in row.get("local_rings") or []:
+                if isinstance(lr, dict):
+                    lr.pop("arc_segments", None)
+                    lr.pop("hole_arc_segments", None)
+    return out
+
+
 def test_semantic_goldens_unchanged_if_present():
-    """P0 黄金存在时：除 merged_etches 外的语义哈希必须不变。"""
+    """P0 黄金存在时：除 merged_etches 与弧提示外的语义哈希必须不变。"""
     if not GOLDENS.exists():
         return
     for name in ("u10", "sample", "swapped"):
@@ -265,11 +281,12 @@ def test_semantic_goldens_unchanged_if_present():
             "format", "version", "meta", "units", "variables", "instances",
             "segments", "connections", "splice", "bridges", "ports", "chips",
             "hygiene", "derived")}
+        keep["instances"] = _strip_arc_hints(keep["instances"])
         h = hashlib.sha256(json.dumps(keep, ensure_ascii=False, sort_keys=True,
                                       separators=(",", ":"), default=str)
                            .encode("utf-8")).hexdigest()
         assert h == before["hashes"]["semantic_sha256"], (
-            f"{name} 语义哈希变了；除 merged_etches 外的网表内容不应变化")
+            f"{name} 语义哈希变了；除 merged_etches 与弧提示外的网表内容不应变化")
 
 
 if __name__ == "__main__":

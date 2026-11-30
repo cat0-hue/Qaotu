@@ -697,15 +697,35 @@ def connect(cfg: dict):
     return hfss
 
 
+def _ring_points_and_arcs(ring):
+    """ring 可以是点列（回退），也可以是带弧的 dict：{'points', 'arc_segments'}。"""
+    if isinstance(ring, dict):
+        points = ring.get("points") or ring.get("exterior") or []
+        arcs = ring.get("arc_segments")
+        return points, arcs
+    return ring, None
+
+
 def add_sheet(modeler, name: str, rings: list, z_um: float):
-    """一次创建外环和全部内孔，再执行一次批量 subtract。"""
-    if not rings or len(rings[0]) < 4:
+    """一次创建外环和全部内孔，再执行一次批量 subtract。
+
+    每个 ring 可以是点列，也可以是 ``{"points": [...], "arc_segments": [...]}``。
+    带弧的环优先用原生直线/圆弧建面；建弧失败或无弧时回退点列，几何不变。
+    同一张 sheet 的外环和孔可以各自有/没有弧。
+    """
+    norm = [_ring_points_and_arcs(r) for r in rings]
+    if not norm or len(norm[0][0]) < 3:
         print(f"[warn] invalid outer ring: {name}")
         return None
 
-    def _make_ring(ring, obj_name):
+    def _make_ring(points, arcs, obj_name):
+        if arcs:
+            made = _create_arc_ring(modeler, obj_name, arcs, z_um)
+            if made is not None:
+                return made
+            print(f"[arc] {obj_name}: 弧段建面失败，回退折线")
         # _dedupe 收的是"一组环"，这里只有单个环，包一层再取回（否则把点当环，报 float 不可下标）
-        clean = _dedupe([ring])[0]
+        clean = _dedupe([points])[0]
         if len(clean) < 3:
             print(f"[warn] degenerate ring: {obj_name}")
             return None
@@ -713,7 +733,7 @@ def add_sheet(modeler, name: str, rings: list, z_um: float):
         return modeler.create_polyline(
             pts, close_surface=True, cover_surface=True, name=obj_name)
 
-    outer = _make_ring(rings[0][:-1] if rings[0][0] == rings[0][-1] else rings[0], name)
+    outer = _make_ring(norm[0][0], norm[0][1], name)
     if not outer:
         print(f"[warn] sheet NOT created: {name}")
         return None
@@ -721,9 +741,8 @@ def add_sheet(modeler, name: str, rings: list, z_um: float):
 
     # 内孔集中创建，最后只调用一次布尔减法，避免每个孔都触发一次 AEDT 操作。
     holes = []
-    for i, ring in enumerate(rings[1:]):
-        ring_pts = ring[:-1] if ring and ring[0] == ring[-1] else ring
-        hobj = _make_ring(ring_pts, f"{name}_h{i}")
+    for i, (ring_pts, ring_arcs) in enumerate(norm[1:]):
+        hobj = _make_ring(ring_pts, ring_arcs, f"{name}_h{i}")
         if not hobj:
             # 少一个孔就是错几何：整张面不要，也不留未赋 PEC 的孤儿孔。
             print(f"[warn] hole {i} failed: {name} -> sheet dropped")
@@ -777,6 +796,100 @@ def _arc_mid(s):
     a = a0 + 0.5 * d
     return [s["c"][0] + s["r"] * math.cos(a), s["c"][1] + s["r"] * math.sin(a)], d
 
+
+def _segments_pts(segs, z_um):
+    """段列表（``kind`` 或 ``type``）→ (pts, kinds)，供 create_polyline 使用。
+
+    依据 PyAEDT create_polyline：segment_type 逐段；"Arc" 消耗 3 个点
+    （起点/中点/终点），其余段消耗 2 个点。close_surface=True 自动闭合，
+    不重复首点。列表尽量以直线开头（AEDT 对首段是 Arc 不稳定）。
+    """
+    segs = list(segs)
+
+    def _kind(sg):
+        return sg.get("kind") or sg.get("type")
+
+    if segs and _kind(segs[0]) != "line" and any(_kind(sg) == "line" for sg in segs):
+        k = next(i for i, sg in enumerate(segs) if _kind(sg) == "line")
+        segs = segs[k:] + segs[:k]
+    pts, kinds = [], []
+    for k, sg in enumerate(segs):
+        if _kind(sg) == "line":
+            if k == 0:
+                pts.append([sg["p0"][0], sg["p0"][1], z_um])
+            pts.append([sg["p1"][0], sg["p1"][1], z_um])
+            kinds.append("Line")
+        else:
+            mid, _sweep = _arc_mid(sg)
+            start = [sg["c"][0] + sg["r"] * math.cos(sg["a0"]),
+                     sg["c"][1] + sg["r"] * math.sin(sg["a0"])]
+            end = [sg["c"][0] + sg["r"] * math.cos(sg["a1"]),
+                   sg["c"][1] + sg["r"] * math.sin(sg["a1"])]
+            if k == 0:
+                pts.append([start[0], start[1], z_um])
+            pts.append([mid[0], mid[1], z_um])
+            pts.append([end[0], end[1], z_um])
+            kinds.append("Arc")
+    # 收口：最后一段终点回到起点时整段丢掉（弧段占 2 个点，不能只 pop 一个）。
+    if len(pts) > 1 and abs(pts[-1][0] - pts[0][0]) < 1e-6 \
+            and abs(pts[-1][1] - pts[0][1]) < 1e-6:
+        last = kinds.pop()
+        if last == "Arc":
+            pts.pop()
+            pts.pop()
+        else:
+            pts.pop()
+    return pts, kinds
+
+
+def _ensure_line_ends(segs):
+    """把段列表旋转/切分成「首段、末段都是直线」，供 close_surface 收口。
+
+    ``_segments_pts`` 依赖 close_surface 补上最后一段直线；若末段是弧，
+    收口会变成弦，几何改变。没有相邻直线时，把一条直线在中点切成两段
+    （几何完全一致），让两半分别作首末段。没有任何直线时返回 None（回退折线）。
+    """
+    segs = list(segs)
+
+    def _kind(sg):
+        return sg.get("kind") or sg.get("type")
+
+    kinds = [_kind(sg) for sg in segs]
+    n = len(segs)
+    if not any(k == "line" for k in kinds):
+        return None
+    for i in range(n):
+        if kinds[i] == "line" and kinds[(i - 1) % n] == "line":
+            return segs[i:] + segs[:i]
+    li = next(i for i, k in enumerate(kinds) if k == "line")
+    s = segs[li]
+    mid = [(s["p0"][0] + s["p1"][0]) / 2.0,
+           (s["p0"][1] + s["p1"][1]) / 2.0]
+    a = {"kind": "line", "p0": list(s["p0"]), "p1": mid}
+    b = {"kind": "line", "p0": mid, "p1": list(s["p1"])}
+    new = segs[:li] + [a, b] + segs[li + 1:]
+    k = li + 1
+    return new[k:] + new[:k]
+
+
+def _create_arc_ring(modeler, name, segs, z_um):
+    """用原生直线/圆弧建一个闭合环；失败删半成品并返回 None（由调用方回退）。"""
+    ordered = _ensure_line_ends(segs)
+    if ordered is None:
+        print(f"[arc] {name}: 段列表没有直线，无法安全收口，回退折线")
+        return None
+    pts, kinds = _segments_pts(ordered, z_um)
+    try:
+        return modeler.create_polyline(pts, segment_type=kinds, cover_surface=True,
+                                       close_surface=True, name=name)
+    except Exception as exc:                            # noqa: BLE001
+        print(f"[arc] {name}: create_polyline 失败 ({type(exc).__name__})")
+        try:
+            if name in list(modeler.object_names):
+                modeler.delete([name])
+        except Exception:                               # noqa: BLE001
+            pass
+        return None
 
 
 
@@ -1206,41 +1319,7 @@ def add_polyline_segments(modeler, obj):
       segment_type 是逐段列表；"Arc" 段消耗 3 个点（起点/中点/终点），
       其余段消耗 2 个点；close_surface=True 自动闭合，**不要重复首点**。
     """
-    segs = list(obj["segments"])
-    # 循环旋转，让列表以"直线"开头：pyaedt/AEDT 对"首段是 Arc"的处理不稳定，
-    # Q_pad_u0_unit 正是以弧开头，实测弧段没生效（退回折线）。
-    if segs and segs[0]["type"] != "line" and any(sg["type"] == "line" for sg in segs):
-        _k = next(i for i, sg in enumerate(segs) if sg["type"] == "line")
-        segs = segs[_k:] + segs[:_k]
-    z = obj["z_um"]
-    pts = []
-    kinds = []
-    for k, sg in enumerate(segs):
-        if sg["type"] == "line":
-            if k == 0:
-                pts.append([sg["p0"][0], sg["p0"][1], z])
-            pts.append([sg["p1"][0], sg["p1"][1], z])
-            kinds.append("Line")
-        else:
-            mid, _sweep = _arc_mid(sg)
-            start_p = [sg["c"][0] + sg["r"] * math.cos(sg["a0"]),
-                       sg["c"][1] + sg["r"] * math.sin(sg["a0"])]
-            end_p = [sg["c"][0] + sg["r"] * math.cos(sg["a1"]),
-                     sg["c"][1] + sg["r"] * math.sin(sg["a1"])]
-            if k == 0:
-                pts.append([start_p[0], start_p[1], z])
-            pts.append([mid[0], mid[1], z])
-            pts.append([end_p[0], end_p[1], z])
-            kinds.append("Arc")
-    # 收口：若最后一段的终点回到起点，整段丢掉（不能只 pop 一个点：
-    # 弧段占 2 个点，只删 1 个会让该弧只剩 2 点而失效，AEDT 就退回折线）。
-    if len(pts) > 1 and abs(pts[-1][0] - pts[0][0]) < 1e-6 and abs(pts[-1][1] - pts[0][1]) < 1e-6:
-        last = kinds.pop()
-        if last == "Arc":
-            pts.pop()
-            pts.pop()
-        else:
-            pts.pop()
+    pts, kinds = _segments_pts(obj["segments"], obj["z_um"])
     try:
         made = modeler.create_polyline(pts, segment_type=kinds, cover_surface=True,
                                        close_surface=True, name=obj["name"])
@@ -2594,6 +2673,24 @@ def contour_rings(row: dict, hygiene: dict | None = None, inst_name: str | None 
     return out
 
 
+def _attach_ring_arcs(rings, local_ring):
+    """把网表 ring 的 arc_segments 挂到卫生后的点列上，交给 add_sheet。
+
+    返回的每个 ring 仍是点列（无弧）或 ``{"points": 点列, "arc_segments": 段}``。
+    弧段缺失时保持点列，渲染端行为不变。
+    """
+    if not isinstance(local_ring, dict):
+        return rings
+    out = list(rings)
+    ext = local_ring.get("arc_segments")
+    if ext and out:
+        out[0] = {"points": out[0], "arc_segments": ext}
+    for hi, hole_arcs in enumerate(local_ring.get("hole_arc_segments") or []):
+        if hole_arcs and hi + 1 < len(out):
+            out[hi + 1] = {"points": out[hi + 1], "arc_segments": hole_arcs}
+    return out
+
+
 NEEDLE_MAX_DEG = 5.0
 
 
@@ -2674,11 +2771,14 @@ def construct_sheets(netlist: dict):
                                segments=resonator_segments(inst, True)))
         elif inst.get("local_contours"):
             for row in inst["local_contours"]:
+                local_rings = row.get("local_rings") or []
                 for k, rings in enumerate(contour_rings(row, hyg, name)):
                     suffix = "" if k == 0 else f"_{k}"
+                    lr = local_rings[k] if k < len(local_rings) else {}
                     sheets.append(dict(base, name=f"{row['row']}_{name}{suffix}",
                                        member=f"{name}.{row['row']}",
-                                       subtract=bool(row.get("subtract")), rings=rings))
+                                       subtract=bool(row.get("subtract")),
+                                       rings=_attach_ring_arcs(rings, lr)))
         else:
             raise ValueError(f"instance {name}: kind={kind} 无构造器，也没有 local_contours")
     for sh in sheets:
@@ -2760,8 +2860,12 @@ def sheet_global_rings(sheet: dict, sagitta_um: float = NETLIST_ARC_SAGITTA_UM):
     ang, ox, oy = sheet["frame"]
     if sheet.get("segments"):
         return [transform_points(segments_to_ring(sheet["segments"], sagitta_um), ang, ox, oy)]
-    return [transform_points([tuple(p) for p in (r[:-1] if r[0] == r[-1] else r)], ang, ox, oy)
-            for r in sheet["rings"]]
+    out = []
+    for ring in sheet["rings"]:
+        pts, _arcs = _ring_points_and_arcs(ring)
+        body = pts[:-1] if pts and pts[0] == pts[-1] else pts
+        out.append(transform_points([tuple(p) for p in body], ang, ox, oy))
+    return out
 
 
 # ---------------- 特征类倒角目标（由参数算，不读烤熟坐标） ----------------
@@ -3257,11 +3361,16 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                     continue
                 etches.setdefault(sh["chip"], []).append(made)
         _PART_CS = "Global"
+        n_arc_sheets = sum(
+            1 for s in sheets
+            if any(isinstance(r, dict) and r.get("arc_segments")
+                   for r in (s.get("rings") or [])))
         _perf_record(timings, "construct", time.perf_counter() - t,
                      sheets=len(sheets) + len(merged_sheets),
-                     replicas=replicated)
+                     replicas=replicated, arcs=n_arc_sheets)
         print(f"[render] 构造 {len(sheets) + len(merged_sheets)} 张"
-              f"（合并负片 {len(merged_sheets)}，复制 {replicated} 张），"
+              f"（合并负片 {len(merged_sheets)}，复制 {replicated} 张，"
+              f"弧面 {n_arc_sheets} 张），"
               f"用时 {time.perf_counter() - t0:.1f}s", flush=True)
         # ---- 3) 减负片：地 − (负片 ∪ 金属)，再删负片 ----
         t_sub = t_clean = 0.0
