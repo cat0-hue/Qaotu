@@ -1,5 +1,18 @@
 # 变更说明
 
+## 2026-11-30 TransmonStar 换组件门禁
+
+- 新增 `assemble.build_transmon_swap()`：在 u10 上把 `u0_unit` 换成上游
+  `TransmonStar`（同名、同位置/朝向、chip=Q_chip），并放一个不同名的
+  `u0_star` 记录现状。
+- 新增 `export_ir.export_transmon_swap_netlist()` 与对应 arch_hooks 入口。
+- 新增 `tests/test_swap_qubit.py`（6 项）：合同、渲染计划、离线构造、最小间隙
+  3.96 µm、星形替换、replica/unite/合并负片/fillet 的特殊路径；并显式钉住
+  “不同名组件被静默忽略”的枚举缺口。
+- 不改 `out/` 交付网表与哈希；星形 JJ 在 junction 表，导出端只读 poly，
+  属已知建模缺口。
+
+
 ## 2026-11-30 P2 bare-out 收尾
 
 - 新增 `tests/test_bare_out.py`：把 `build_hfss.py`/`check_model.py`/`panel.py`

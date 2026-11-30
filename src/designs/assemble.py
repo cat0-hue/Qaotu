@@ -515,3 +515,29 @@ def build_swapped() -> DesignFlipChip:
 
     fit_chips(design)
     return design
+
+
+def build_transmon_swap() -> DesignFlipChip:
+    """换比特结构：``u0_unit`` 换成上游 ``TransmonStar``（同名、同摆放）。
+
+    同时放一个不同名的 ``u0_star``：现有导出端按 ``u{i}_unit`` 等名字枚举，
+    它会被静默忽略。这个夹具用来钉住“组件类可以换、名字枚举还是硬编码”的现状。
+    """
+    from qiskit_metal.qlibrary.qubits.transmon_star import TransmonStar
+
+    design = build_u10()
+    old = design.components["u0_unit"]
+    placement = dict(pos_x=old.options.pos_x,
+                     pos_y=old.options.pos_y,
+                     orientation=old.options.orientation,
+                     chip=old.options.chip)
+    design.delete_component("u0_unit", force=True)
+    star_opts = dict(placement, num_points=4, arm_width="20um",
+                     arm_length="120um", arm_gap="20um")
+    TransmonStar(design, "u0_unit", options=star_opts)
+    # 同名换类：导出端仍然认识；不同名的那份用于记录枚举缺口。
+    TransmonStar(design, "u0_star", options=dict(star_opts))
+    print("[swap] u0_unit → TransmonStar（同名）；另加 u0_star 记录枚举缺口")
+
+    fit_chips(design)
+    return design

@@ -1424,6 +1424,15 @@ def export_swapped_netlist(**kwargs):
     return export_netlist(build_swapped(), **kwargs)
 
 
+def export_transmon_swap_netlist(**kwargs):
+    from Qaotu.src.exporters import export_ir
+    fn = getattr(export_ir, "export_transmon_swap_netlist", None)
+    if callable(fn):
+        return fn(**_no_write(fn, kwargs))
+    from Qaotu.src.designs.assemble import build_transmon_swap
+    return export_netlist(build_transmon_swap(), **kwargs)
+
+
 def same_callable(a, b) -> bool:
     if a is b:
         return True

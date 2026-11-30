@@ -131,6 +131,17 @@ def export_swapped_netlist(design=None, *, write: bool = False, **kwargs) -> dic
     return data
 
 
+def export_transmon_swap_netlist(design=None, *, write: bool = False,
+                                 **kwargs) -> dict:
+    """换比特结构：assemble.build_transmon_swap() → 同一份 export_netlist。"""
+    from ..designs.assemble import build_transmon_swap
+    data = export_netlist(design if design is not None
+                          else build_transmon_swap(), **kwargs)
+    if write:
+        _write_json(data, HANDOFF_DIR / "transmon_swap_netlist.json")
+    return data
+
+
 def minimum_clearance_um(netlist: dict, stage: str = "after_hygiene") -> float:
     """从网表几何算最小间隙（µm）。实现见 toolbox_metal/clearance.py。"""
     from ..toolbox_metal.clearance import minimum_clearance_um as _mc

@@ -47,6 +47,7 @@ SLOW = [
     "test_u10_replica",
     "test_sample_one_cavity",
     "test_swap_components",
+    "test_swap_qubit",
 ]
 
 
