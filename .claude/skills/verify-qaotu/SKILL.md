@@ -74,19 +74,10 @@ calls=3 done=17`、桥 158/158。完整 10 单元、74 倒角、571 桥仍按下
 .venv\Scripts\python.exe projects\Qaotu\src\tests\run_all.py --quick
 ```
 
-逐个跑：
+套件清单只在 `run_all.py` 的 `QUICK` / `SLOW` 里维护，这里不再复制。单跑一个用：
 
 ```bat
-.venv\Scripts\python.exe src\tests\test_netlist_contract.py
-.venv\Scripts\python.exe src\tests\test_export_no_modeling.py
-.venv\Scripts\python.exe src\tests\test_render_plan.py
-.venv\Scripts\python.exe src\tests\test_patches_replaced.py
-.venv\Scripts\python.exe src\tests\test_source_butt_join.py
-.venv\Scripts\python.exe src\tests\test_regressions.py
-.venv\Scripts\python.exe src\tests\test_merged_etch.py
-.venv\Scripts\python.exe src\tests\test_build_guards.py
-.venv\Scripts\python.exe src\tests\test_render_batching.py
-.venv\Scripts\python.exe src\tests\test_replica_groups.py
+.venv\Scripts\python.exe projects\Qaotu\src\tests\run_all.py --only test_merged_etch
 ```
 
 导出结果按源码内容指纹缓存在 `src/out/_verify/tests_cache/`：改 `spec.py`、
