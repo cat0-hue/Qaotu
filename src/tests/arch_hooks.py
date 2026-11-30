@@ -1271,6 +1271,12 @@ def out_netlist_changes(before: dict, after: dict) -> list[str]:
 
 
 def run_as_script(namespace: dict, title: str | None = None):
+    # 失败信息里常有 µ 等 GBK 编不出的字符；脚本模式也要能打印出来。
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:                               # noqa: BLE001
+            pass
     tests = [
         v for k, v in namespace.items()
         if k.startswith("test_") and callable(v)
