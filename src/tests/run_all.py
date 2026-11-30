@@ -37,6 +37,7 @@ QUICK = [
     "test_build_guards",
     "test_render_batching",
     "test_replica_groups",
+    "test_source_guards",
 ]
 SLOW = [
     "test_step2_gaps",
