@@ -24,6 +24,7 @@ from ..toolbox_metal import bridges as BR
 from ..toolbox_metal import cpw
 from .contribution import (
     SEGMENT_KINDS,
+    instance_features,
     pf_contribution,
     polygon_contribution,
     resonator_contribution,
@@ -1293,6 +1294,20 @@ def _default_design():
     )
 
 
+def _features(instances: list[dict], splice: dict) -> list[dict]:
+    """顶层 ``features``：按旧渲染端顺序（谐振器 → Cbit → PF）汇总，只留已声明类。"""
+    classes = {c.get("class") for c in
+               ((splice.get("fillet") or {}).get("classes")
+                or splice.get("fillet_feature_classes") or [])
+               if isinstance(c, dict) and c.get("class")}
+    out: list[dict] = []
+    for kind in ("meander_hanger", "cbit", "purcell_filter"):
+        for inst in instances:
+            if inst.get("kind") == kind:
+                out.extend(instance_features(inst, classes))
+    return out
+
+
 def export_netlist(design=None, *, bridges: bool = True,
                    bridge_mode: str | None = None, merge_etches: bool = True,
                    **kwargs) -> dict:
@@ -1361,6 +1376,8 @@ def export_netlist(design=None, *, bridges: bool = True,
         "keep_min_edge_um": spec.HYGIENE_KEEP_EDGE_UM,
         "when": "pre_boolean",
     }
+    splice = _splice(design, n_units, pf, keepouts=keepouts, seed_cs=seed_cs)
+    features = _features(instances, splice)
     replica_groups = _replica_groups(instances)
     data = {
         "format": FORMAT,
@@ -1377,7 +1394,8 @@ def export_netlist(design=None, *, bridges: bool = True,
         "instances": instances,
         "segments": flat_segments,
         "connections": _connections(design, n_units),
-        "splice": _splice(design, n_units, pf, keepouts=keepouts, seed_cs=seed_cs),
+        "splice": splice,
+        "features": features,
         "bridges": bridge_block,
         "ports": _ports(design, pf),
         "chips": _chips(design),
@@ -1456,17 +1474,20 @@ def check_netlist_contract(data: dict) -> list[str]:
         bad.append("缺芯片与派生参数")
     for i in inst:
         bad.extend(_segment_sheets_contract(i))
+    bad.extend(_features_contract(data))
     bad.extend(_merged_etch_contract(data))
     bad.extend(_replica_contract(data))
     return bad
 
 
 def _segment_sheets_contract(inst: dict) -> list[str]:
-    """实例图元配方 ``sheets`` 的基本形态；缺省（旧网表）不校验。"""
+    """实例图元配方 ``sheets`` 的基本形态；构造段实例不得缺省。"""
+    name = inst.get("name") or "?"
     sheets = inst.get("sheets")
     if sheets is None:
+        if inst.get("kind") in SEGMENT_KINDS:
+            return [f"{name}: {inst.get('kind')} 实例缺 sheets（导出端须声明图元配方）"]
         return []
-    name = inst.get("name") or "?"
     if not isinstance(sheets, list) or not sheets:
         return [f"{name}: sheets 须是非空列表"]
     bad: list[str] = []
@@ -1492,6 +1513,47 @@ def _segment_sheets_contract(inst: dict) -> list[str]:
             cpw.check_closed_segments(segs)
         except ValueError as exc:
             bad.append(f"{name}/{sname}: {exc}")
+    return bad
+
+
+def _finite2(xy) -> bool:
+    if not isinstance(xy, (list, tuple)) or len(xy) != 2:
+        return False
+    try:
+        return all(math.isfinite(float(v)) for v in xy)
+    except (TypeError, ValueError):
+        return False
+
+
+def _features_contract(data: dict) -> list[str]:
+    """顶层 ``features``：class 须已声明、xy 两个有限数、chip 非空；缺省视为空。"""
+    feats = data.get("features")
+    splice = data.get("splice") or {}
+    classes = {c.get("class") for c in
+               ((splice.get("fillet") or {}).get("classes")
+                or splice.get("fillet_feature_classes") or [])
+               if isinstance(c, dict)}
+    if classes and not feats:
+        # 声明了倒角特征类却没有目标 = 渲染端会静默少倒角；按合同错误拒绝。
+        return [f"缺少 features（已声明 {len(classes)} 个倒角特征类）"]
+    if feats is None:
+        return []
+    if not isinstance(feats, list):
+        return ["features 须是列表"]
+    bad: list[str] = []
+    for k, f in enumerate(feats):
+        if not isinstance(f, dict):
+            bad.append(f"features[{k}] 不是对象")
+            continue
+        cls = f.get("class")
+        if not cls:
+            bad.append(f"features[{k}] 缺 class")
+        elif cls not in classes:
+            bad.append(f"features[{k}]: class {cls!r} 不在 splice.fillet.classes")
+        if not _finite2(f.get("xy")):
+            bad.append(f"features[{k}]: xy 须是两个有限数值")
+        if not f.get("chip"):
+            bad.append(f"features[{k}] 缺 chip")
     return bad
 
 

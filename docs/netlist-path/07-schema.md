@@ -19,6 +19,7 @@
 | `segments` | list | 所有实例段的展平副本 + 合成 `bus` |
 | `connections` | list | 连接规则 |
 | `splice` | dict | 合并、倒角特征类、禁区、芯片计划 |
+| `features` | list | 倒角目标 `[{class, owner, chip, xy}]`，世界坐标；缺省视为空 |
 | `bridges` | dict | 种子 + 座数 + 尺寸 + 禁区 |
 | `ports` | list | 端口公式 |
 | `chips` | dict | 地平面范围、z、衬底 |
@@ -41,6 +42,7 @@
 | `already_radiused` | 已倒圆特征名列表；`False` 表示无 |
 | `local_contours` | 多边形实例的局部轮廓（含 `row`、`subtract`、`local_rings[{exterior, holes}]`） |
 | `segments` | 段式实例的段列表 |
+| `sheets` | PF / 谐振器的图元配方 `[{name, member, subtract, segments}]`；缺省是合同错误 |
 
 ### `purcell_filter` 额外字段
 
@@ -55,7 +57,7 @@
 
 ### `cbit` 额外字段
 
-`r_pad_um`、`feed_width_um`、`gap_um`（渲染端算 C/D 角要用）、`neck_fillet_um`。
+`r_pad_um`、`feed_width_um`、`gap_um`（导出端据此算 C/D 特征点）、`neck_fillet_um`。
 
 ## 段 `segments[]`
 
@@ -186,8 +188,8 @@
 
 | 渲染函数 | 读的字段 |
 |:--|:--|
-| `construct_sheets` | `instances[].kind/chip/z/pos/orientation`、`segments`、`local_contours`、`hygiene` |
-| `feature_fillet_targets` | `splice.fillet.classes`、PF/谐振器/Cbit 参数 |
+| `construct_sheets` | `instances[].kind/chip/z/pos/orientation`、`sheets`（PF/谐振器）、`local_contours`（多边形）、`hygiene` |
+| `feature_fillet_targets` | 顶层 `features`（class/owner/chip/xy） |
 | `netlist_ports` | `ports[].formula`、`instances` 的 PF 参数、`chips[].z_um` |
 | `netlist_bridge_items` | `bridges.sizes/seeds/pitch_um`、`chips[].z_um` |
 | `unite_steps` | `splice.merge_groups` |

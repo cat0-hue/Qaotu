@@ -31,6 +31,9 @@
 | 14 | `bridges` 必须是字典，含 `seeds` 或 `runs` | `桥必须以种子+座数结构表达` |
 | 15 | 每个端口必须有 `formula` 或 `attach_formula` | `端口 X 缺少公式` |
 | 16 | 必须有 `chips` 或 `derived` | `缺芯片与派生参数` |
+| 17 | `purcell_filter` / `meander_hanger` 实例必须有 `sheets` | `<name>: … 实例缺 sheets` |
+| 18 | `features[].class` 必须在 `splice.fillet.classes` 里 | `class '…' 不在 splice.fillet.classes` |
+| 19 | `features[].xy` 两个有限数、`chip` 非空 | `xy 须是两个有限数值` / `缺 chip` |
 
 ## 渲染合同规则
 
@@ -44,6 +47,8 @@
 | 6 | 顶层/芯片不得有绝对 `fillet_targets` | `absolute fillet_targets ...` |
 | 7 | 端口必须有公式 | `port needs a formula, not only a baked quad` |
 | 8 | `units.length` 为 `um` | `units.length must be um` |
+| 9 | 构造段实例必须有 `sheets` | `<name>: … 实例缺 sheets` |
+| 10 | `features` 形状：class 已声明、xy 有限、chip 非空 | `features[..] ...` |
 
 > 注意：渲染合同不要求 `connections`、`derived`、支节/总线分离；
 > 这些由导出合同保证。别拿渲染合同当导出验收。

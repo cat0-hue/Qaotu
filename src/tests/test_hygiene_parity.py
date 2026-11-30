@@ -5,6 +5,9 @@ bare-`out/` 约束要求渲染器自带一份卫生算法；导出端为弧拟�
 两份实现独立存在，就要有一条测试逐轮廓比对，而不是只靠合并负片的 symdiff
 间接证明。
 
+P4b 起 PF / 谐振器的图元由导出端 ``sheets`` 声明，渲染端逐张照抄、不再按
+kind 重算；本文件同时钉住「只吃 sheets」与「缺 sheets 直接拒绝」。
+
 用法（仓库根目录）::
 
     PYTHONPATH=projects python projects/Qaotu/src/tests/test_hygiene_parity.py
@@ -90,67 +93,49 @@ def _eq(a, b, where: str):
         assert a == b, f"{where}: {a!r} != {b!r}"
 
 
-def _renderer_sheets_for(inst: dict) -> list[dict] | None:
-    """用渲染端 bare-out 副本重算实例应有的图元配方（命名同 construct_sheets）。"""
-    name = inst["name"]
-    if inst.get("kind") == "purcell_filter":
-        out = [
-            {"name": f"bus_{name}", "member": "bus", "subtract": False,
-             "segments": BH.pf_bus_segments(inst, False)},
-            {"name": f"gap_bus_{name}", "member": None, "subtract": True,
-             "segments": BH.pf_bus_segments(inst, True)},
-        ]
-        for seg in inst.get("segments") or []:
-            if seg.get("role") != "stub":
-                continue
-            sid = seg["id"]
-            out.append({"name": f"{sid}_{name}", "member": sid, "subtract": False,
-                        "segments": BH.pf_stub_segments(inst, seg, False)})
-            out.append({"name": f"gap_{sid}_{name}", "member": None, "subtract": True,
-                        "segments": BH.pf_stub_segments(inst, seg, True)})
-        return out
-    if inst.get("kind") == "meander_hanger":
-        obj = inst.get("object_name") or f"trace_{name}"
-        return [
-            {"name": obj, "member": name, "subtract": False,
-             "segments": BH.resonator_segments(inst, False)},
-            {"name": f"cut_{name}", "member": None, "subtract": True,
-             "segments": BH.resonator_segments(inst, True)},
-        ]
-    return None
-
-
-def test_export_sheets_match_renderer_copy():
-    """导出端 cpw.py 与渲染端 build_hfss 副本对同一实例算出逐点相同的段。"""
+def test_construct_sheets_consumes_declared_sheets():
+    """渲染端逐张照抄导出端 ``sheets``：name/member/subtract/segments 原样进模型。"""
     compared = 0
     for name in NAMES:
         data = _netlist(name)
+        out = {s["name"]: s for s in BH.construct_sheets(data)}
         for inst in data.get("instances") or []:
-            exp = _renderer_sheets_for(inst)
-            if exp is None:
-                assert "sheets" not in inst, f"{name}/{inst['name']}: 非构造段实例不应带 sheets"
-                continue
-            got = inst.get("sheets")
-            assert got is not None, f"{name}/{inst['name']}: 缺 sheets 配方"
-            _eq(got, exp, f"{name}/{inst['name']}")
-            compared += 1
-    assert compared >= 30, f"只比对了 {compared} 个构造段实例，样本不对"
+            for sh in inst.get("sheets") or []:
+                got = out[sh["name"]]
+                assert got["inst"] == inst["name"], (name, sh["name"])
+                assert got["subtract"] == bool(sh["subtract"]), (name, sh["name"])
+                assert got["member"] == sh.get("member"), (name, sh["name"])
+                assert got["segments"] == sh["segments"], (name, sh["name"])
+                compared += 1
+    assert compared >= 30, f"只比对了 {compared} 张声明片，样本不对"
 
 
-def test_construct_sheets_same_with_and_without_sheets():
-    """渲染端新路径（读 sheets）与旧 kind 分支输出逐对象一致。"""
+def test_construct_sheets_reads_sheets_not_kind():
+    """改声明片的名字/成员，构造结果随之变化——证明不再按 kind 重算。"""
+    data = _netlist("sample")
+    mutated = copy.deepcopy(data)
+    inst = next(i for i in mutated["instances"] if i.get("sheets"))
+    sh = inst["sheets"][0]
+    new_name = sh["name"] + "_sentinel"
+    sh["name"] = new_name
+    sh["member"] = "sentinel_member"
+    out = {s["name"]: s for s in BH.construct_sheets(mutated)}
+    assert new_name in out, "渲染端没有照抄声明片的名字"
+    assert out[new_name]["member"] == "sentinel_member"
+
+
+def test_construct_sheets_rejects_segment_instance_without_sheets():
+    """PF / 谐振器缺 ``sheets`` 时直接拒绝，不回落旧 kind 分支。"""
     for name in NAMES:
-        full = _netlist(name)
-        bare = _strip_sheets(full)
-        new = BH.construct_sheets(full)
-        old = BH.construct_sheets(bare)
-        assert len(new) == len(old), f"{name}: sheet 数 {len(new)} != {len(old)}"
-        for i, (a, b) in enumerate(zip(new, old)):
-            _eq(a, b, f"{name}:sheet[{i}]")
-        n_metal = sum(1 for s in new if not s["subtract"])
-        n_etch = sum(1 for s in new if s["subtract"])
-        assert n_metal == sum(1 for s in old if not s["subtract"])
-        assert n_etch == sum(1 for s in old if s["subtract"])
+        bare = _strip_sheets(_netlist(name))
+        kinds = {i.get("kind") for i in bare.get("instances") or []}
+        assert kinds & {"purcell_filter", "meander_hanger"}, name
+        try:
+            BH.construct_sheets(bare)
+        except ValueError as exc:
+            assert "sheets" in str(exc), (name, exc)
+        else:
+            raise AssertionError(f"{name}: 缺 sheets 的构造段实例必须被拒")
 
 
 def test_dry_run_plan_unchanged_by_sheets():

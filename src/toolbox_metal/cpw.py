@@ -139,6 +139,18 @@ def transform_segments(segs, ang_deg: float = 0.0, ox: float = 0.0, oy: float = 
     return out
 
 
+def _inst_frame(inst):
+    """实例帧：旋转角（度）+ 平移（µm）。"""
+    return (float(inst.get("orientation_deg", 0.0)),
+            float(inst.get("pos_x_um", 0.0)), float(inst.get("pos_y_um", 0.0)))
+
+
+def transform_points(pts, ang_deg=0.0, ox=0.0, oy=0.0):
+    """局部点列 → 世界点列（绕原点转 ang_deg，再平移）。"""
+    th = math.radians(float(ang_deg))
+    return [_xf_point(p, th, ox, oy) for p in pts]
+
+
 def _rect_segments(x0, y0, x1, y1):
     return [_L((x0, y0), (x1, y0)), _L((x1, y0), (x1, y1)),
             _L((x1, y1), (x0, y1)), _L((x0, y1), (x0, y0))]
@@ -346,3 +358,62 @@ def resonator_segments(res: dict, etch: bool):
         raise NotImplementedError(
             f"{res.get('name')}: 缝上沿 {ymax:.4f} 超过总线金属下沿 {y_top}，需要裁切（未实现）")
     return segs
+
+
+# ---------------- 倒角特征点（世界坐标由贡献层用 transform_points 落） ----------------
+# 动作与历史上 build_hfss.feature_fillet_targets 的按 kind 计算逐点一致；
+# 导出端把结果写进网表顶层 ``features``，渲染端只分组不再重算。
+
+def resonator_feature_points(res: dict, classes=None):
+    """谐振器特征点：短接端 2 点 + 第一转弯 23° 尖角 1 点（实例局部坐标）。
+
+    ``classes`` 给出时只算其中声明的类（与旧渲染端按 ``splice.fillet.classes``
+    过滤一致）；``None`` 表示全部。
+    """
+    _res_check_supported(res)
+    segs = res["segments"]
+    cpl = next(s for s in segs if s.get("role") == "coupling")
+    w, g = float(res["trace_width_um"]), float(res["trace_gap_um"])
+    x0, yc = float(cpl["x0_local_um"]), float(cpl["y_local_um"])
+    out = []
+    if classes is None or "res_shorted_end_ground" in classes:
+        out.append(("res_shorted_end_ground", (x0, yc - w / 2)))
+        out.append(("res_shorted_end_ground", (x0, yc - w / 2 - g)))
+    if classes is None or "tip_23deg" in classes:
+        prims = fillet_polyline(resonator_centerline_points(res),
+                                float(res["fillet_um"]))
+        arc = next((p for p in prims if p["type"] == "arc"), None)
+        if arc is None:
+            raise ValueError(f"{res.get('name')}: 没有第一转弯，tip_23deg 无从定义")
+        rho = (arc["r"] + w / 2 + g if not arc["ccw"]
+               else arc["r"] - (w / 2 + g))
+        y_line = -(float(res["bus_width_um"]) / 2 + float(res["bus_gap_um"]))
+        dy = y_line - arc["c"][1]
+        if abs(dy) >= rho:
+            raise ValueError(f"{res.get('name')}: 第一转弯缝外沿与总线缝下沿不相交")
+        dx = math.sqrt(rho * rho - dy * dy)
+        x1 = float(cpl["x1_local_um"])
+        xs = [arc["c"][0] + dx, arc["c"][0] - dx]
+        xt = min(xs, key=lambda x: abs(x - x1))
+        out.append(("tip_23deg", (xt, y_line)))
+    return out
+
+
+def pf_stub_feature_points(pf: dict, seg: dict, classes=None):
+    """PF 支节特征点：末端 2 点、T 结 A/B 2 点、基部 C/D 2 点（实例局部坐标）。"""
+    q = _stub_params(pf, seg)
+    he = q["ws"] / 2 + q["gs"]
+    sy = q["sy"]
+    out = []
+    if classes is None or "stub_tip_ground" in classes:
+        out.append(("stub_tip_ground", (q["xt"], sy * (q["d"] - he))))
+        out.append(("stub_tip_ground", (q["xt"], sy * (q["d"] + he))))
+    if classes is None or "pf_metal_AB" in classes:
+        y_m = sy * float(pf["w_um"]) / 2
+        for dx in (-q["ws"] / 2, q["ws"] / 2):
+            out.append(("pf_metal_AB", (q["xj"] + dx, y_m)))
+    if classes is None or "stub_base_gap_CD" in classes:
+        y_gap = sy * (float(pf["w_um"]) / 2 + float(pf["gap_bus_um"]))
+        for dx in (-he, he):
+            out.append(("stub_base_gap_CD", (q["xj"] + dx, y_gap)))
+    return out

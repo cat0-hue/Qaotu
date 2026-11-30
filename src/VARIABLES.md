@@ -53,13 +53,13 @@
 | 端口 | `PORT_PINS` | p1、p2 | — | PF 两个端口 |
 | 端口 | 端口阻抗 | 50 | Ω | Eigenmode 下赋 50 Ω 集总 RLC |
 
-### 1.1 网表交付哈希（2026-11-27）
+### 1.1 网表交付哈希（2026-11-30）
 
 | 文件 | 字节 | sha256 |
 |:--|--:|:--|
-| `u10_netlist.json` | 7 288 556 | `3ee415b745d3d0450d70852c11ee94877a374c40d7211d58af3912e4e154c4a3` |
-| `sample_netlist.json` | 744 467 | `06a60275b049c9854a9c1511150c67d67e2b2000a1a4179ec204c57fcbc003a7` |
-| `swapped_netlist.json` | 7 280 107 | `7e6b95e27ef820d7ab48641dae7e44f123bdb43c41a2437801c914d4375f18c0` |
+| `u10_netlist.json` | 7 298 459 | `6a8724c10fa501a1c0d4ec437f780625b4b4f94d5a2f636f8de6b9c422577450` |
+| `sample_netlist.json` | 746 705 | `50c39a2cbd7466f26aa27e9bb155369523c12ee4d01b2dc7433257f5a8b23ec8` |
+| `swapped_netlist.json` | 7 288 438 | `ff0d35b9eb7c30ab66ae24e1fb4f8e54bcd22a9df61c8767b401dee5b58b2c58` |
 
 ## 2. 每单元独立变量
 
@@ -85,22 +85,22 @@
 
 | 项目 | `u10_netlist.json` |
 |:--|--:|
-| 文件大小 (B) | 7,288,556 |
+| 文件大小 (B) | 7,298,459 |
 | 实例数 | 41 |
 | 构造段 | 58 |
 | 桥种子 / 桥座 | 57 / 571 |
 | 构造片（默认合并负片） | 100 = 65 金属 + 20 合并负片 + 15 段原生负片 |
 | 负片总数 | 35（旧原始路径 75；`--raw-etch` 回到 140 张构造片） |
 | unite 步 | 25 |
-| 倒角目标 | 74 |
+| 倒角目标 | 74（顶层 `features`） |
 | 端口 | 2 |
-| SHA256 | `3ee415b745d3d0450d70852c11ee94877a374c40d7211d58af3912e4e154c4a3` |
+| SHA256 | `6a8724c10fa501a1c0d4ec437f780625b4b4f94d5a2f636f8de6b9c422577450` |
 
 ## 4. 建模脚本
 
 | 文件 | 大小 (B) | SHA256 |
 |:--|--:|:--|
-| `build_hfss.py` | 181,596 | `2bb5f8cc95581ca5f9f0350e118b3e8355f0963ba79473f40aff28995f7235cf` |
+| `build_hfss.py` | 168,207 | `7c6ec1eb2ca3171d338958cbcef1cd31274a5d22f70dac1dae17f99f0dd45013` |
 | `check_model.py` | 8,427 | `C296319E32A95C24A691F7ACA8578FD3F3B6F017B63A4B6BEEECBD571449C3B9` |
 
 正式建模参数：

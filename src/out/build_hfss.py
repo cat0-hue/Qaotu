@@ -163,6 +163,8 @@ def exit_code_for(failures) -> int:
 
 # ---------------------------------------------------------------- JSON
 NETLIST_FORMATS = frozenset({"qaotu-netlist", "qsim8-netlist"})
+#: 图元来自导出端 ``sheets`` 的实例 kind；缺 sheets 是合同错误，不回落旧构造分支。
+SEGMENT_INSTANCE_KINDS = frozenset({"purcell_filter", "meander_hanger"})
 
 
 def is_netlist(data: dict) -> bool:
@@ -229,6 +231,7 @@ def check_netlist(data: dict) -> list[str]:
         errs.append("units.length must be um")
     for inst in data.get("instances") or []:
         errs.extend(_segment_sheets_contract(inst))
+    errs.extend(_features_contract(data))
     errs.extend(_replica_contract(data))
     return errs
 
@@ -2317,23 +2320,13 @@ def build_bridges(hfss, data, cfg, failures=None):
 # =====================================================================
 # 步骤 2：干净网表 → 构造式几何（纯 Python，不 import QM / shapely）
 #
-# 每个实例在自己的局部坐标系里由参数 + 中心线 + 线宽/缝宽构造成
-# "直线 + 真圆弧"段列表（与旧 JSON 的 segments 同一格式，
-# 可直接交给 add_polyline_segments 画三点弧）。Cbit / Flip 单元 / moat
-# 用网表里的局部轮廓（local_contours），先做布尔前伪边塌缩。
+# PF / 谐振器的段图元由导出端写进实例 ``sheets``：每张片是"直线 + 真圆弧"
+# 段列表（可直接交给 add_polyline_segments 画三点弧），渲染端逐张照抄，
+# 不再按 kind 重算。Cbit / Flip 单元 / moat 用网表里的局部轮廓
+# （local_contours），先做布尔前伪边塌缩。
 # =====================================================================
 
 NETLIST_ARC_SAGITTA_UM = 0.10      # 圆弧离散（只用于离线核对/间隙），与卫生阈值一致
-
-
-def _L(p0, p1):
-    return {"type": "line", "p0": [float(p0[0]), float(p0[1])],
-            "p1": [float(p1[0]), float(p1[1])]}
-
-
-def _A(c, r, a0, a1, ccw):
-    return {"type": "arc", "c": [float(c[0]), float(c[1])], "r": float(r),
-            "a0": float(a0), "a1": float(a1), "ccw": bool(ccw)}
 
 
 def _arc_sweep(sg) -> float:
@@ -2361,28 +2354,6 @@ def _seg_end(sg):
             sg["c"][1] + sg["r"] * math.sin(sg["a1"]))
 
 
-def _reverse_segments(segs):
-    out = []
-    for sg in reversed(segs):
-        if sg["type"] == "line":
-            out.append(_L(sg["p1"], sg["p0"]))
-        else:
-            out.append(_A(sg["c"], sg["r"], sg["a1"], sg["a0"], not sg["ccw"]))
-    return out
-
-
-def _drop_degenerate(segs, tol=1e-9):
-    out = []
-    for sg in segs:
-        if sg["type"] == "line":
-            if math.dist(sg["p0"], sg["p1"]) <= tol:
-                continue
-        elif abs(_arc_sweep(sg)) * sg["r"] <= tol:
-            continue
-        out.append(sg)
-    return out
-
-
 def check_closed_segments(segs, tol=1e-6):
     """段首尾相接且闭合；不闭合抛错（构造错误不得静默进 AEDT）。"""
     if not segs:
@@ -2396,15 +2367,17 @@ def check_closed_segments(segs, tol=1e-6):
 
 
 def _segment_sheets_contract(inst: dict) -> list[str]:
-    """实例图元配方 ``sheets`` 的基本形态；缺省（旧网表）不校验。
+    """实例图元配方 ``sheets`` 的基本形态；构造段实例不得缺省。
 
     与 exporters/netlist._segment_sheets_contract 同一套规则：name 唯一、
     subtract 是布尔、segments 首尾相接闭合。坏块拒绝进模型。
     """
+    name = inst.get("name") or "?"
     sheets = inst.get("sheets")
     if sheets is None:
+        if inst.get("kind") in SEGMENT_INSTANCE_KINDS:
+            return [f"{name}: {inst.get('kind')} 实例缺 sheets（渲染端不再按 kind 构造）"]
         return []
-    name = inst.get("name") or "?"
     if not isinstance(sheets, list) or not sheets:
         return [f"{name}: sheets 须是非空列表"]
     errs: list[str] = []
@@ -2430,6 +2403,47 @@ def _segment_sheets_contract(inst: dict) -> list[str]:
             check_closed_segments(segs)
         except ValueError as exc:
             errs.append(f"{name}/{sname}: {exc}")
+    return errs
+
+
+def _finite_xy(xy) -> bool:
+    if not isinstance(xy, (list, tuple)) or len(xy) != 2:
+        return False
+    try:
+        return all(math.isfinite(float(v)) for v in xy)
+    except (TypeError, ValueError):
+        return False
+
+
+def _features_contract(data: dict) -> list[str]:
+    """顶层 ``features``：class 须已声明、xy 两个有限数、chip 非空；缺省视为空。"""
+    feats = data.get("features")
+    splice = data.get("splice") or {}
+    classes = {c.get("class") for c in
+               ((splice.get("fillet") or {}).get("classes")
+                or splice.get("fillet_feature_classes") or [])
+               if isinstance(c, dict)}
+    if classes and not feats:
+        # 声明了倒角特征类却没有目标 = 渲染端会静默少倒角；按合同错误拒绝。
+        return [f"缺少 features（已声明 {len(classes)} 个倒角特征类）"]
+    if feats is None:
+        return []
+    if not isinstance(feats, list):
+        return ["features 须是列表"]
+    errs: list[str] = []
+    for k, f in enumerate(feats):
+        if not isinstance(f, dict):
+            errs.append(f"features[{k}] 不是对象")
+            continue
+        cls = f.get("class")
+        if not cls:
+            errs.append(f"features[{k}] 缺 class")
+        elif cls not in classes:
+            errs.append(f"features[{k}]: class {cls!r} 不在 splice.fillet.classes")
+        if not _finite_xy(f.get("xy")):
+            errs.append(f"features[{k}]: xy 须是两个有限数值")
+        if not f.get("chip"):
+            errs.append(f"features[{k}] 缺 chip")
     return errs
 
 
@@ -2464,239 +2478,9 @@ def _xf_point(p, th, ox, oy):
     return (ox + p[0] * c - p[1] * s, oy + p[0] * s + p[1] * c)
 
 
-def transform_segments(segs, ang_deg: float = 0.0, ox: float = 0.0, oy: float = 0.0,
-                       mirror_y: bool = False):
-    """先（可选）关于 x 轴镜像，再绕原点转 ang_deg，再平移 (ox, oy)。"""
-    th = math.radians(float(ang_deg))
-    out = []
-    for sg in segs:
-        if sg["type"] == "line":
-            p0, p1 = list(sg["p0"]), list(sg["p1"])
-            if mirror_y:
-                p0[1], p1[1] = -p0[1], -p1[1]
-            out.append(_L(_xf_point(p0, th, ox, oy), _xf_point(p1, th, ox, oy)))
-        else:
-            c = list(sg["c"])
-            a0, a1, ccw = sg["a0"], sg["a1"], sg["ccw"]
-            if mirror_y:
-                c[1] = -c[1]
-                a0, a1, ccw = -a0, -a1, not ccw
-            out.append(_A(_xf_point(c, th, ox, oy), sg["r"], a0 + th, a1 + th, ccw))
-    return out
-
-
 def transform_points(pts, ang_deg=0.0, ox=0.0, oy=0.0):
     th = math.radians(float(ang_deg))
     return [_xf_point(p, th, ox, oy) for p in pts]
-
-
-def _rect_segments(x0, y0, x1, y1):
-    return [_L((x0, y0), (x1, y0)), _L((x1, y0), (x1, y1)),
-            _L((x1, y1), (x0, y1)), _L((x0, y1), (x0, y0))]
-
-
-# ---------------- Purcell filter：总线 + 支节 ----------------
-
-def pf_bus_segments(pf: dict, etch: bool):
-    lb, le = float(pf["L_bus_um"]), float(pf["L_ext_um"])
-    w, gb = float(pf["w_um"]), float(pf["gap_bus_um"])
-    hx = lb / 2 + le + (gb if etch else 0.0)
-    hy = w / 2 + (gb if etch else 0.0)
-    return _rect_segments(-hx, -hy, hx, hy)
-
-
-def _stub_params(pf: dict, seg: dict):
-    d = float(seg.get("d_um", pf["d_um"]))
-    r = float(seg.get("R_um", pf["R_um"]))
-    ws = float(seg.get("width_um", pf["w_stub_um"]))
-    gs = float(seg.get("gap_um", pf["gap_stub_um"]))
-    L = float(seg["length_um"])
-    xj, side, sy = float(seg["xj_um"]), float(seg["side"]), float(seg["sy"])
-    h = d - r
-    s = L - h - 0.5 * math.pi * r
-    return dict(d=d, r=r, ws=ws, gs=gs, L=L, xj=xj, side=side, sy=sy, h=h, s=s,
-                xt=xj + side * (r + s))
-
-
-def pf_stub_segments(pf: dict, seg: dict, etch: bool):
-    """照 QM ``stub_points``：竖直段 → R 转弯 → 水平段 → 方头（短接，缝不外延）。"""
-    q = _stub_params(pf, seg)
-    hw = q["ws"] / 2 + (q["gs"] if etch else 0.0)
-    y0 = 0.0 if etch else float(pf["w_um"]) / 2        # 金属从总线上沿对接；缝从总线中心起
-    r, h, d, xj, side = q["r"], q["h"], q["d"], q["xj"], q["side"]
-    if r <= hw:
-        raise ValueError(f"{seg.get('id')}: R={r} <= half width {hw}")
-    if q["s"] <= 0:
-        raise ValueError(f"{seg.get('id')}: stub too short (s={q['s']:.3f} µm)")
-    if h < y0 - 1e-9:
-        raise ValueError(f"{seg.get('id')}: d-R={h} below start {y0}")
-    cx = xj + side * r
-    x_in, x_out, xt = xj + side * hw, xj - side * hw, q["xt"]
-    a_in = 0.0 if side < 0 else math.pi
-    ccw_in = side < 0
-    segs = [
-        _L((x_in, y0), (x_in, h)),
-        _A((cx, h), r - hw, a_in, math.pi / 2, ccw_in),
-        _L((cx, d - hw), (xt, d - hw)),
-        _L((xt, d - hw), (xt, d + hw)),
-        _L((xt, d + hw), (cx, d + hw)),
-        _A((cx, h), r + hw, math.pi / 2, a_in, not ccw_in),
-        _L((x_out, h), (x_out, y0)),
-        _L((x_out, y0), (x_in, y0)),
-    ]
-    segs = _drop_degenerate(segs)
-    if q["sy"] < 0:
-        segs = transform_segments(segs, mirror_y=True)
-    return segs
-
-
-# ---------------- MeanderHanger：中心线 → 金属 / 缝 ----------------
-
-def resonator_centerline_points(res: dict):
-    segs = res["segments"]
-    cpl = next(s for s in segs if s.get("role") == "coupling")
-    arms = sorted((s for s in segs if s.get("role") == "arm"),
-                  key=lambda s: int(s.get("index", 0)))
-    pts = [(float(cpl["x0_local_um"]), float(cpl["y_local_um"])),
-           (float(cpl["x1_local_um"]), float(cpl["y_local_um"]))]
-    for a in arms:
-        x0, x1, y = float(a["x0_local_um"]), float(a["x1_local_um"]), float(a["y_local_um"])
-        if abs(pts[-1][0] - x0) > 1e-6:
-            raise ValueError(f"{res.get('name')}: {a['id']} 起点 x={x0} 与上一段终点 "
-                             f"x={pts[-1][0]} 不接")
-        if abs(pts[-1][1] - y) > 1e-9:
-            pts.append((x0, y))
-        pts.append((x1, y))
-    return pts
-
-
-def fillet_polyline(pts, radius_um: float):
-    """中心线折线在每个内部顶点按 R 倒圆 → 线 + 弧（QM 路径的 fillet 语义）。"""
-    R = float(radius_um)
-    n = len(pts)
-    tangent = [0.0] * n
-    turn = [None] * n
-    for i in range(1, n - 1):
-        a, b, c = pts[i - 1], pts[i], pts[i + 1]
-        u1 = ((b[0] - a[0]) / math.dist(a, b), (b[1] - a[1]) / math.dist(a, b))
-        u2 = ((c[0] - b[0]) / math.dist(b, c), (c[1] - b[1]) / math.dist(b, c))
-        cr = u1[0] * u2[1] - u1[1] * u2[0]
-        dt = max(-1.0, min(1.0, u1[0] * u2[0] + u1[1] * u2[1]))
-        th = math.acos(dt)
-        if th < 1e-9:
-            continue
-        tangent[i] = R * math.tan(th / 2)
-        turn[i] = (u1, u2, cr)
-    for i in range(n - 1):
-        L = math.dist(pts[i], pts[i + 1])
-        if tangent[i] + tangent[i + 1] > L + 1e-6:
-            raise ValueError(f"fillet R={R} 不放下：边 {i} 长 {L:.3f} < "
-                             f"{tangent[i] + tangent[i + 1]:.3f}")
-    out = []
-    cur = pts[0]
-    for i in range(1, n):
-        b = pts[i]
-        if i < n - 1 and turn[i] is not None:
-            u1, u2, cr = turn[i]
-            t = tangent[i]
-            t1 = (b[0] - u1[0] * t, b[1] - u1[1] * t)
-            t2 = (b[0] + u2[0] * t, b[1] + u2[1] * t)
-            nl = (-u1[1], u1[0]) if cr > 0 else (u1[1], -u1[0])
-            c = (t1[0] + nl[0] * R, t1[1] + nl[1] * R)
-            if math.dist(cur, t1) > 1e-9:
-                out.append(_L(cur, t1))
-            out.append(_A(c, R, math.atan2(t1[1] - c[1], t1[0] - c[0]),
-                          math.atan2(t2[1] - c[1], t2[0] - c[0]), cr > 0))
-            cur = t2
-        else:
-            if math.dist(cur, b) > 1e-9:
-                out.append(_L(cur, b))
-            cur = b
-    return out
-
-
-def _seg_dir(sg, at_end: bool):
-    if sg["type"] == "line":
-        dx, dy = sg["p1"][0] - sg["p0"][0], sg["p1"][1] - sg["p0"][1]
-        L = math.hypot(dx, dy)
-        return (dx / L, dy / L)
-    a = sg["a1"] if at_end else sg["a0"]
-    sgn = 1.0 if sg["ccw"] else -1.0
-    return (-math.sin(a) * sgn, math.cos(a) * sgn)
-
-
-def offset_path(prims, h: float):
-    """把线+弧路径向左（行进方向左侧）偏 h（h<0 即向右）。"""
-    out = []
-    for sg in prims:
-        if sg["type"] == "line":
-            t = _seg_dir(sg, False)
-            nl = (-t[1] * h, t[0] * h)
-            out.append(_L((sg["p0"][0] + nl[0], sg["p0"][1] + nl[1]),
-                          (sg["p1"][0] + nl[0], sg["p1"][1] + nl[1])))
-        else:
-            r = sg["r"] - h if sg["ccw"] else sg["r"] + h
-            if r <= 1e-9:
-                raise ValueError(f"offset {h} 超过转弯半径 {sg['r']}")
-            out.append(_A(sg["c"], r, sg["a0"], sg["a1"], sg["ccw"]))
-    return out
-
-
-def _res_check_supported(res: dict):
-    if res.get("mirror"):
-        raise NotImplementedError(f"{res.get('name')}: mirror=True 未支持（源层同样不支持）")
-    if str(res.get("termination", "open")).lower() != "open":
-        raise NotImplementedError(f"{res.get('name')}: termination={res.get('termination')} 未支持")
-    if not res.get("ground_short", True):
-        raise NotImplementedError(f"{res.get('name')}: ground_short=False 未支持")
-
-
-def resonator_segments(res: dict, etch: bool):
-    """MeanderHanger 局部几何：金属 = 中心线 ±w/2 平头；
-    缝 = 金属外扩 g 圆角（开路端），短接端在 x0 处平切（只留落在总线缝里的 1/4 圆）。"""
-    _res_check_supported(res)
-    w, g = float(res["trace_width_um"]), float(res["trace_gap_um"])
-    prims = fillet_polyline(resonator_centerline_points(res), float(res["fillet_um"]))
-    S, E = _seg_start(prims[0]), _seg_end(prims[-1])
-    t0, t1 = _seg_dir(prims[0], False), _seg_dir(prims[-1], True)
-    n0, n1 = (-t0[1], t0[0]), (-t1[1], t1[0])
-    hw = w / 2
-
-    def P(o, n, k, t=None, j=0.0):
-        x = o[0] + n[0] * k + (t[0] * j if t else 0.0)
-        y = o[1] + n[1] * k + (t[1] * j if t else 0.0)
-        return (x, y)
-
-    if not etch:
-        left = offset_path(prims, hw)
-        right = _reverse_segments(offset_path(prims, -hw))
-        segs = (left + [_L(P(E, n1, hw), P(E, n1, -hw))]
-                + right + [_L(P(S, n0, -hw), P(S, n0, hw))])
-        return _drop_degenerate(segs)
-
-    h2 = hw + g
-    left = offset_path(prims, h2)
-    right = _reverse_segments(offset_path(prims, -h2))
-    ang = lambda v: math.atan2(v[1], v[0])                      # noqa: E731
-    end_cap = [
-        _A(P(E, n1, hw), g, ang(n1), ang(t1), False),
-        _L(P(E, n1, hw, t1, g), P(E, n1, -hw, t1, g)),
-        _A(P(E, n1, -hw), g, ang(t1), ang((-n1[0], -n1[1])), False),
-    ]
-    start = [
-        _L(P(S, n0, -h2), P(S, n0, hw)),
-        _L(P(S, n0, hw), P(S, n0, hw, t0, -g)),
-        _A(P(S, n0, hw), g, ang((-t0[0], -t0[1])), ang(n0), False),
-    ]
-    segs = _drop_degenerate(left + end_cap + right + start)
-    # 源层还把缝裁到总线金属下沿（y ≤ -bus_w/2）。本几何里该裁切是空操作，
-    # 若参数让它不再是空操作就报错，不静默画出与源层不同的缝。
-    y_top = -float(res.get("bus_width_um", w)) / 2
-    ymax = max(p[1] for p in segments_to_ring(segs))
-    if ymax > y_top + 1e-6:
-        raise NotImplementedError(
-            f"{res.get('name')}: 缝上沿 {ymax:.4f} 超过总线金属下沿 {y_top}，需要裁切（未实现）")
-    return segs
 
 
 # ---------------- 局部轮廓实例（Cbit / Flip 单元 / moat） ----------------
@@ -2800,33 +2584,17 @@ def construct_sheets(netlist: dict):
         base = dict(inst=name, chip=inst.get("chip"), z_um=float(inst.get("z_um", 0.0)),
                     frame=frame)
         if inst.get("sheets"):
-            # P4a：组件声明的图元配方优先。逐张照抄 name/member/subtract/segments，
-            # 其余（inst/chip/z_um/frame）取自实例，与旧 kind 分支输出逐对象一致。
+            # 图元配方由导出端声明：逐张照抄 name/member/subtract/segments，
+            # 其余（inst/chip/z_um/frame）取自实例。渲染端不再按 kind 构造。
             for sh in inst["sheets"]:
                 sheets.append(dict(base, name=sh["name"], member=sh.get("member"),
                                    subtract=bool(sh["subtract"]),
                                    segments=sh["segments"]))
             continue
-        if kind == "purcell_filter":
-            sheets.append(dict(base, name=f"bus_{name}", member="bus", subtract=False,
-                               segments=pf_bus_segments(inst, False)))
-            sheets.append(dict(base, name=f"gap_bus_{name}", member=None, subtract=True,
-                               segments=pf_bus_segments(inst, True)))
-            for seg in inst.get("segments") or []:
-                if seg.get("role") != "stub":
-                    continue
-                sid = seg["id"]
-                sheets.append(dict(base, name=f"{sid}_{name}", member=sid, subtract=False,
-                                   segments=pf_stub_segments(inst, seg, False)))
-                sheets.append(dict(base, name=f"gap_{sid}_{name}", member=None,
-                                   subtract=True, segments=pf_stub_segments(inst, seg, True)))
-        elif kind == "meander_hanger":
-            obj = inst.get("object_name") or f"trace_{name}"
-            sheets.append(dict(base, name=obj, member=name, subtract=False,
-                               segments=resonator_segments(inst, False)))
-            sheets.append(dict(base, name=f"cut_{name}", member=None, subtract=True,
-                               segments=resonator_segments(inst, True)))
-        elif inst.get("local_contours"):
+        if kind in SEGMENT_INSTANCE_KINDS:
+            raise ValueError(
+                f"instance {name}: kind={kind} 缺 sheets（渲染端不再按 kind 构造）")
+        if inst.get("local_contours"):
             for row in inst["local_contours"]:
                 local_rings = row.get("local_rings") or []
                 for k, rings in enumerate(contour_rings(row, hyg, name)):
@@ -2938,83 +2706,16 @@ def _purcell_filter(netlist: dict) -> dict:
 
 
 def feature_fillet_targets(netlist: dict):
-    """按 splice.fillet.classes 由参数算出每个特征角的全局坐标。
+    """把网表顶层 ``features`` 按芯片分组：``{"ground_<chip>": [{class,owner,xy}]}``。
 
-    返回 {"ground_C_chip": [{"class", "owner", "xy"}...], ...}。
-    PF A/B（pf_metal_AB，用户 11-24 决定倒 1.5 µm）：支节两侧与总线金属边的交点
-    (xj ± w_stub/2, sy·w/2)，pf 金属并入地后落在 ground 上。
+    坐标与分组顺序由导出端写好，渲染端不再按 kind 重算。
     """
-    splice = netlist.get("splice") or {}
-    classes = {c["class"] for c in ((splice.get("fillet") or {}).get("classes")
-                                    or splice.get("fillet_feature_classes") or [])}
-    inst = {i["name"]: i for i in netlist.get("instances") or []}
-    pf = _purcell_filter(netlist)
-    out = {}
-
-    def add(chip, cls, owner, xy):
-        out.setdefault(f"ground_{chip}", []).append(
-            {"class": cls, "owner": owner, "xy": [round(xy[0], 6), round(xy[1], 6)]})
-
-    for name, res in inst.items():
-        if res.get("kind") != "meander_hanger":
-            continue
-        _res_check_supported(res)
-        ang, ox, oy = _inst_frame(res)
-        cpl = next(s for s in res["segments"] if s.get("role") == "coupling")
-        w, g = float(res["trace_width_um"]), float(res["trace_gap_um"])
-        x0, yc = float(cpl["x0_local_um"]), float(cpl["y_local_um"])
-        chip = res.get("chip", "C_chip")
-        if "res_shorted_end_ground" in classes:
-            for p in ((x0, yc - w / 2), (x0, yc - w / 2 - g)):
-                add(chip, "res_shorted_end_ground", name, transform_points([p], ang, ox, oy)[0])
-        if "tip_23deg" in classes:
-            prims = fillet_polyline(resonator_centerline_points(res), float(res["fillet_um"]))
-            arc = next((p for p in prims if p["type"] == "arc"), None)
-            if arc is None:
-                raise ValueError(f"{name}: 没有第一转弯，tip_23deg 无从定义")
-            rho = arc["r"] + w / 2 + g if not arc["ccw"] else arc["r"] - (w / 2 + g)
-            y_line = -(float(res["bus_width_um"]) / 2 + float(res["bus_gap_um"]))
-            dy = y_line - arc["c"][1]
-            if abs(dy) >= rho:
-                raise ValueError(f"{name}: 第一转弯缝外沿与总线缝下沿不相交")
-            dx = math.sqrt(rho * rho - dy * dy)
-            x1 = float(cpl["x1_local_um"])
-            xs = [arc["c"][0] + dx, arc["c"][0] - dx]
-            xt = min(xs, key=lambda x: abs(x - x1))
-            add(chip, "tip_23deg", name, transform_points([(xt, y_line)], ang, ox, oy)[0])
-    for name, cb in inst.items():
-        if cb.get("kind") != "cbit" or "cbit_gap_CD" not in classes:
-            continue
-        r_pad, fw, gap = cb.get("r_pad_um"), cb.get("feed_width_um"), cb.get("gap_um")
-        if None in (r_pad, fw, gap):
-            raise ValueError(f"{name}: 网表缺 r_pad_um/feed_width_um/gap_um，算不出 C/D 角")
-        hg = 0.5 * float(fw) + float(gap)
-        yg = -math.sqrt(max((float(r_pad) + float(gap)) ** 2 - hg * hg, 0.0))
-        ang, ox, oy = _inst_frame(cb)
-        for sx in (-1, 1):
-            add(cb.get("chip", "C_chip"), "cbit_gap_CD", name,
-                transform_points([(sx * hg, yg)], ang, ox, oy)[0])
-    ang, ox, oy = _inst_frame(pf)
-    chip = pf.get("chip", "C_chip")
-    for seg in pf.get("segments") or []:
-        if seg.get("role") != "stub":
-            continue
-        q = _stub_params(pf, seg)
-        he = q["ws"] / 2 + q["gs"]
-        sy = q["sy"]
-        if "stub_tip_ground" in classes:
-            for p in ((q["xt"], sy * (q["d"] - he)), (q["xt"], sy * (q["d"] + he))):
-                add(chip, "stub_tip_ground", seg["id"], transform_points([p], ang, ox, oy)[0])
-        if "pf_metal_AB" in classes:
-            y_m = sy * float(pf["w_um"]) / 2
-            for dx in (-q["ws"] / 2, q["ws"] / 2):
-                add(chip, "pf_metal_AB", seg["id"],
-                    transform_points([(q["xj"] + dx, y_m)], ang, ox, oy)[0])
-        if "stub_base_gap_CD" in classes:
-            y_gap = sy * (float(pf["w_um"]) / 2 + float(pf["gap_bus_um"]))
-            for dx in (-he, he):
-                add(chip, "stub_base_gap_CD", seg["id"],
-                    transform_points([(q["xj"] + dx, y_gap)], ang, ox, oy)[0])
+    out: dict[str, list[dict]] = {}
+    for f in netlist.get("features") or []:
+        xy = f.get("xy") or [0.0, 0.0]
+        out.setdefault(f"ground_{f.get('chip')}", []).append(
+            {"class": f.get("class"), "owner": f.get("owner"),
+             "xy": [round(float(xy[0]), 6), round(float(xy[1]), 6)]})
     return out
 
 

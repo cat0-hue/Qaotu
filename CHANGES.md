@@ -1,5 +1,30 @@
 # 变更说明
 
+## 2026-11-30 P4b 渲染端只认声明
+
+- 网表顶层新增 `features: [{class, owner, chip, xy}]`：`xy` 是世界坐标
+  （保留 6 位小数），`owner` 为实例名，PF 支节用 stub id。导出端按
+  谐振器 → Cbit → PF 的旧渲染顺序汇总，只写 `splice.fillet.classes` 已声明的类。
+- `toolbox_metal/cpw.py` 补齐 `_inst_frame` / `transform_points` 与
+  `resonator_feature_points` / `pf_stub_feature_points`：短接端、23° 尖角、
+  支节末端、T 结 A/B、基部 C/D 的纯计算。Cbit C/D 仍按实例参数算。
+- `build_hfss.feature_fillet_targets` 改为按 `features` 分组，不再按 kind
+  重算；`construct_sheets` 删除 PF/谐振器 kind 分支，只吃 `sheets`，缺了
+  直接报错。删掉随之无引用的几何构造 helper（`pf_bus_segments` /
+  `pf_stub_segments` / `resonator_segments` / `fillet_polyline` /
+  `resonator_centerline_points` / `_stub_params` / `offset_path` /
+  `transform_segments` / `_L` / `_A` 等）。
+- 合同（导出端 `check_netlist_contract` 与渲染端 `check_netlist`）：构造段实例
+  缺 `sheets` 报错（带实例名）；`features.class` 须已声明、`xy` 两个有限数、
+  `chip` 非空；`features` 缺省视为空。
+- 等价性：u10/sample/swapped/transmon_swap 的新旧 `feature_fillet_targets`
+  逐项（class/owner/xy，1e-9）相等，顺序一致；`construct_sheets` 与
+  `50b76bd` 的 kind 分支逐对象一致。`--dry-run` 不变：u10 100 片/25 步/
+  74 目标/2 端口/571 桥；sample 15/5/17/2/158；swapped 96/23/62/2/459。
+- 三个交付网表重新导出（带 `features`），`VARIABLES.md` 哈希已更新；
+  新增负向用例（缺 sheets、未声明类）。
+
+
 ## 2026-11-30 P4a 图元配方
 
 - 新增 `toolbox_metal/cpw.py`：PF/谐振器的纯 CPW 段代数（bus/stub/trace、

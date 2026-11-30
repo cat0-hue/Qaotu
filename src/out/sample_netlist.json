@@ -37955,6 +37955,161 @@
   "n_stubs": 2,
   "n_units": 1
  },
+ "features": [
+  {
+   "class": "res_shorted_end_ground",
+   "owner": "u0_res",
+   "chip": "C_chip",
+   "xy": [
+    800.0,
+    -20.0
+   ]
+  },
+  {
+   "class": "res_shorted_end_ground",
+   "owner": "u0_res",
+   "chip": "C_chip",
+   "xy": [
+    800.0,
+    -25.0
+   ]
+  },
+  {
+   "class": "tip_23deg",
+   "owner": "u0_res",
+   "chip": "C_chip",
+   "xy": [
+    993.027756,
+    -10.0
+   ]
+  },
+  {
+   "class": "cbit_gap_CD",
+   "owner": "u0_cbit",
+   "chip": "C_chip",
+   "xy": [
+    1495.839202,
+    -255.0
+   ]
+  },
+  {
+   "class": "cbit_gap_CD",
+   "owner": "u0_cbit",
+   "chip": "C_chip",
+   "xy": [
+    1495.839202,
+    -275.0
+   ]
+  },
+  {
+   "class": "stub_tip_ground",
+   "owner": "stub1",
+   "chip": "C_chip",
+   "xy": [
+    -13201.460184,
+    87.0
+   ]
+  },
+  {
+   "class": "stub_tip_ground",
+   "owner": "stub1",
+   "chip": "C_chip",
+   "xy": [
+    -13201.460184,
+    113.0
+   ]
+  },
+  {
+   "class": "pf_metal_AB",
+   "owner": "stub1",
+   "chip": "C_chip",
+   "xy": [
+    -2010.0,
+    5.0
+   ]
+  },
+  {
+   "class": "pf_metal_AB",
+   "owner": "stub1",
+   "chip": "C_chip",
+   "xy": [
+    -1990.0,
+    5.0
+   ]
+  },
+  {
+   "class": "stub_base_gap_CD",
+   "owner": "stub1",
+   "chip": "C_chip",
+   "xy": [
+    -2013.0,
+    10.0
+   ]
+  },
+  {
+   "class": "stub_base_gap_CD",
+   "owner": "stub1",
+   "chip": "C_chip",
+   "xy": [
+    -1987.0,
+    10.0
+   ]
+  },
+  {
+   "class": "stub_tip_ground",
+   "owner": "stub2",
+   "chip": "C_chip",
+   "xy": [
+    13201.460184,
+    87.0
+   ]
+  },
+  {
+   "class": "stub_tip_ground",
+   "owner": "stub2",
+   "chip": "C_chip",
+   "xy": [
+    13201.460184,
+    113.0
+   ]
+  },
+  {
+   "class": "pf_metal_AB",
+   "owner": "stub2",
+   "chip": "C_chip",
+   "xy": [
+    1990.0,
+    5.0
+   ]
+  },
+  {
+   "class": "pf_metal_AB",
+   "owner": "stub2",
+   "chip": "C_chip",
+   "xy": [
+    2010.0,
+    5.0
+   ]
+  },
+  {
+   "class": "stub_base_gap_CD",
+   "owner": "stub2",
+   "chip": "C_chip",
+   "xy": [
+    1987.0,
+    10.0
+   ]
+  },
+  {
+   "class": "stub_base_gap_CD",
+   "owner": "stub2",
+   "chip": "C_chip",
+   "xy": [
+    2013.0,
+    10.0
+   ]
+  }
+ ],
  "bridges": {
   "mode": "seed_duplicate_along_line",
   "layout_mode": "exact",

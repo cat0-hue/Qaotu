@@ -11,12 +11,16 @@ unite 好的实体、网表里没有 AEDT 命令、步骤 1 不要求挂腔臂�
 """
 from __future__ import annotations
 
+import copy
+
+from Qaotu.src.exporters import netlist as NL
 from Qaotu.src.tests.arch_hooks import (
     assert_clean_netlist_contract,
     export_netlist,
     fillet_contract_is_feature_classes,
     has_absolute_fillet_targets_contract,
     has_separate_stub_and_bus,
+    load_build_hfss,
     netlist_mentions_aedt,
     required_field_problems,
     run_as_script,
@@ -82,6 +86,39 @@ def test_arm_variables_not_required():
     # 允许缺省或空；若已提前写入，也不应成为本步契约的前置条件。
     if variables:
         assert isinstance(variables, (dict, list))
+
+
+def test_contract_rejects_segment_instance_without_sheets():
+    """PF / 谐振器缺 ``sheets`` 是合同错误（带实例名），不再回落旧 kind 分支。"""
+    data = copy.deepcopy(_netlist())
+    stripped = []
+    for inst in data["instances"]:
+        if inst.get("kind") in ("purcell_filter", "meander_hanger"):
+            inst.pop("sheets", None)
+            stripped.append(inst["name"])
+    assert stripped, "夹具里没有构造段实例"
+    errs = NL.check_netlist_contract(data)
+    for name in stripped:
+        assert any(name in e and "sheets" in e for e in errs), (name, errs)
+
+
+def test_contract_rejects_undeclared_feature_class():
+    """``features[].class`` 必须已在 splice.fillet.classes 里声明。"""
+    data = copy.deepcopy(_netlist())
+    data["features"] = [{"class": "not_a_declared_class", "owner": "x",
+                         "chip": "C_chip", "xy": [0.0, 0.0]}]
+    errs = NL.check_netlist_contract(data)
+    assert any("not_a_declared_class" in e for e in errs), errs
+    assert any("not_a_declared_class" in e for e in load_build_hfss().check_netlist(data))
+
+
+def test_contract_rejects_declared_classes_without_features():
+    """声明了倒角特征类却没有任何 features：渲染端会静默少倒角，必须拒绝。"""
+    data = copy.deepcopy(_netlist())
+    data.pop("features", None)
+    errs = NL.check_netlist_contract(data)
+    assert any("缺少 features" in e for e in errs), errs
+    assert any("缺少 features" in e for e in load_build_hfss().check_netlist(data))
 
 
 if __name__ == "__main__":

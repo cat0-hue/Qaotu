@@ -48,13 +48,13 @@ is_netlist(data)   # format == "qaotu-netlist" 或同时有 splice + instances
 
 ## 2. `construct_sheets()`：140 张片
 
-按实例类型分派：
+按实例分派。PF / 谐振器的段图元由导出端写进实例 `sheets`，渲染端逐张照抄；
+缺 `sheets` 是合同错误，不再按 kind 重算。
 
-| kind | 构造什么 | 用什么 |
+| 来源 | 构造什么 | 用什么 |
 |:--|:--|:--|
-| `purcell_filter` | `bus_pf` + `gap_bus_pf`；每根支节 `stubN_pf` + `gap_stubN_pf` | `pf_bus_segments` / `pf_stub_segments`（直线 + 圆弧段） |
-| `meander_hanger` | `trace_u{i}_res` + `cut_u{i}_res` | `resonator_segments`（中心线偏移 ±w/2 / ±(w/2+g)） |
-| `cbit` / `flip_unit` / `qubit_moat` | 每个 `local_contours` 行 → 一张片（含孔） | `contour_rings` + `drop_needle_vertices` + `collapse_pseudo_edges` |
+| 实例 `sheets`（`purcell_filter` / `meander_hanger`） | `bus_pf` + `gap_bus_pf`；每根支节 `stubN_pf` + `gap_stubN_pf`；`trace_u{i}_res` + `cut_u{i}_res` | 逐张照抄 `name/member/subtract/segments` |
+| `local_contours`（`cbit` / `flip_unit` / `qubit_moat`） | 每个轮廓行 → 一张片（含孔） | `contour_rings` + `drop_needle_vertices` + `collapse_pseudo_edges` |
 
 u10 实测：**140 张 = 65 金属 + 75 负片**。
 每张片带 `inst`、`chip`、`z_um`、`frame=(ang, ox, oy)`、`subtract`，
@@ -89,7 +89,8 @@ u10 实测：**140 张 = 65 金属 + 75 负片**。
 
 ## 4. `feature_fillet_targets()`：74 个倒角点
 
-坐标从参数算，再按实例 frame 变换到全局：
+坐标由导出端算好写进顶层 `features`（世界坐标，6 位小数）；渲染端只按
+`ground_<chip>` 分组。下表是导出端 `toolbox_metal/cpw.py` 的算法：
 
 | class | 位置怎么算 |
 |:--|:--|

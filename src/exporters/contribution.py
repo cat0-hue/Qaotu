@@ -13,9 +13,11 @@
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 from .. import spec
+from ..toolbox_metal import cpw
 
 
 @dataclass
@@ -327,8 +329,6 @@ def segment_sheets(inst: dict) -> list[dict]:
     段列表（直线 + 圆弧，µm，实例局部坐标）。几何来自 ``toolbox_metal.cpw``，
     与 ``out/build_hfss`` 的 bare-``out/`` 副本由测试逐点钉住。
     """
-    from ..toolbox_metal import cpw
-
     kind = inst.get("kind")
     name = inst["name"]
     if kind == "purcell_filter":
@@ -356,6 +356,61 @@ def segment_sheets(inst: dict) -> list[dict]:
              "segments": cpw.resonator_segments(inst, True)},
         ]
     raise ValueError(f"{name}: kind={kind} 没有构造段配方")
+
+
+# ---------------- 倒角特征点（网表顶层 features） ----------------
+# 与旧渲染端 build_hfss.feature_fillet_targets 的按 kind 计算逐点一致：
+# 坐标是世界坐标，保留 6 位小数；``owner`` 为实例名，PF 支节用 stub id。
+
+def _world_feature(inst: dict, cls: str, owner: str, local_xy) -> dict:
+    ang, ox, oy = cpw._inst_frame(inst)
+    x, y = cpw.transform_points([local_xy], ang, ox, oy)[0]
+    return {"class": cls, "owner": owner, "chip": inst.get("chip", "C_chip"),
+            "xy": [round(x, 6), round(y, 6)]}
+
+
+def resonator_features(inst: dict, classes) -> list[dict]:
+    """谐振器特征点：短接端 2 点 + 23° 尖角 1 点。"""
+    return [_world_feature(inst, cls, inst["name"], local)
+            for cls, local in cpw.resonator_feature_points(inst, classes)]
+
+
+def pf_features(inst: dict, classes) -> list[dict]:
+    """PF 特征点：每根支节的末端 2 点、T 结 A/B 2 点、基部 C/D 2 点。"""
+    out = []
+    for seg in inst.get("segments") or []:
+        if seg.get("role") != "stub":
+            continue
+        out.extend(_world_feature(inst, cls, seg["id"], local)
+                   for cls, local in cpw.pf_stub_feature_points(inst, seg, classes))
+    return out
+
+
+def cbit_features(inst: dict, classes) -> list[dict]:
+    """Cbit 特征点：脖子圆盘缝 C/D 两角，仍按 cbit 实例参数算。"""
+    if classes is not None and "cbit_gap_CD" not in classes:
+        return []
+    r_pad, fw, gap = (inst.get("r_pad_um"), inst.get("feed_width_um"),
+                      inst.get("gap_um"))
+    if None in (r_pad, fw, gap):
+        raise ValueError(f"{inst['name']}: 网表缺 r_pad_um/feed_width_um/gap_um，"
+                         "算不出 C/D 角")
+    hg = 0.5 * float(fw) + float(gap)
+    yg = -math.sqrt(max((float(r_pad) + float(gap)) ** 2 - hg * hg, 0.0))
+    return [_world_feature(inst, "cbit_gap_CD", inst["name"], (sx * hg, yg))
+            for sx in (-1, 1)]
+
+
+def instance_features(inst: dict, classes) -> list[dict]:
+    """一个实例贡献的特征点；无特征的 kind 返回空。"""
+    kind = inst.get("kind")
+    if kind == "purcell_filter":
+        return pf_features(inst, classes)
+    if kind == "meander_hanger":
+        return resonator_features(inst, classes)
+    if kind == "cbit":
+        return cbit_features(inst, classes)
+    return []
 
 
 def to_instance(contrib: InstanceContribution) -> dict:

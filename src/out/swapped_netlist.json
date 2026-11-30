@@ -370970,6 +370970,566 @@
   "n_stubs": 2,
   "n_units": 10
  },
+ "features": [
+  {
+   "class": "res_shorted_end_ground",
+   "owner": "u0_res",
+   "chip": "C_chip",
+   "xy": [
+    -11564.678,
+    -20.0
+   ]
+  },
+  {
+   "class": "res_shorted_end_ground",
+   "owner": "u0_res",
+   "chip": "C_chip",
+   "xy": [
+    -11564.678,
+    -25.0
+   ]
+  },
+  {
+   "class": "tip_23deg",
+   "owner": "u0_res",
+   "chip": "C_chip",
+   "xy": [
+    -11371.650244,
+    -10.0
+   ]
+  },
+  {
+   "class": "res_shorted_end_ground",
+   "owner": "u1_res",
+   "chip": "C_chip",
+   "xy": [
+    -9301.936,
+    -20.0
+   ]
+  },
+  {
+   "class": "res_shorted_end_ground",
+   "owner": "u1_res",
+   "chip": "C_chip",
+   "xy": [
+    -9301.936,
+    -25.0
+   ]
+  },
+  {
+   "class": "tip_23deg",
+   "owner": "u1_res",
+   "chip": "C_chip",
+   "xy": [
+    -9108.908244,
+    -10.0
+   ]
+  },
+  {
+   "class": "res_shorted_end_ground",
+   "owner": "u2_res",
+   "chip": "C_chip",
+   "xy": [
+    -7039.194,
+    -20.0
+   ]
+  },
+  {
+   "class": "res_shorted_end_ground",
+   "owner": "u2_res",
+   "chip": "C_chip",
+   "xy": [
+    -7039.194,
+    -25.0
+   ]
+  },
+  {
+   "class": "tip_23deg",
+   "owner": "u2_res",
+   "chip": "C_chip",
+   "xy": [
+    -6846.166244,
+    -10.0
+   ]
+  },
+  {
+   "class": "res_shorted_end_ground",
+   "owner": "u3_res",
+   "chip": "C_chip",
+   "xy": [
+    -4776.452,
+    -20.0
+   ]
+  },
+  {
+   "class": "res_shorted_end_ground",
+   "owner": "u3_res",
+   "chip": "C_chip",
+   "xy": [
+    -4776.452,
+    -25.0
+   ]
+  },
+  {
+   "class": "tip_23deg",
+   "owner": "u3_res",
+   "chip": "C_chip",
+   "xy": [
+    -4583.424244,
+    -10.0
+   ]
+  },
+  {
+   "class": "res_shorted_end_ground",
+   "owner": "u4_res",
+   "chip": "C_chip",
+   "xy": [
+    -2513.71,
+    -20.0
+   ]
+  },
+  {
+   "class": "res_shorted_end_ground",
+   "owner": "u4_res",
+   "chip": "C_chip",
+   "xy": [
+    -2513.71,
+    -25.0
+   ]
+  },
+  {
+   "class": "tip_23deg",
+   "owner": "u4_res",
+   "chip": "C_chip",
+   "xy": [
+    -2320.682244,
+    -10.0
+   ]
+  },
+  {
+   "class": "res_shorted_end_ground",
+   "owner": "u5_res",
+   "chip": "C_chip",
+   "xy": [
+    -250.968,
+    -20.0
+   ]
+  },
+  {
+   "class": "res_shorted_end_ground",
+   "owner": "u5_res",
+   "chip": "C_chip",
+   "xy": [
+    -250.968,
+    -25.0
+   ]
+  },
+  {
+   "class": "tip_23deg",
+   "owner": "u5_res",
+   "chip": "C_chip",
+   "xy": [
+    -57.940244,
+    -10.0
+   ]
+  },
+  {
+   "class": "res_shorted_end_ground",
+   "owner": "u6_res",
+   "chip": "C_chip",
+   "xy": [
+    2011.774,
+    -20.0
+   ]
+  },
+  {
+   "class": "res_shorted_end_ground",
+   "owner": "u6_res",
+   "chip": "C_chip",
+   "xy": [
+    2011.774,
+    -25.0
+   ]
+  },
+  {
+   "class": "tip_23deg",
+   "owner": "u6_res",
+   "chip": "C_chip",
+   "xy": [
+    2204.801756,
+    -10.0
+   ]
+  },
+  {
+   "class": "res_shorted_end_ground",
+   "owner": "u7_res",
+   "chip": "C_chip",
+   "xy": [
+    4274.516,
+    -20.0
+   ]
+  },
+  {
+   "class": "res_shorted_end_ground",
+   "owner": "u7_res",
+   "chip": "C_chip",
+   "xy": [
+    4274.516,
+    -25.0
+   ]
+  },
+  {
+   "class": "tip_23deg",
+   "owner": "u7_res",
+   "chip": "C_chip",
+   "xy": [
+    4467.543756,
+    -10.0
+   ]
+  },
+  {
+   "class": "res_shorted_end_ground",
+   "owner": "u8_res",
+   "chip": "C_chip",
+   "xy": [
+    6537.258,
+    -20.0
+   ]
+  },
+  {
+   "class": "res_shorted_end_ground",
+   "owner": "u8_res",
+   "chip": "C_chip",
+   "xy": [
+    6537.258,
+    -25.0
+   ]
+  },
+  {
+   "class": "tip_23deg",
+   "owner": "u8_res",
+   "chip": "C_chip",
+   "xy": [
+    6730.285756,
+    -10.0
+   ]
+  },
+  {
+   "class": "res_shorted_end_ground",
+   "owner": "u9_res",
+   "chip": "C_chip",
+   "xy": [
+    8800.0,
+    -20.0
+   ]
+  },
+  {
+   "class": "res_shorted_end_ground",
+   "owner": "u9_res",
+   "chip": "C_chip",
+   "xy": [
+    8800.0,
+    -25.0
+   ]
+  },
+  {
+   "class": "tip_23deg",
+   "owner": "u9_res",
+   "chip": "C_chip",
+   "xy": [
+    8993.027756,
+    -10.0
+   ]
+  },
+  {
+   "class": "cbit_gap_CD",
+   "owner": "u0_cbit",
+   "chip": "C_chip",
+   "xy": [
+    -10868.838798,
+    -255.0
+   ]
+  },
+  {
+   "class": "cbit_gap_CD",
+   "owner": "u0_cbit",
+   "chip": "C_chip",
+   "xy": [
+    -10868.838798,
+    -275.0
+   ]
+  },
+  {
+   "class": "cbit_gap_CD",
+   "owner": "u1_cbit",
+   "chip": "C_chip",
+   "xy": [
+    -8606.096798,
+    -255.0
+   ]
+  },
+  {
+   "class": "cbit_gap_CD",
+   "owner": "u1_cbit",
+   "chip": "C_chip",
+   "xy": [
+    -8606.096798,
+    -275.0
+   ]
+  },
+  {
+   "class": "cbit_gap_CD",
+   "owner": "u2_cbit",
+   "chip": "C_chip",
+   "xy": [
+    -6343.354798,
+    -255.0
+   ]
+  },
+  {
+   "class": "cbit_gap_CD",
+   "owner": "u2_cbit",
+   "chip": "C_chip",
+   "xy": [
+    -6343.354798,
+    -275.0
+   ]
+  },
+  {
+   "class": "cbit_gap_CD",
+   "owner": "u3_cbit",
+   "chip": "C_chip",
+   "xy": [
+    -4080.612798,
+    -255.0
+   ]
+  },
+  {
+   "class": "cbit_gap_CD",
+   "owner": "u3_cbit",
+   "chip": "C_chip",
+   "xy": [
+    -4080.612798,
+    -275.0
+   ]
+  },
+  {
+   "class": "cbit_gap_CD",
+   "owner": "u4_cbit",
+   "chip": "C_chip",
+   "xy": [
+    -1817.870798,
+    -255.0
+   ]
+  },
+  {
+   "class": "cbit_gap_CD",
+   "owner": "u4_cbit",
+   "chip": "C_chip",
+   "xy": [
+    -1817.870798,
+    -275.0
+   ]
+  },
+  {
+   "class": "cbit_gap_CD",
+   "owner": "u5_cbit",
+   "chip": "C_chip",
+   "xy": [
+    444.871202,
+    -255.0
+   ]
+  },
+  {
+   "class": "cbit_gap_CD",
+   "owner": "u5_cbit",
+   "chip": "C_chip",
+   "xy": [
+    444.871202,
+    -275.0
+   ]
+  },
+  {
+   "class": "cbit_gap_CD",
+   "owner": "u6_cbit",
+   "chip": "C_chip",
+   "xy": [
+    2707.613202,
+    -255.0
+   ]
+  },
+  {
+   "class": "cbit_gap_CD",
+   "owner": "u6_cbit",
+   "chip": "C_chip",
+   "xy": [
+    2707.613202,
+    -275.0
+   ]
+  },
+  {
+   "class": "cbit_gap_CD",
+   "owner": "u7_cbit",
+   "chip": "C_chip",
+   "xy": [
+    4970.355202,
+    -255.0
+   ]
+  },
+  {
+   "class": "cbit_gap_CD",
+   "owner": "u7_cbit",
+   "chip": "C_chip",
+   "xy": [
+    4970.355202,
+    -275.0
+   ]
+  },
+  {
+   "class": "cbit_gap_CD",
+   "owner": "u8_cbit",
+   "chip": "C_chip",
+   "xy": [
+    7233.097202,
+    -255.0
+   ]
+  },
+  {
+   "class": "cbit_gap_CD",
+   "owner": "u8_cbit",
+   "chip": "C_chip",
+   "xy": [
+    7233.097202,
+    -275.0
+   ]
+  },
+  {
+   "class": "cbit_gap_CD",
+   "owner": "u9_cbit",
+   "chip": "C_chip",
+   "xy": [
+    9495.839202,
+    -255.0
+   ]
+  },
+  {
+   "class": "cbit_gap_CD",
+   "owner": "u9_cbit",
+   "chip": "C_chip",
+   "xy": [
+    9495.839202,
+    -275.0
+   ]
+  },
+  {
+   "class": "stub_tip_ground",
+   "owner": "stub1",
+   "chip": "C_chip",
+   "xy": [
+    -26201.460184,
+    87.0
+   ]
+  },
+  {
+   "class": "stub_tip_ground",
+   "owner": "stub1",
+   "chip": "C_chip",
+   "xy": [
+    -26201.460184,
+    113.0
+   ]
+  },
+  {
+   "class": "pf_metal_AB",
+   "owner": "stub1",
+   "chip": "C_chip",
+   "xy": [
+    -15010.0,
+    5.0
+   ]
+  },
+  {
+   "class": "pf_metal_AB",
+   "owner": "stub1",
+   "chip": "C_chip",
+   "xy": [
+    -14990.0,
+    5.0
+   ]
+  },
+  {
+   "class": "stub_base_gap_CD",
+   "owner": "stub1",
+   "chip": "C_chip",
+   "xy": [
+    -15013.0,
+    10.0
+   ]
+  },
+  {
+   "class": "stub_base_gap_CD",
+   "owner": "stub1",
+   "chip": "C_chip",
+   "xy": [
+    -14987.0,
+    10.0
+   ]
+  },
+  {
+   "class": "stub_tip_ground",
+   "owner": "stub2",
+   "chip": "C_chip",
+   "xy": [
+    26201.460184,
+    87.0
+   ]
+  },
+  {
+   "class": "stub_tip_ground",
+   "owner": "stub2",
+   "chip": "C_chip",
+   "xy": [
+    26201.460184,
+    113.0
+   ]
+  },
+  {
+   "class": "pf_metal_AB",
+   "owner": "stub2",
+   "chip": "C_chip",
+   "xy": [
+    14990.0,
+    5.0
+   ]
+  },
+  {
+   "class": "pf_metal_AB",
+   "owner": "stub2",
+   "chip": "C_chip",
+   "xy": [
+    15010.0,
+    5.0
+   ]
+  },
+  {
+   "class": "stub_base_gap_CD",
+   "owner": "stub2",
+   "chip": "C_chip",
+   "xy": [
+    14987.0,
+    10.0
+   ]
+  },
+  {
+   "class": "stub_base_gap_CD",
+   "owner": "stub2",
+   "chip": "C_chip",
+   "xy": [
+    15013.0,
+    10.0
+   ]
+  }
+ ],
  "bridges": {
   "mode": "seed_duplicate_along_line",
   "layout_mode": "exact",
