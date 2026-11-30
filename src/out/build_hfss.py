@@ -667,8 +667,17 @@ def _tame_logging(verbose: bool = False) -> None:
         logging.getLogger(name).setLevel(lvl)
 
 
+def _import_hfss():
+    """pyaedt 新旧命名空间：1.x 是 ansys.aedt.core，0.2x/0.9 是 pyaedt。"""
+    try:
+        import ansys.aedt.core as ac
+    except ModuleNotFoundError:
+        import pyaedt as ac
+    return ac.Hfss, ac
+
+
 def connect(cfg: dict):
-    from ansys.aedt.core import Hfss
+    Hfss, ac = _import_hfss()
 
     Path(cfg["project_dir"]).mkdir(parents=True, exist_ok=True)
     proj = str(Path(cfg["project_dir"]) / (cfg["project"] + ".aedt"))
@@ -695,7 +704,8 @@ def connect(cfg: dict):
     hfss.modeler.model_units = cfg["model_units"]
     _patch_material_check(hfss.modeler)
     print(f"[connect] {hfss.project_name} / {hfss.design_name} "
-          f"units={cfg['model_units']}", flush=True)
+          f"units={cfg['model_units']}  pyaedt={getattr(ac, '__version__', '?')}  "
+          f"aedt={cfg['aedt_version']}", flush=True)
     return hfss
 
 
@@ -2250,9 +2260,8 @@ def build_bridges(hfss, data, cfg, failures=None):
                 # 要 3 座必须传 clones=3；传 2 只会得到 2 座。
                 # duplicate_assignment=False：桥上还没有边界/网格赋值，
                 # 让 AEDT 逐份复制赋值记录是几百次多余 RPC，桥阶段会慢一个量级。
-                made = hfss.modeler.duplicate_along_line(
-                    names, [f"{dx:.6f}um", "0um", "0um"],
-                    clones=len(run), duplicate_assignment=False)
+                made = _duplicate_along_line(
+                    hfss.modeler, names, [f"{dx:.6f}um", "0um", "0um"], len(run))
                 if not made:
                     raise RuntimeError("DuplicateAlongLine 返回空")
                 built += len(run) - 1
@@ -3213,9 +3222,9 @@ def _duplicate_sheet(hfss, source: str, dx_um: float, n_total: int):
             break
         before = set(_all_object_names(hfss))
         try:
-            hfss.modeler.duplicate_along_line(
-                [source], [f"{float(dx_um):.6f}um", "0um", "0um"],
-                clones=clones, duplicate_assignment=False)
+            _duplicate_along_line(
+                hfss.modeler, [source], [f"{float(dx_um):.6f}um", "0um", "0um"],
+                clones)
         except Exception as exc:                        # noqa: BLE001
             return None, f"{type(exc).__name__}: {exc}"
         new = sorted(set(_all_object_names(hfss)) - before)
@@ -3227,6 +3236,16 @@ def _duplicate_sheet(hfss, source: str, dx_um: float, n_total: int):
             return None, reason
     return None, reason
 
+
+
+def _duplicate_along_line(modeler, names, vector, clones):
+    """沿向量复制；旧 pyaedt 没有 ``duplicate_assignment`` 参数时退回签名。"""
+    try:
+        return modeler.duplicate_along_line(
+            names, vector, clones=clones, duplicate_assignment=False)
+    except TypeError:
+        print("[dup] duplicate_assignment 不受支持，按旧签名重试", flush=True)
+        return modeler.duplicate_along_line(names, vector, clones=clones)
 
 def _perf_record(timings: dict, name: str, seconds: float, **extra) -> None:
     timings[name] = round(timings.get(name, 0.0) + seconds, 1)
@@ -3692,12 +3711,10 @@ def check_api() -> int:
     只要有一个类具备就算通过；实在找不到才报 MISMATCH。
     """
     try:
-        import ansys.aedt.core as ac
+        Hfss, ac = _import_hfss()
     except ModuleNotFoundError as exc:
         print(f"[api] pyaedt NOT installed: {exc}")
         return 2
-
-    from ansys.aedt.core import Hfss
 
     print(f"[api] pyaedt {getattr(ac, '__version__', '?')}  ({Path(ac.__file__).parent})")
     need_hfss = ["insert_design", "create_setup", "create_linear_count_sweep",
