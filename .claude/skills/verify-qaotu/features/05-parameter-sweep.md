@@ -1,49 +1,68 @@
-# 扫参（`sweep stage1|stage2|final`）
+# 扫参（`sweep stage1|stage2|final|bridge-ab`）
 
 用户生成一批网表加批处理脚本，拿到内网机器求解，然后手工填回 Qc/f。
+四个子命令都只生成文件，不求解；网表是唯一导出格式。
 
 ## 子功能
 
 - `stage1`——扫一个公共耦合长度（Qc）。
-- `stage2`——每颗比特在自己的基准腔长 ±span 下扫，用第一阶段选定的耦合；
-  消费 stage1 CSV。
-- `final`——用选定腔长建一个带桥复核模型。
-- `bridge-ab`——3 比特桥影响标定。
-- GUI 第 ④ 页——同样的表，带 CSV 导入和自动选值。
+- `stage2`——每颗比特在自己的基准腔长 ±span 下扫；耦合值来自
+  `--chosen-couplings`，或从 stage1 CSV 的每单元最后一个非空值读取。
+- `final`——用选定腔长/耦合生成复核网表；`--bridges` 才让批处理建桥。
+- `bridge-ab`——3 比特桥影响标定；输出 `with_bridges/`、`without_bridges/`
+  与 `compare.csv`。
+- GUI 第 ④ 页——同样的三张表，带 CSV 导入和自动选值。
+
+包目录默认 `projects/Qaotu/src/out/sweep/`，名字
+`sweep_<stage>_<tag>_<YYYYMMDD_HHMMSS>`，`tag` 默认 `qaotu`。
+每次都带 `--no-anchor` 导出；每份网表是 `qaotu-netlist`，并注入
+`meta.sweep`（stage、bridge_state、扫过的值）。
+
+注意：导出端总是声明桥（见功能 02），所以“无桥”只体现在批处理不传渲染端
+`--bridges`；`meta.sweep.bridge_state` 记录的是意图。
 
 ## 怎么到达（用户视角）
 
-CLI（`python -m Qaotu.src.cli.sweep ...`）或 GUI 第 ④ 页。输出包默认写到
-`out/sweep/`，已被 git 忽略。
+CLI（`python -m Qaotu.src.cli.sweep ...`）或 GUI 第 ④ 页。
 
 ## 用 CLI 驱动
 
-最小 stage1（1 单元、2 个耦合值）足以证明生成器：
+三条离线配方，1 单元即可；都从仓库根目录、带 `PYTHONPATH=projects;.`。
 
 ```bat
-set PYTHONPATH=projects;.
 set PYTHONUTF8=1
+set OUT=projects\Qaotu\src\out\_verify\scratch\sweep
+
 .venv\Scripts\python.exe -m Qaotu.src.cli.sweep stage1 ^
-    --units 1 --lengths 4.248177mm --couplings 200um --values 200um,210um ^
-    --out projects\Qaotu\src\out\_verify\scratch\sweep1
+    --units 1 --lengths 4.248177mm --couplings 200um --values 200um,210um --out %OUT%
+
+.venv\Scripts\python.exe -m Qaotu.src.cli.sweep stage2 ^
+    --units 1 --lengths 4.248177mm --couplings 200um --chosen-couplings 210um ^
+    --span 20 --step 10 --out %OUT%
+
+.venv\Scripts\python.exe -m Qaotu.src.cli.sweep final ^
+    --units 1 --lengths 4.248177mm --couplings 200um ^
+    --chosen-lengths 4.248177mm --chosen-couplings 210um --out %OUT%
 ```
 
-通过判据，约 11 秒后退出 0：
+通过判据：
 
-- `[sweep] 完成：<包目录>`，带时间戳文件夹
-  `sweep_stage1_qsim8_<YYYYMMDD_HHMMSS>`；
-- `[sweep] 2 份 JSON；results_stage1.csv 2 行`；
-- 包里有 `stage1_coupling/cl200um.json`、`cl210um.json`、
-  `results_stage1.csv`，以及 `build_hfss.py` / `check_model.py` / `README.txt`
-  的副本。
+- stage1：`[sweep] 2 份 JSON；results_stage1.csv 2 行`；包内
+  `stage1_coupling/cl200um.json`、`cl210um.json`、`results_stage1.csv`、
+  `run_builds.bat`，根目录 `README.txt` 与 `build_hfss.py`/`check_model.py` 副本。
+- stage2：`[sweep] 5 份 JSON；results_stage2.csv 5 行`；`stage2_length/` 下有
+  `u0_L4.228177mm.json` … `u0_L4.268177mm.json` 和 `chosen_couplings.csv`。
+  `--span`/`--step` 是数字（µm），带 `um` 后缀会被 argparse 拒绝。
+- final：`final/final.json` 与 `results_final.csv`，日志里有
+  `网表 ... 实例 ... 桥 ...` 一行。
+- 每份网表 `format == "qaotu-netlist"`，`meta.sweep.stage` 是当前阶段。
 
 ## 坑与注意
 
-- 扫参只生成文件和批处理，不求解。Qc/f 要等人填 CSV。
-- `stage2` 和 `final` 需要上一阶段的 CSV；在拿到之前，`stage2 --help` 是唯一
-  便宜的证明。
+- 扫参只生成文件和批处理，不求解；Qc/f 要等人填 CSV。
+- stage2/final 不必等上一阶段 CSV：`--chosen-couplings` / `--chosen-lengths`
+  可以完全离线驱动，GUI 也是这么做的。
 - 包目录带时间戳，重跑不会覆盖。
-- 每格是网表；改了导出器就对其中一个跑
-  `build_hfss.py --netlist <文件> --check`。
-- `--out` 放 `src/out/_verify/` 可以不入 git；默认 `out/sweep/` 也被忽略，
-  但会和旧运行混在一起。
+- 默认 `out/sweep/` 相对 Qaotu（`projects/Qaotu/src/out/sweep`）；验证时用
+  `--out` 放 `src/out/_verify/`，免得和旧运行混在一起。
+- 计时不是合同：1 单元 stage1 只导出两份网表，秒数随机器变。

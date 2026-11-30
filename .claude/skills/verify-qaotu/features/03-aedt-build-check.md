@@ -5,11 +5,12 @@
 
 ## 子功能
 
-- `build_hfss.py --netlist X --check`：只校验网表合同。
+- `build_hfss.py --netlist X --check`：只校验网表合同（导出端 + 渲染端规则）。
 - `build_hfss.py --netlist X --dry-run`：打印渲染计划，不启动 AEDT。
 - `build_hfss.py --check-api`：报告本地 pyaedt API 是否可用。
 - 真实建模：`--netlist X --fresh --keep-etch [--bridges] --substrate --airbox
-  --ports --port-termination lumped_rlc --solve`。
+  --ports --port-termination lumped_rlc --solve`。可加 `--raw-etch`、
+  `--no-fillet`、`--fillet-batch N`、`--no-unite-batch`、`--verify-booleans`。
 - `check_model.py`：对 AEDT 里已打开的模型做只读清点。
 - GUI 第 ② 页（建模）与第 ③ 页（API 检查 / 模型清点）。
 
@@ -19,7 +20,7 @@
 
 ```bat
 python build_hfss.py --netlist u10_netlist.json --fresh --keep-etch ^
-       --substrate --airbox --ports --solve
+       --bridges --substrate --airbox --ports --port-termination lumped_rlc --solve
 python check_model.py
 ```
 
@@ -30,21 +31,27 @@ python check_model.py
 本机（无 AEDT）验证合同和计划：
 
 ```bat
-.venv\Scripts\python.exe projects\Qaotu\src\out\build_hfss.py --netlist "%RUN%\u10_netlist.json" --check
-.venv\Scripts\python.exe projects\Qaotu\src\out\build_hfss.py --netlist "%RUN%\u10_netlist.json" --dry-run --ports --bridges
+set PYTHONPATH=projects;.
+set PYTHONUTF8=1
+.venv\Scripts\python.exe projects\Qaotu\src\out\build_hfss.py --netlist projects\Qaotu\src\out\u10_netlist.json --check
+.venv\Scripts\python.exe projects\Qaotu\src\out\build_hfss.py --netlist projects\Qaotu\src\out\u10_netlist.json --dry-run --ports --bridges
 ```
 
-通过判据：`netlist ok: 41 instances`；dry-run 打印 `140 张构造片，unite 25 步，
-倒角目标 74，端口 2，桥 571 座`，1 秒内退出 0。
+通过判据：`netlist ok: 41 instances`；dry-run 打印
+`100 张构造片，unite 25 步，倒角目标 {'ground_C_chip': 82}，端口 2，桥 571 座（57 颗种子）`，
+1 秒内退出 0。
 
-`--check-api` 在本机退出 2，报 `pyaedt NOT installed: No module named 'ansys'`。
-这是环境事实，不是缺陷。
+`--check-api` 在本机退出 2，消息随环境变化（先试 `ansys.aedt.core`，再退回
+`pyaedt`；本机是 `No module named 'pyaedt'`）。这是环境事实，不是缺陷。
 
 ## 坑与注意
 
 - `--json` 已停用；传它会报 `旧路径已退役`。
 - `--arc` / `--fillet-after-unite` / `--fillet-um` 仍被接受但不再使用；倒角固定
-  在 unite 后按网表特征类做，`--no-fillet` 关闭。
+  在 unite 后按网表 `features` 做，`--no-fillet` 关闭。
 - 内网之外无法证明 AEDT 模型正确。`--check` 证明合同，`--dry-run` 证明计划。
-- 倒角是否成功只看 AEDT 日志的 `[fillet] ... -> OK/FAILED`。
+- 倒角验收是 **82/82**（66 基础 + 8 PF A/B + 8 支节金属尖端）；非目标真角
+  170 个。看 AEDT 日志的 `[fillet] ... -> OK/FAILED`。
+- 建模完桌面会释放；跑 `check_model.py` 前先重新打开建好的 `.aedt`。对象数
+  不建桥 58、建桥 1771。
 - 不要因为 GUI 日志是绿的就说模型检查通过；证据是 `check_model.py` 输出或 AEDT 日志。

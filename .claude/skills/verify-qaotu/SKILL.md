@@ -65,8 +65,8 @@ python build_hfss.py --netlist sample_netlist.json --fresh --substrate --airbox 
 
 sample 是 5 个实例、2 个端口、158 座桥；不带 `--solve`、`--keep-etch`。它同时验证
 合同、构造、subtract、unite 批量、批量倒角、端口、桥和失败计数，不是几何验收。
-判据：`failures=0`、`[perf] unite steps=5 calls=4`、`[perf] fillet targets=17
-calls=3 done=17`、桥 158/158。完整 10 单元、74 倒角、571 桥仍按下面的门禁和验收跑。
+判据：`failures=0`、`[perf] unite steps=5 calls=4`、`[perf] fillet targets=21
+calls=4 done=21`、桥 158/158。完整 10 单元、82 倒角、571 桥仍按下面的门禁和验收跑。
 
 离线门禁，改完先跑，每条都要 `RESULT: PASS`。并行跑整套：
 
@@ -97,7 +97,7 @@ GUI 由 agent 驱动无头自检：
 1. **动作日志**：`export.log`（`网表 ... 实例 41 桥 571`）。
 2. **合同 + 计划**：`build_hfss --netlist --check` 输出 `netlist ok: 41 instances`；
    `--dry-run` 默认输出 `100 张构造片`（65 金属 + 20 合并负片 + 15 段负片），
-   `--raw-etch` 输出 `140 张`；两者都是 unite 25 步、倒角目标 74、端口 2、桥 571。
+   `--raw-etch` 输出 `140 张`；两者都是 unite 25 步、倒角目标 82、端口 2、桥 571。
 3. **对象清点**：先打开建好的 `.aedt`（build 结束会释放 desktop，
    `check_model.py` 只连当前会话），再跑 `check_model.py`。对象总数：不建桥
    58、建桥 1771。

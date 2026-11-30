@@ -6,14 +6,17 @@
 ## 子功能
 
 - `define` 打印 `spec.py`：比特数、pitch、总线宽/缝、PF 支节数与 offset、
-  PF 基准、布桥模式，然后每个单元一行（腔长 / 耦合 / 等效 f / 目标 f）。
+  PF 基准、`bridges` 布尔值、默认网表路径，然后每个单元一行
+  （腔长 / 耦合 / 等效 f / 目标 f）。它不打印 `BRIDGE_MODE`。
 - `assemble` 在内存里构建 `QDesign`，打印每单元的耦合长度和 Q 盘圆心 x。
-- `assemble --units N` / `--pitch` / `--lengths` / `--coupling-lengths` 不改
-  `spec.py` 就能构建变体；`define` 始终显示 spec 值。
+- `--pitch` / `--lengths` / `--coupling-lengths` 不改 `spec.py` 就能构建变体。
+  `--units N` 必须同时给 N 个长度**和** N 个耦合长度；只改 `--units`
+  （N=2..9）会因默认列表仍是 10 项而失败。只有 N=1（用 `--freq`）和
+  N=10（默认）能不带覆盖值跑。
 
 ## 怎么到达（用户视角）
 
-在仓库根目录，照 README：
+在仓库根目录：
 
 ```bat
 .venv\Scripts\python.exe -m Qaotu.src.cli.run define
@@ -31,14 +34,18 @@ set PYTHONUTF8=1
 
 通过判据，两条都退出 0：
 
-- `define` 打印 `units      = 10` 和 10 行表；u0 行是 `7.0000  7.0000`
-  （等效 f 等于目标 f）。
+- `define` 打印 `units      = 10`、`out netlist = out/u10_netlist.json` 和 10 行表；
+  u0 行是 `7.0000  7.0000`（等效 f 等于目标 f）。
 - `assemble` 打印 `[array] 10 单元，pitch=2263 µm` 和 10 行
   `u<i>: cl= 200.0 µm  Q 圆心 x= ...`。
 - Q 圆心 x 按 `pitch` 均匀间隔（默认 2262.742 µm），整体以 0 为中心
-  （偏差不超过半个 pitch）。
+  （偏差不超过半个 pitch；当前约 −627 µm）。
 
 `assemble` 约 5 秒，`define` 约 1 秒。
+
+变体边界（当前真实行为，`run.py:76-82`）：只给 `--units 8` 会抛
+`ValueError: res_lengths 给了 10 个，但 n_units = 8`，退出 1。要用 8 单元必须
+同时给 8 个 `--lengths` 和 8 个 `--coupling-lengths`。
 
 ## 坑与注意
 
@@ -49,3 +56,5 @@ set PYTHONUTF8=1
   要产物证明就接着跑 `export`。
 - `--freqs` 会覆盖 `--lengths`；频率计划只通过换算出的腔长影响几何。
   λ/4 规则见 `src/CLAUDE.md`。
+- `define` 的值来自 `spec.py`；`out/panel_state.json` 更新时 GUI 用保存值，
+  但 `define` 不读它。

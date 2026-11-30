@@ -5,14 +5,19 @@
 
 ## 子功能
 
-- `run export`：写 `out/u10_netlist.json`。网表含 instances（41）、segments（58）、
-  connections（20）、splice（合并组、倒角特征类、禁区、seed_cs）、bridges（57 颗种子 /
-  571 座）、ports（2 个公式）、chips、hygiene、derived。
+- `run export`：默认写 `src/out/u10_netlist.json`。顶层字段：
+  `format/version/meta/units/variables/instances/segments/connections/splice/
+  features/bridges/ports/chips/hygiene/replica_groups/derived`，以及
+  `merged_etches`（11 组、20 个合并面）。PF/谐振器实例另带 `sheets`
+  （10 张 PF + 20 张谐振器，共 30 张）。u10：41 实例、58 段、20 连接、
+  82 个倒角特征、57 颗种子 / 571 座桥、2 个端口。
+- 桥总是随网表声明；CLI 的 `--bridges` 对导出无实际作用，渲染端再用
+  `--bridges` 决定是否建。
 - `--lengths`、`--coupling-lengths`、`--anchor-unit` + `--anchor-gap`、`--no-anchor`、
   `--pitch`、`--lbus`、`--bridge-mode`：与旧 CLI 相同。
-- 桥随网表声明；渲染端再用 `--bridges` 决定是否建。
-- 三个 hook：`export_u10_netlist`、`export_sample_netlist`、`export_swapped_netlist`
-  （测试用，`write=True` 才写盘）。
+- 四个 hook：`export_u10_netlist`、`export_sample_netlist`、
+  `export_swapped_netlist`、`export_transmon_swap_netlist`（测试用，
+  `write=True` 才写盘）。
 
 ## 怎么到达（用户视角）
 
@@ -26,22 +31,28 @@ set PYTHONUTF8=1
 set RUN=%CD%\projects\Qaotu\src\out\_verify\scratch\export
 mkdir "%RUN%"
 .venv\Scripts\python.exe -m Qaotu.src.cli.run export --units 10 --out "%RUN%\u10_netlist.json" > "%RUN%\export.log" 2>&1
-.venv\Scripts\python.exe src\out\build_hfss.py --netlist "%RUN%\u10_netlist.json" --check
-.venv\Scripts\python.exe docs\netlist-path\inspect_netlist.py "%RUN%\u10_netlist.json"
+.venv\Scripts\python.exe projects\Qaotu\src\out\build_hfss.py --netlist "%RUN%\u10_netlist.json" --check
+.venv\Scripts\python.exe projects\Qaotu\docs\netlist-path\inspect_netlist.py "%RUN%\u10_netlist.json"
 ```
 
 通过判据：
 
-- 导出退出 0，日志末尾 `网表 ... 实例 41  桥 571`。
+- 导出退出 0，日志末尾 `网表 ... 7129 KB  实例 41  桥 571`。
 - `--check` 打印 `netlist ok: 41 instances`。
-- `inspect_netlist` 打印构造片 140、unite 25、倒角目标 74、端口 2、桥 571。
+- `inspect_netlist` 打印 `格式: qaotu-netlist v1`、实例 41、段 58、连接 20、
+  特征类 7 类（期望 82）、桥 57 种子 → 571、端口 2、`渲染合同: OK`、
+  倒角目标 82、unite 25。
+- 注意口径：`inspect_netlist` 的“构造片: 140（金属 65 / 负片 75）”是
+  **不消费 `merged_etches` 的原始构造数**；渲染端 `--dry-run` 会按合并负片
+  丢 40 张，实际报 100 张。验收建模片数以 dry-run 为准。
 - 网表顶层 `format == "qaotu-netlist"`，`version == 1`。
 
 ## 坑与注意
 
 - 默认 `--out` 是 `src/out/u10_netlist.json`（受版本控制）；验证时务必传 `--out`。
 - `--json` 已停用；旧 `u10_nb*.json` 归档在 `archive/old-path/`，不要拿来比对。
-- 网表不该出现 `unary_union`、绝对 `fillet_targets`、`pyaedt`/`oEditor` 字符串；
-  合同会拒绝。
-- 导出约 15 秒、约 5.2 MB。
+- 合同拒绝绝对 `fillet_targets` 和 `aedt_commands`/`modeling_steps` 字段；
+  它不拒绝字面量 `unary_union`——导出端本来就用一次 Shapely union 生成
+  `merged_etches`，这是设计的一部分。
+- 导出约 20 秒、约 7.3 MB。
 - 沙箱 Bash 禁止写仓库外路径；`--out` 放 `src/out/_verify/`。
