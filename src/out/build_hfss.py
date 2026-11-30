@@ -2835,6 +2835,8 @@ def merged_etch_plan(netlist: dict, raw_etch: bool = False):
                 failures.append(f"merged_etch {gid}: surface {k} 外环退化")
                 ok = False
                 break
+            # 合并面可带导出端拟合的弧段；没有或建弧失败时 add_sheet 回落点列。
+            rings = _attach_ring_arcs(rings, surf)
             name = gid if len(surfaces) == 1 else f"{gid}_{k}"
             group_sheets.append({"name": name, "member": None, "chip": chip,
                                  "z_um": z, "rings": rings, "subtract": True})
@@ -3362,7 +3364,7 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                 etches.setdefault(sh["chip"], []).append(made)
         _PART_CS = "Global"
         n_arc_sheets = sum(
-            1 for s in sheets
+            1 for s in list(sheets) + list(merged_sheets)
             if any(isinstance(r, dict) and r.get("arc_segments")
                    for r in (s.get("rings") or [])))
         _perf_record(timings, "construct", time.perf_counter() - t,

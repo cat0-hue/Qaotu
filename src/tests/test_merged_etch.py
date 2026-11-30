@@ -18,7 +18,7 @@ import json
 import sys
 from pathlib import Path
 
-from shapely.geometry import Polygon
+from shapely.geometry import Point, Polygon
 from shapely.ops import unary_union
 
 from Qaotu.src.exporters import netlist as NL
@@ -249,6 +249,57 @@ def test_merged_etch_absent_when_disabled():
     assert NL.check_netlist_contract(data) == []
     use, merged, drop, _ = BH.merged_etch_plan(data)
     assert (use, merged, drop) == (False, [], set())
+
+
+def test_merged_surfaces_arc_fit_within_gates():
+    """合并面写出的弧段必须过同一套门禁；没写弧的环保留点列。"""
+    checked = 0
+    for name in ("u10", "sample", "swapped"):
+        data = _netlist(name)
+        for g in _groups(data):
+            if g["status"] != "ok":
+                continue
+            for surf in g["merged_surfaces"]:
+                entries = [(surf["exterior"], surf.get("arc_segments"))]
+                hole_arcs = surf.get("hole_arc_segments") or []
+                for hi, hole in enumerate(surf.get("holes") or []):
+                    entries.append((hole, hole_arcs[hi] if hi < len(hole_arcs) else None))
+                for pts, segs in entries:
+                    if not segs:
+                        continue
+                    checked += 1
+                    body = NL._ring_body(pts)
+                    assert len(segs) * NL.ARC_MIN_REDUCTION <= len(body), (
+                        f"{name}:{g['group']} 段数未减半")
+                    orig = Polygon([tuple(map(float, p)) for p in pts])
+                    recon = Polygon(NL._segments_to_points(segs))
+                    assert orig.is_valid and recon.is_valid, (name, g["group"])
+                    area = abs(recon.area - orig.area) / orig.area
+                    sym = orig.symmetric_difference(recon).area / orig.area
+                    haus = orig.hausdorff_distance(recon)
+                    dev = max(recon.exterior.distance(Point(tuple(map(float, p))))
+                              for p in pts)
+                    assert area <= NL.ARC_GATE_AREA_REL and sym <= NL.ARC_GATE_AREA_REL, (
+                        f"{name}:{g['group']} area={area} sym={sym}")
+                    assert haus <= NL.ARC_GATE_HAUS_UM, (name, g["group"], haus)
+                    assert dev <= NL.ARC_GATE_DEV_UM, (name, g["group"], dev)
+    assert checked, "合并负片没有写出任何弧段"
+
+
+def test_merged_etch_plan_attaches_surface_arcs():
+    """渲染端 merged_etch_plan 把合并面弧段挂到 rings；无弧仍给点列。"""
+    data = _netlist("u10")
+    use, sheets, _drop, failures = BH.merged_etch_plan(data)
+    assert use and not failures, failures
+    expected = sum(1 for g in _groups(data) for s in g["merged_surfaces"]
+                   if s.get("arc_segments"))
+    got = sum(1 for s in sheets for r in s["rings"]
+              if isinstance(r, dict) and r.get("arc_segments"))
+    assert expected and got == expected, (expected, got)
+    for s in sheets:
+        for r in s["rings"]:
+            if isinstance(r, dict):
+                assert r.get("points"), "带弧 ring 缺回退点列"
 
 
 def _strip_arc_hints(instances):

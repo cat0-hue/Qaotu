@@ -111,8 +111,10 @@ def _rings_um(geom) -> list[list[list[float]]]:
 # 直线/圆弧的环压成「直线 + 原生圆弧」，写进每个 ring 的 `arc_segments`；
 # `exterior` / `holes` 的点列原样保留，供渲染端回退与审计。
 #
-# 只处理 subtract=False 的金属轮廓（Cbit / FlipUnit / 其它金属行）。
-# 合并负片和 subtract=True 轮廓完全不碰。
+# 处理 subtract=False 的金属轮廓（Cbit / FlipUnit / 其它金属行），以及
+# merge_etches 合并后的负片面（merged_surfaces）：合并边界由 Shapely union
+# 产生、弧已离散成折线，只能先合并再对合并后的边界拟合（B 路线）。
+# 合并面渲染端直接用 exterior/holes 建 sheet，不再过卫生，故按原样拟合。
 #
 # 拟合在「卫生后的环」上做：渲染端 construct_sheets/contour_rings 实际建的就是
 # 这份点列（与 merge_etches 同一份卫生算法）。不能用未卫生的 exterior 拟合——
@@ -397,6 +399,25 @@ def _fit_ring_arcs(ring):
     if not _arc_ring_passes(body, segs, maxdev):
         return None
     return segs
+
+
+def _fit_surface_arcs(surfaces):
+    """给合并面的外环/孔拟合弧段；整环失败不写，``exterior``/``holes`` 不动。
+
+    与 ``local_rings`` 同 schema：``arc_segments`` 对应外环，``hole_arc_segments``
+    与 ``holes`` 逐项对齐，没有弧的孔为 None。合并面渲染端直接用点列建 sheet，
+    不过卫生，故这里就按 ``_geometry_rings`` 的原始点列拟合。
+    """
+    for surf in surfaces:
+        extr = _fit_ring_arcs(surf.get("exterior") or [])
+        if extr:
+            surf["arc_segments"] = extr
+        holes = surf.get("holes") or []
+        if holes:
+            hole_arcs = [_fit_ring_arcs(h) for h in holes]
+            if any(hole_arcs):
+                surf["hole_arc_segments"] = hole_arcs
+    return surfaces
 
 
 def _row_comp(design, row):
@@ -924,7 +945,7 @@ def merge_etches(instances: list[dict], hygiene: dict | None = None) -> list[dic
                 status = "fallback"
                 b["error"] = f"{type(exc).__name__}: {exc}"
             else:
-                merged = _geometry_rings(union)
+                merged = _fit_surface_arcs(_geometry_rings(union))
                 if not merged:
                     status = "fallback"
                 merged_points = sum(
