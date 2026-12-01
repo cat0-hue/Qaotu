@@ -1809,12 +1809,14 @@ def assert_netlist_pf_ab_sharp(netlist: dict):
                     assert near, f"PF 轮廓上 A/B {p} 不是顶点（疑似已预倒）"
 
 
-def assert_step2_fillet_classes(netlist: dict, u10: bool = True):
-    """步骤 2 倒角特征类：5N+4n = 66 类目标 + PF A/B 2n = 8，共 74；A/B 不再 pending。
+U10_STUB_TIP_METAL_PER_STUB = 2
 
-    74 vs 66：66 是旧路径/步骤 1 的地面目标（每单元 短接端 2 + Cbit C/D 2 + 23° 尖角 1；
-    每根支节 末端 2 + 基部 C/D 2）。用户决定 PF A/B 也倒 1.5 µm、改在 AEDT 里沿边倒，
-    于是每根支节 T 结再加 2 个金属角：4 根 × 2 = 8（数自网表 stub 段 / fillet_check.ab_points）。
+
+def assert_step2_fillet_classes(netlist: dict, u10: bool = True):
+    """步骤 2 倒角特征类：5N + 8n = 82（N=10, n=4）。
+
+    66 = 5N+4n 是旧路径/步骤 1 的地面目标；之后每根支节再加 4 个：
+    PF A/B 的 T 结金属角 2 个，以及缝隙末端与中心导体之间的直角 2 个。
     """
     from Qaotu.src import spec
     n_units, n_stubs = _netlist_n_units_stubs(netlist)
@@ -1835,13 +1837,14 @@ def assert_step2_fillet_classes(netlist: dict, u10: bool = True):
         assert r is not None and abs(float(r) - 1.5) <= 1e-9, f"A/B 半径应为 1.5 µm：{it}"
     n_ab_geom = len(netlist_pf_ab_points(netlist)) if n_stubs else 0
     got = fillet_feature_total(netlist)
-    exp = 5 * n_units + 4 * n_stubs + U10_PF_AB_PER_STUB * n_stubs
+    exp = (5 * n_units + 4 * n_stubs + U10_PF_AB_PER_STUB * n_stubs
+           + U10_STUB_TIP_METAL_PER_STUB * n_stubs)
     assert n_ab_geom == U10_PF_AB_PER_STUB * n_stubs, (n_ab_geom, n_stubs)
     assert got == exp, (
-        f"倒角特征类合计 {got}，应为 5N+4n+2n = {5 * n_units + 4 * n_stubs}+{n_ab_geom} = {exp}"
+        f"倒角特征类合计 {got}，应为 5N+8n = {5 * n_units + 4 * n_stubs}+{n_ab_geom}+{2 * n_stubs} = {exp}"
         f"（N={n_units}, n={n_stubs}）")
     if n_units == 10 and n_stubs == 4:
-        assert exp == U10_FILLET_TOTAL_STEP2 == U10_FILLET_TOTAL + 8
+        assert exp == U10_FILLET_TOTAL_MODEL == U10_FILLET_TOTAL + 16
 
 
 def assert_plan_fillets_pf_ab(plan: dict):

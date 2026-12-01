@@ -125,7 +125,7 @@ def test_selfcheck_bridge_breakdown_names_missing_segments():
 
 
 def test_selfcheck_ab_asserts():
-    """A/B：pending → 红；导出端预倒参数 → 红；按特征类 2/支节 → 74 且计划列出 A/B（绿）。"""
+    """A/B：pending → 红；导出端预倒参数 → 红；按特征类 2/支节 → 82 且计划列出 A/B（绿）。"""
     d = _netlist()
     d["splice"]["fillet"]["pending"] = [{"class": "pf_metal_AB", "radius_um": 1.5, "status": "pending"}]
     _expect_red(lambda: ah.assert_step2_fillet_classes(d), "pending")
@@ -134,7 +134,7 @@ def test_selfcheck_ab_asserts():
     _expect_red(lambda: ah.assert_netlist_pf_ab_sharp(d), "预倒角")
     d = _fixed_ab(_netlist())
     ah.assert_step2_fillet_classes(d)
-    assert ah.fillet_feature_total(d) == 74
+    assert ah.fillet_feature_total(d) == ah.U10_FILLET_TOTAL_MODEL == 82
     ah.assert_plan_fillets_pf_ab(ah.plan_netlist(d))
     ah.assert_netlist_pf_ab_sharp(d)
 
