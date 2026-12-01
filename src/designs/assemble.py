@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""designs/assemble.py —— 8 比特 PF 阵列的 QM 装配。
+"""designs/assemble.py —— n 比特 PF 阵列的 QM 装配。
 
 只做"把器件拼起来"，不含导出/建模逻辑：
 
