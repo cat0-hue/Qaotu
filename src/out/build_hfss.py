@@ -2939,6 +2939,16 @@ def _draw_ground(hfss, chip: str, info: dict) -> str:
                                            "z_um": float(info.get("z_um", 0.0))})
 
 
+def _etch_names(items):
+    """把负片记录归一成 AEDT 对象名列表。
+
+    ``etches`` 里存 ``(对象名, etch_group)``（``--keep-etch`` 合并需要组名），
+    而 ``subtract`` / ``delete`` 只接受对象名。纯名字原样保留，顺序不变。
+    """
+    return [item[0] if isinstance(item, (tuple, list)) else item
+            for item in items or []]
+
+
 def _draw_sheet_list(hfss, sheets, metals, etches, name_of, failures):
     """在当前 CS 里画一组 sheet；返回 [(sheet, 对象名或 None)]，顺序不变。
 
@@ -3209,7 +3219,8 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         t_sub = t_clean = 0.0
         for chip in chips:
             gnd = name_of[f"ground_{chip}"]
-            tools = etches.get(chip, []) + metals.get(chip, [])
+            # 负片存的是 (名字, 组)；AEDT 只认名字，不能把元组直接交给 subtract。
+            tools = _etch_names(etches.get(chip, [])) + metals.get(chip, [])
             if not tools:
                 continue
             t = time.perf_counter()
@@ -3234,7 +3245,7 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
             t = time.perf_counter()
             if etches.get(chip) and not cfg.get("keep_etch"):
                 try:
-                    hfss.modeler.delete([n for n, _ in etches[chip]])
+                    hfss.modeler.delete(_etch_names(etches[chip]))
                 except Exception as exc:                    # noqa: BLE001
                     failures.append(f"delete etches {chip}: {type(exc).__name__}")
             elif etches.get(chip):
