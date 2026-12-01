@@ -83,6 +83,12 @@ python check_model.py
 | 长 AEDT 会话中途的对象/几何检查只用 `hfss.modeler.oeditor`，禁止 `hfss.modeler[name]`（pyaedt 会整模型解析，能把会话带死） | `tests/test_source_guards.py`（AST 检查受守卫函数） |
 | 组件角色由装配层写进 `metadata["qaotu"]`；导出端不得按 `u{i}_*` 名字枚举，`--keep-etch` 读网表 `etch_group` | `tests/test_source_guards.py`（`test_exporter_does_not_enumerate_component_names`、`test_keep_etch_uses_declared_group`） |
 | 离线套件清单只在 `tests/run_all.py` 的 `QUICK`/`SLOW` 维护 | 架构：SKILL/runbook 只引用命令，不再复制清单 |
+| 改代码的提交必须同时更新 `CHANGES.md` | `tests/test_changelog_sync.py`（查 HEAD 提交的文件清单） |
+| 新增测试必须注册进 `run_all` 或写进 `EXEMPT` 并给理由 | `tests/test_suite_registry.py`（扫 `test_*.py` 对照清单） |
+| 特性与修复在命名分支上，main 只通过合并推进 | 流程约束，代理任务必须写明分支（无静态检查） |
+| `etches` 条目是 `(名字, 组)` 元组，消费前用 `_etch_names` | `tests/test_source_guards.py` |
+| 文档、注释、commit message 用中文 | 流程约束 |
+| AEDT 边界 API 的坐标字段（`IntLine`）只收数字；API 报错先读 Message Manager 原文，不要只改用数字几何绕过 | 文档规则（原型已验证，暂无静态门禁） |
 
 ## Common failure signatures
 
@@ -96,6 +102,9 @@ python check_model.py
 | `GetMeshOpNames` / `omeshmodule` missing | pyaedt version path differs; fall back to `oDesign.GetModule("MeshSetup")` |
 | Eigenmode port has no excitation | expected: `--ports` assigns 50 Ω lumped RLC |
 | airbox top not flush | `--airbox` uses `z0=-t_base`, `z1=z_flip+t_flip` |
+| `AssignLumpedPort` 报 `Length of port lines must be greater than zero` | `IntLine` 只收数字；变量名/算术表达式不会被求值。面可以表达式建，积分线在赋值时用活的设计值数值化；端口位置若随扫描变量移动，更新后要重新赋端口或锚在变量无关位置。证据（内网 AEDT 2024.2 实测）：数字面/数字积分线与表达式面/数字积分线通过；积分线用变量名或算术表达式全部失败；同一张面只换数字积分线重试通过 |
+
+AEDT API 抛 `GrpcApiError` 时，包装异常本身没有信息；原始错误在 Message Manager / `GetMessages`，先拿原文再下结论。
 
 ## Do not
 
