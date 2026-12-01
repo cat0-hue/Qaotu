@@ -612,5 +612,34 @@ def test_unite_verification_detects_surviving_tools():
     assert BH._unite_leftovers(["b"], {"a"}) == []
 
 
+# ---------------- 5b) 负片记录：subtract 只吃对象名 ----------------
+
+def test_etch_names_normalizes_group_records_and_plain_names():
+    """etches 存 (名字, 组)，也兼容纯名字；交给 subtract 的 tools 全是字符串。"""
+    etches = {"C_chip": [("etch_C_chip", "etch_C_chip"),
+                         ("etch_C_chip_u0", "etch_C_chip")],
+              "Q_chip": ["etch_Q_chip_u0"]}
+    metals = {"C_chip": ["bus_pf"]}
+    tools = BH._etch_names(etches["C_chip"]) + metals["C_chip"]
+    assert tools == ["etch_C_chip", "etch_C_chip_u0", "bus_pf"]
+    assert all(isinstance(t, str) for t in tools)
+    assert BH._etch_names(etches["Q_chip"]) == ["etch_Q_chip_u0"]
+    assert BH._etch_names(None) == []
+
+
+def test_draw_sheet_list_records_groups_and_subtract_gets_names():
+    """_draw_sheet_list 记 (名字, 组)；归一后的 tools 不得混入元组。"""
+    m = _Modeler()
+    sheets = [{"name": "etch_C_chip", "chip": "C_chip", "subtract": True,
+               "etch_group": "etch_C_chip", "z_um": 0.0,
+               "rings": [[(0, 0), (10, 0), (10, 10), (0, 10)]]}]
+    etches, metals, name_of, failures = {}, {}, {}, []
+    BH._draw_sheet_list(_HFSS(m), sheets, metals, etches, name_of, failures)
+    assert etches["C_chip"] == [("etch_C_chip", "etch_C_chip")], etches
+    tools = BH._etch_names(etches["C_chip"]) + ["bus_pf"]
+    assert tools == ["etch_C_chip", "bus_pf"], tools
+    assert all(isinstance(t, str) for t in tools)
+
+
 if __name__ == "__main__":
     run_as_script(globals())

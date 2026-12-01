@@ -114,5 +114,61 @@ def test_renderer_ports_do_not_read_pf_params():
     assert "L_bus_um" not in body
 
 
+def _is_hfss_modeler_subtract(node) -> bool:
+    """``hfss.modeler.subtract(...)``：只认带 modeler 属性链的调用。"""
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if not (isinstance(func, ast.Attribute) and func.attr == "subtract"):
+        return False
+    return isinstance(func.value, ast.Attribute) and func.value.attr == "modeler"
+
+
+def subtract_tool_expressions(source: str) -> list[str]:
+    """返回每个 ``hfss.modeler.subtract`` 第二位实参的源码。
+
+    tools 是变量时取它所在函数内的赋值表达式：负片存 ``(名字, 组)``，
+    tools 里出现 ``etches`` 就必须先经 ``_etch_names`` 归一。
+    """
+    tree = ast.parse(source)
+    out = []
+    for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+        assigned: dict[str, list] = {}
+        for sub in ast.walk(fn):
+            if isinstance(sub, ast.Assign):
+                for tgt in sub.targets:
+                    if isinstance(tgt, ast.Name):
+                        assigned.setdefault(tgt.id, []).append(sub.value)
+        for sub in ast.walk(fn):
+            if not _is_hfss_modeler_subtract(sub) or len(sub.args) < 2:
+                continue
+            arg = sub.args[1]
+            values = assigned.get(arg.id, []) if isinstance(arg, ast.Name) else []
+            if values:
+                out.extend(ast.get_source_segment(source, v) or "" for v in values)
+            else:
+                out.append(ast.get_source_segment(source, arg) or "")
+    return out
+
+
+def test_subtract_tools_do_not_take_etch_records_raw():
+    """负片存 (名字, 组)；tools 里出现 etches 时必须先经 _etch_names。"""
+    exprs = subtract_tool_expressions(BUILD.read_text(encoding="utf-8"))
+    assert exprs, "找不到 hfss.modeler.subtract 的 tools 实参"
+    bad = [e for e in exprs if "etches" in e and "_etch_names" not in e]
+    assert bad == [], f"subtract 直接吃了 etches 记录：{bad}"
+
+
+def test_subtract_guard_catches_the_past_bug():
+    """用出问题时的写法证明守卫会红。"""
+    bad = '''
+def render(hfss, etches, metals, chip):
+    tools = etches.get(chip, []) + metals.get(chip, [])
+    hfss.modeler.subtract(gnd, tools, keep_originals=True)
+'''
+    exprs = subtract_tool_expressions(bad)
+    assert any("etches" in e and "_etch_names" not in e for e in exprs), exprs
+
+
 if __name__ == "__main__":
     run_as_script(globals())
