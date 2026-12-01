@@ -244,7 +244,7 @@ def bridge_ab(args) -> int:
     pkg = _make_pkg(args.out, tag)
     print(f"[sweep] 生成 {pkg}", flush=True)
     _copy_scripts(pkg)
-    shutil.copy2(HERE / "cli/sweep_compare.py", pkg / "compare_bridge_ab.py")
+    shutil.copy2(HERE / "sweep_compare.py", pkg / "compare_bridge_ab.py")
 
     rows = []
     states = (("with_bridges", True, "wb"), ("without_bridges", False, "nb"))
