@@ -26,6 +26,13 @@ from ..toolbox_python.console import safe_console
 HERE = Path(__file__).resolve().parent
 OUT = HERE.parent / "out"
 
+# 页①“导出样片”：固定样片走各自 hook；u10 仍是原来的 spec 默认导出。
+SAMPLE_DESIGN_FILES = {
+    "sample": "sample_netlist.json",
+    "swapped": "swapped_netlist.json",
+    "transmon": "transmon_swap_netlist.json",
+}
+
 
 def cmd_define(args) -> int:
     print("=" * 68)
@@ -96,6 +103,23 @@ def cmd_assemble(args) -> int:
 
 def cmd_export(args) -> int:
     from ..exporters import export_ir
+    design = getattr(args, "design", "u10")
+    if design != "u10":
+        hooks = {
+            "sample": export_ir.export_sample_netlist,
+            "swapped": export_ir.export_swapped_netlist,
+            "transmon": export_ir.export_transmon_swap_netlist,
+        }
+        data = hooks[design](bridge_mode=args.bridge_mode)
+        out = (Path(args.out) if args.out
+               else export_ir.HANDOFF_DIR / SAMPLE_DESIGN_FILES[design])
+        export_ir._write_json(data, out)
+        n_bridges = sum(int(s.get("n") or 0)
+                        for s in data["bridges"].get("seeds") or [])
+        print(f"网表 {out}  {out.stat().st_size / 1024:.0f} KB  "
+              f"实例 {len(data['instances'])}  桥 {n_bridges}")
+        return 0
+
     argv = ["--units", str(args.units), "--pitch", args.pitch,
             "--n", str(args.n), "--lbus", args.lbus,
             "--l-stub", args.l_stub,
@@ -183,6 +207,9 @@ def main(argv=None) -> int:
                     help="逗号分隔的每单元腔长；缺省用 spec.RES_LENGTHS")
 
     p3 = sub.add_parser("export", help="③ 导出 JSON")
+    p3.add_argument("--design", choices=("u10", "sample", "swapped",
+                                         "transmon"), default="u10",
+                    help="u10=按 spec 默认；其余导出固定样片，忽略 --units 等")
     p3.add_argument("--units", type=int, default=spec.UNITS)
     p3.add_argument("--pitch", default=spec.PITCH)
     p3.add_argument("--n", type=int, default=spec.PF_OPTS["n_stubs"])

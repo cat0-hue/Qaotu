@@ -11,6 +11,7 @@
     python projects/src/out/panel.py          # 有 tkinter 就开窗口，否则文字菜单
     python projects/src/out/panel.py --menu   # 强制文字菜单
     python projects/src/out/panel.py --selftest
+    python projects/src/out/panel.py --summary out/u10_netlist.json
 
 四个页签
 --------
@@ -31,7 +32,9 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
+import math
 import os
 import queue
 import re
@@ -57,6 +60,23 @@ QSIM8 = HERE.parent                             # src
 PROJECT_ROOT = QSIM8.parent.parent              # 含 Qaotu 包的目录（本快照 projects/Qaotu）
 SPEC_PATH = QSIM8 / "spec.py"
 STATE_FILE = HERE / "panel_state.json"
+# 建模选项与撤销快照单独落盘：不进受版本控制的 panel_state.json。
+BUILD_STATE_FILE = HERE / "panel_build_state.json"
+UNDO_FILE = HERE / "panel_undo.json"
+
+# 页①的设计样片；transmon 的交付文件名沿用现有 transmon_swap_netlist.json。
+SAMPLE_DESIGNS = {
+    "u10": "10 比特",
+    "sample": "单腔小样",
+    "swapped": "换组件",
+    "transmon": "换比特结构",
+}
+SAMPLE_FILES = {
+    "u10": "u10_netlist.json",
+    "sample": "sample_netlist.json",
+    "swapped": "swapped_netlist.json",
+    "transmon": "transmon_swap_netlist.json",
+}
 
 
 def _find_repo(start: Path) -> Path:
@@ -93,18 +113,21 @@ BUILTIN_STATE = dict(
     target_qc=[None] * 10,
     sim_freqs=[None] * 10,
     slope_ghz_mm=1.64,
+    eigen_min_ghz=None,
+    eigen_modes=None,
+    eigen_passes=None,
+    eigen_delta=None,
+    port_termination="lumped_rlc",
+    port_ohm=None,
 )
 
 DEFAULT_BUILD = dict(
     fresh=True,
-    arc=True,
-    fillet_after=True,
-    fillet_um=1.5,
+    no_fillet=False,
     keep_etch=True,
     substrate=True,
     airbox=True,
     ports=True,
-    port_termination="lumped_rlc",
     solve=True,
     bridges=False,
     color=True,
@@ -116,6 +139,16 @@ DEFAULT_BUILD = dict(
     project_dir=r"D:\hch\aedt_work",
     reuse_project=False,
 )
+
+# 预设只放真正不同的几组；“自定义”表示不合任何预设。
+BUILD_PRESETS = {
+    "正式建模": dict(DEFAULT_BUILD),
+    "快速冒烟": dict(no_fillet=True, keep_etch=False, substrate=False,
+                    airbox=False, ports=False, solve=False, bridges=False),
+    "只建金属+地": dict(no_fillet=False, keep_etch=False, substrate=False,
+                       airbox=False, ports=False, solve=False, bridges=False),
+}
+PRESET_NAMES = list(BUILD_PRESETS) + ["自定义"]
 
 _FREQ_CODE = (
     "import json,sys\n"
@@ -186,6 +219,38 @@ def _float_or_none(value):
         return float(str(value).strip())
     except (TypeError, ValueError):
         return None
+
+
+def _positive_float_or_none(value):
+    v = _float_or_none(value)
+    return v if v is not None and math.isfinite(v) and v > 0 else None
+
+
+def _positive_int_or_none(value):
+    try:
+        v = int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return None
+    return v if v > 0 else None
+
+
+def _choice_or_default(value, choices, default):
+    return value if value in choices else default
+
+
+def normalize_solve_opts(data: dict) -> dict:
+    """求解设置归一化；空值表示交给渲染端默认。"""
+    data = data or {}
+    return {
+        "eigen_min_ghz": _positive_float_or_none(data.get("eigen_min_ghz")),
+        "eigen_modes": _positive_int_or_none(data.get("eigen_modes")),
+        "eigen_passes": _positive_int_or_none(data.get("eigen_passes")),
+        "eigen_delta": _positive_float_or_none(data.get("eigen_delta")),
+        "port_termination": _choice_or_default(
+            data.get("port_termination"), ("lumped_rlc", "impedance"),
+            "lumped_rlc"),
+        "port_ohm": _positive_float_or_none(data.get("port_ohm")),
+    }
 
 
 def _length_by_slope(length_mm, f_sim, f_target, slope_ghz_mm=1.64):
@@ -325,6 +390,7 @@ def _normalize(st: dict) -> dict:
         st["slope_ghz_mm"] = float(st.get("slope_ghz_mm") or 1.64)
     except Exception:                                   # noqa: BLE001
         st["slope_ghz_mm"] = 1.64
+    st.update(normalize_solve_opts(st))
     return st
 
 
@@ -343,7 +409,9 @@ def load_state() -> dict:
                             "bridge_mode", "anchor_on", "anchor_unit",
                             "anchor_gap", "ask_export_path",
                             "ask_build_json", "sim_freqs",
-                            "slope_ghz_mm"):
+                            "slope_ghz_mm", "eigen_min_ghz", "eigen_modes",
+                            "eigen_passes", "eigen_delta",
+                            "port_termination", "port_ohm"):
                     if key in saved:
                         st[key] = saved[key]
                 src = "界面上次保存"
@@ -392,12 +460,18 @@ def export_cmd(st: dict, bridges: bool, out_path: Path) -> list[str]:
     return cmd
 
 
+def sample_export_cmd(design: str, out_path: Path) -> list[str]:
+    """页①“导出样片”：固定样片走 CLI 的 --design，不读页面表格。"""
+    return [_python(), "-m", "Qaotu.src.cli.run", "export",
+            "--design", design, "--out", str(out_path)]
+
+
 def build_cmd(opts: dict) -> list[str]:
     opts = dict(DEFAULT_BUILD, **opts)
     cmd = [_python(), str(HERE / "build_hfss.py"), "--netlist", str(opts["json"])]
     if opts.get("fresh"):
         cmd.append("--fresh")
-    if not opts.get("fillet_after", True):
+    if opts.get("no_fillet"):
         cmd.append("--no-fillet")
     if opts.get("keep_etch"):
         cmd.append("--keep-etch")
@@ -408,9 +482,21 @@ def build_cmd(opts: dict) -> list[str]:
     if opts.get("airbox"):
         cmd.append("--airbox")
     if opts.get("ports"):
-        cmd += ["--ports", "--port-termination", opts.get("port_termination", "lumped_rlc")]
+        cmd.append("--ports")
     if opts.get("solve"):
         cmd.append("--solve")
+        sol = normalize_solve_opts(opts)
+        cmd += ["--port-termination", sol["port_termination"]]
+        for flag, key, integer in (
+                ("--eigen-min-ghz", "eigen_min_ghz", False),
+                ("--eigen-modes", "eigen_modes", True),
+                ("--eigen-passes", "eigen_passes", True),
+                ("--eigen-delta", "eigen_delta", False),
+                ("--port-ohm", "port_ohm", False)):
+            value = sol[key]
+            if value is None:
+                continue
+            cmd += [flag, str(int(value)) if integer else f"{float(value):g}"]
     if not opts.get("color", True):
         cmd.append("--no-color")
     if opts.get("dry_run"):
@@ -427,6 +513,17 @@ def build_cmd(opts: dict) -> list[str]:
         if value not in (None, ""):
             cmd += [flag, str(value)]
     return cmd
+
+
+def preflight_cmds(opts: dict) -> list[tuple[list[str], str]]:
+    """开跑前体检：先合同，再 dry-run；后一步只在前面成功时执行。"""
+    check = build_cmd(dict(opts, check_only=True, dry_run=False))
+    dry_opts = dict(opts, solve=False, dry_run=True, check_only=False)
+    for key in ("eigen_min_ghz", "eigen_modes", "eigen_passes",
+                "eigen_delta", "port_ohm"):
+        dry_opts[key] = None
+    dry = build_cmd(dry_opts)
+    return [(check, "预飞：校验合同"), (dry, "预飞：dry-run 计划")]
 
 
 def check_model_cmd() -> list[str]:
@@ -539,6 +636,698 @@ def _numeric_steps(start: float, stop: float, step: float) -> list[float]:
     return out
 
 
+# ================================================================== 纯函数层
+# GUI 只取值和显示；下面这些函数进 --selftest 和 tests/test_gui_panel.py。
+def netlist_hints(summary: dict, opts: dict) -> list[str]:
+    """最多两条勾选提示；不阻断。"""
+    if not summary or not summary.get("ok"):
+        return []
+    hints = []
+    if summary.get("bridges") and not opts.get("bridges"):
+        hints.append("网表有桥，但未勾选空气桥 (--bridges)")
+    if summary.get("ports") == 0 and opts.get("ports"):
+        hints.append("网表没有端口，但勾选了端口 (--ports)")
+    if opts.get("solve") and not opts.get("ports"):
+        hints.append("勾选了求解，但未勾选端口 (--ports)")
+    return hints[:2]
+
+
+_HFSS_MODULE = None
+
+
+def netlist_contract_problems(data: dict):
+    """用同目录 build_hfss.check_netlist 做合同检查；导入失败返回 None。"""
+    global _HFSS_MODULE
+    if not isinstance(data, dict):
+        return None
+    try:
+        if _HFSS_MODULE is None:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location(
+                "qaotu_panel_build_hfss", HERE / "build_hfss.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _HFSS_MODULE = module
+        return list(_HFSS_MODULE.check_netlist(data))
+    except Exception:                                   # noqa: BLE001
+        return None
+
+
+def format_hints(summary: dict, opts: dict, problems) -> list[str]:
+    lines = []
+    if problems is not None:
+        if problems:
+            lines.append(f"合同：{len(problems)} 条问题（首条：{problems[0]}）")
+        else:
+            lines.append("合同：通过")
+    hints = netlist_hints(summary, opts)
+    if hints:
+        lines.append("提示：" + "；".join(hints))
+    return lines
+
+
+def _res_unit(inst: dict):
+    m = re.match(r"^u(\d+)_", str(inst.get("name") or ""))
+    return int(m.group(1)) if m else None
+
+
+def _merged_surface_count(block) -> int:
+    if isinstance(block, dict):
+        block = block.get("groups") or []
+    total = 0
+    for group in block or []:
+        if isinstance(group, dict) and group.get("status") == "ok":
+            total += len(group.get("merged_surfaces") or [])
+    return total
+
+
+def _chip_sizes(chips: dict) -> list[dict]:
+    out = []
+    for name, info in (chips or {}).items():
+        plan = (info or {}).get("ground_plan_um")
+        if not isinstance(plan, (list, tuple)) or len(plan) != 4:
+            continue
+        try:
+            x0, y0, x1, y1 = (float(v) for v in plan)
+        except (TypeError, ValueError):
+            continue
+        out.append({"name": name, "w_um": abs(x1 - x0),
+                    "h_um": abs(y1 - y0)})
+    return out
+
+
+def summarize_netlist(source) -> dict:
+    """网表摘要；``source`` 可以是路径或已解析的 dict。坏文件不抛异常。"""
+    path = None
+    try:
+        if isinstance(source, dict):
+            data = source
+        else:
+            path = Path(source)
+            data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("网表不是 JSON 对象")
+    except Exception as exc:                            # noqa: BLE001
+        return {"ok": False, "path": str(path) if path else "",
+                "error": f"{type(exc).__name__}: {exc}"}
+
+    instances = data.get("instances") or []
+    pf = next((i for i in instances
+               if i.get("kind") == "purcell_filter"), {})
+    res = sorted(
+        ((u, i) for i in instances
+         for u in [_res_unit(i)] if i.get("kind") == "meander_hanger"
+         and u is not None),
+        key=lambda pair: pair[0])
+    bridges = data.get("bridges") or {}
+    seeds = bridges.get("seeds") or bridges.get("runs") or []
+    seats = sum(int(s.get("n") or 0) for s in seeds
+                if isinstance(s, dict))
+    summary = {
+        "ok": True,
+        "path": str(path) if path else "",
+        "name": path.name if path else "",
+        "format": data.get("format"),
+        "version": data.get("version"),
+        "units": int((data.get("meta") or {}).get("n_units")
+                     or (data.get("splice") or {}).get("n_units")
+                     or len(res)),
+        "instances": len(instances),
+        "ports": len(data.get("ports") or []),
+        "features": len(data.get("features") or []),
+        "bridges": seats,
+        "bridge_seeds": len(seeds),
+        "merged_surfaces": _merged_surface_count(data.get("merged_etches")),
+        "chips": _chip_sizes(data.get("chips") or {}),
+        "pitch_um": _float_or_none((data.get("derived") or {}).get("pitch_um")
+                                   or (res[0][1].get("pitch_um")
+                                       if res else None)),
+        "pf": {key: pf.get(key) for key in (
+            "L_bus_um", "L_ext_um", "n_stubs", "L1_um", "L2_um", "L3_um",
+            "L4_um", "stub_offset_um", "w_um", "gap_bus_um", "w_stub_um",
+            "gap_stub_um", "d_um", "R_um")},
+        "per_unit": [{
+            "unit": u,
+            "name": inst.get("name"),
+            "arm_length_um": _float_or_none(inst.get("arm_length_um")),
+            "coupling_um": _float_or_none(inst.get("coupling_length_um")),
+        } for u, inst in res],
+        "size": 0,
+        "mtime": "",
+        "sha256": "",
+    }
+    if path is not None and path.is_file():
+        st = path.stat()
+        summary["size"] = st.st_size
+        summary["mtime"] = time.strftime("%Y-%m-%d %H:%M:%S",
+                                         time.localtime(st.st_mtime))
+        summary["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return summary
+
+
+def format_pf_params(summary: dict) -> str:
+    pf = (summary or {}).get("pf") or {}
+    return (
+        f"PF: L_bus={_fmt_num(pf.get('L_bus_um'))} "
+        f"L_ext={_fmt_num(pf.get('L_ext_um'))} n_stubs={pf.get('n_stubs')} "
+        f"stub_offset={_fmt_num(pf.get('stub_offset_um'))}\n"
+        "    L1..L4=" + "/".join(_fmt_num(pf.get(k)) for k in
+                               ("L1_um", "L2_um", "L3_um", "L4_um"))
+        + f"   w={_fmt_num(pf.get('w_um'))} "
+          f"gap_bus={_fmt_num(pf.get('gap_bus_um'))} "
+          f"w_stub={_fmt_num(pf.get('w_stub_um'))} "
+          f"gap_stub={_fmt_num(pf.get('gap_stub_um'))} "
+          f"d={_fmt_num(pf.get('d_um'))} R={_fmt_num(pf.get('R_um'))} (µm)")
+
+
+def format_summary(summary: dict, per_unit: bool = True) -> str:
+    if not summary or not summary.get("ok"):
+        return "网表摘要：读取失败（" + str((summary or {}).get("error", "未知")) + "）"
+    lines = [
+        f"格式: {summary.get('format')} v{summary.get('version')}",
+        f"比特: {summary['units']}   实例: {summary['instances']}   "
+        f"端口: {summary['ports']}",
+        f"桥: {summary['bridges']} 座 / {summary['bridge_seeds']} 颗种子   "
+        f"特征: {summary['features']}   合并负片面: {summary['merged_surfaces']}",
+    ]
+    if summary.get("chips"):
+        lines.append("芯片: " + "; ".join(
+            f"{c['name']} {c['w_um']:.1f}×{c['h_um']:.1f} µm"
+            for c in summary["chips"]))
+    lines.extend(format_pf_params(summary).splitlines())
+    if per_unit:
+        for row in summary.get("per_unit") or []:
+            lines.append(
+                f"  u{row['unit']}: arm={_fmt_num(row['arm_length_um'])} µm  "
+                f"coupling={_fmt_num(row['coupling_um'])} µm")
+    if summary.get("sha256"):
+        lines.append(
+            f"文件: {summary['size'] / 1024:.0f} KB  mtime={summary['mtime']}  "
+            f"sha256={summary['sha256'][:12]}")
+    return "\n".join(lines)
+
+
+def _fmt_num(value) -> str:
+    if value is None:
+        return "—"
+    try:
+        return f"{float(value):g}"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def consistency_diffs(state: dict, summary: dict) -> list[str]:
+    """页①当前设计 vs 已选网表：只比单位、pitch、支节数、L_bus、逐单元耦合。"""
+    if not summary or not summary.get("ok"):
+        return []
+    diffs = []
+    units = int(state.get("units") or 0)
+    if units != int(summary.get("units") or 0):
+        diffs.append(f"比特数 设计 {units} / 网表 {summary.get('units')}")
+    pitch_um = float(state.get("pitch_mm") or 0) * 1000.0
+    net_pitch = summary.get("pitch_um")
+    if net_pitch is not None and abs(pitch_um - float(net_pitch)) > 1e-3:
+        diffs.append(f"pitch 设计 {pitch_um:.3f} / 网表 {float(net_pitch):.3f} µm")
+    pf = summary.get("pf") or {}
+    if int(state.get("pf_n_stubs") or 0) != int(pf.get("n_stubs") or 0):
+        diffs.append(f"PF 支节数 设计 {state.get('pf_n_stubs')} / "
+                     f"网表 {pf.get('n_stubs')}")
+    try:
+        lbus_um = _um_from(state.get("pf_l_bus"))
+    except Exception:                                   # noqa: BLE001
+        lbus_um = None
+    if lbus_um is not None and pf.get("L_bus_um") is not None:
+        if abs(lbus_um - float(pf["L_bus_um"])) > 1e-3:
+            diffs.append(f"L_bus 设计 {lbus_um:g} / 网表 {pf['L_bus_um']:g} µm")
+    net_cpl = {row["unit"]: row.get("coupling_um")
+               for row in summary.get("per_unit") or []}
+    for i, value in enumerate(state.get("coupling_um") or []):
+        net = net_cpl.get(i)
+        if net is not None and abs(float(value) - float(net)) > 1e-6:
+            diffs.append(f"u{i} 耦合 设计 {float(value):g} / 网表 {float(net):g} µm")
+    return diffs
+
+
+def _as_bool(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
+def _as_int(value, default: int) -> int:
+    try:
+        return int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_text(value, default: str) -> str:
+    if value is None:
+        return default
+    text = str(value).strip()
+    return text if text else default
+
+
+def _normalize_build_snapshot(data: dict) -> dict:
+    """建模选项落盘/恢复：坏值退回默认，旧键（arc/fillet_after/fillet_um）忽略。"""
+    data = data if isinstance(data, dict) else {}
+    opts = dict(DEFAULT_BUILD)
+    for key, default in DEFAULT_BUILD.items():
+        if key not in data:
+            continue
+        value = data[key]
+        if isinstance(default, bool):
+            opts[key] = _as_bool(value)
+        elif isinstance(default, int):
+            opts[key] = _as_int(value, default)
+        else:
+            opts[key] = _as_text(value, default)
+    if "fillet_after" in data and "no_fillet" not in data:
+        opts["no_fillet"] = not _as_bool(data["fillet_after"])
+    return opts
+
+
+def apply_build_preset(name: str, current: dict | None = None) -> dict:
+    opts = _normalize_build_snapshot(current or {})
+    preset = BUILD_PRESETS.get(name)
+    if preset:
+        for key, value in preset.items():
+            if key in opts:
+                opts[key] = value
+    return opts
+
+
+def load_build_state(path: Path) -> dict | None:
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        return _normalize_build_snapshot(data.get("options") or data)
+    except Exception:                                   # noqa: BLE001
+        return None
+
+
+def save_build_state(path: Path, opts: dict, success: dict | None = None) -> None:
+    old = {}
+    try:
+        if Path(path).is_file():
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            old = data if isinstance(data, dict) else {}
+    except Exception:                                   # noqa: BLE001
+        old = {}
+    try:
+        payload = {"version": 1,
+                   "options": _normalize_build_snapshot(opts),
+                   "last_success": (success if success is not None
+                                    else old.get("last_success"))}
+        Path(path).write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding="utf-8")
+    except Exception as exc:                            # noqa: BLE001
+        print(f"[panel] 保存建模选项失败：{exc}")
+
+
+def save_undo(path: Path, state: dict, now: str | None = None) -> dict:
+    """回填前深拷贝设计状态到 out/panel_undo.json（只保留一级）。"""
+    payload = {
+        "saved_at": now or time.strftime("%Y-%m-%d %H:%M:%S"),
+        "units": int(state.get("units") or 0),
+        "state": json.loads(json.dumps(
+            {k: v for k, v in state.items() if not k.startswith("_")},
+            ensure_ascii=False)),
+    }
+    Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2),
+                          encoding="utf-8")
+    return payload
+
+
+def load_undo(path: Path) -> dict | None:
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        if not isinstance(data.get("state"), dict):
+            return None
+        data.setdefault("units", data["state"].get("units"))
+        data.setdefault("saved_at", "")
+        return data
+    except Exception:                                   # noqa: BLE001
+        return None
+
+
+def undo_label(undo: dict | None) -> str:
+    if not undo:
+        return "撤销上次采用（无快照）"
+    return (f"撤销上次采用（{undo.get('saved_at') or '—'}，"
+            f"{undo.get('units')} 单元）")
+
+
+def merge_sweep_choices(state: dict, couplings, lengths):
+    """页④选用值 → 页①设计状态；空值沿用当前值，清空仿真 f。"""
+    new = json.loads(json.dumps(state))
+    n = int(new.get("units") or 0)
+    cpl = list(new.get("coupling_um") or [])
+    lens = list(new.get("res_lengths_mm") or [])
+    cpl = (cpl + [cpl[-1] if cpl else 200.0] * n)[:n]
+    lens = (lens + [lens[-1] if lens else 4.0] * n)[:n]
+    touched_c = touched_l = 0
+    from_sweep = partial = kept = 0
+    for i in range(n):
+        c = couplings[i] if couplings and i < len(couplings) else None
+        ln = lengths[i] if lengths and i < len(lengths) else None
+        if c is not None:
+            cpl[i] = float(c)
+            touched_c += 1
+        if ln is not None:
+            lens[i] = float(ln)
+            touched_l += 1
+        if c is not None and ln is not None:
+            from_sweep += 1
+        elif c is not None or ln is not None:
+            partial += 1
+        else:
+            kept += 1
+    new["coupling_um"] = cpl
+    new["res_lengths_mm"] = lens
+    new["sim_freqs"] = [None] * n
+    return new, {"couplings": touched_c, "lengths": touched_l,
+                 "from_sweep": from_sweep, "partial": partial, "kept": kept}
+
+
+def fill_series(count: int, start: float, stop: float | None = None,
+                step: float | None = None) -> list[float]:
+    """统一值（stop=None）或含两端的等差序列。"""
+    n = int(count)
+    if n < 0:
+        raise ValueError("单元数不能为负")
+    a = float(start)
+    if not math.isfinite(a):
+        raise ValueError("起点不是有限数字")
+    if step is not None:
+        s = float(step)
+        if not math.isfinite(s) or s <= 0:
+            raise ValueError("步长必须是正数")
+        if stop is None:
+            raise ValueError("给了步长就要给终点")
+        out, v = [], a
+        while v <= float(stop) + 1e-9 and len(out) < n:
+            out.append(round(v, 9))
+            v += s
+        return out
+    if stop is None:
+        return [a] * n
+    b = float(stop)
+    if not math.isfinite(b):
+        raise ValueError("终点不是有限数字")
+    if n == 0:
+        return []
+    if n == 1:
+        return [a]
+    return [round(a + (b - a) * i / (n - 1), 9) for i in range(n)]
+
+
+def _fill_rows(values) -> list[dict]:
+    return [{"unit": i, "raw": f"{v:g}", "value": float(v), "ok": True,
+             "reason": "", "line": i + 1}
+            for i, v in enumerate(values)]
+
+
+def parse_column(text: str, count: int, converter) -> dict:
+    """每单元参数列解析：换行 / 逗号 / 制表符、``u3:`` 指定位、``#`` 注释。
+
+    返回 ``{"ok", "rows", "values", "errors"}``；错误行带原文与原因。
+    """
+    n = int(count)
+    errors: list[str] = []
+    slots: list[dict | None] = [None] * n
+    items: list[tuple[int, int | None, str]] = []
+    for lineno, line in enumerate(str(text or "").splitlines(), 1):
+        body = line.split("#", 1)[0].strip()
+        if not body:
+            continue
+        for part in re.split(r"[,;\t]+", body):
+            part = part.strip()
+            if not part:
+                continue
+            m = re.match(r"^u(\d+)\s*[:：]\s*(.+)$", part, re.I)
+            if m:
+                items.append((lineno, int(m.group(1)), m.group(2).strip()))
+            else:
+                items.append((lineno, None, part))
+
+    cursor = 0
+    for lineno, unit, raw in items:
+        if unit is None:
+            while cursor < n and slots[cursor] is not None:
+                cursor += 1
+            if cursor >= n:
+                errors.append(f"第 {lineno} 行 {raw!r}：超出单元数 {n}")
+                continue
+            target = cursor
+        else:
+            if not 0 <= unit < n:
+                errors.append(f"第 {lineno} 行 {raw!r}：单元号 u{unit} 超出范围")
+                continue
+            if slots[unit] is not None:
+                errors.append(f"第 {lineno} 行 {raw!r}：u{unit} 重复指定")
+                continue
+            target = unit
+        try:
+            value = float(converter(raw))
+            if not math.isfinite(value):
+                raise ValueError
+            if value <= 0:
+                raise ValueError
+        except Exception:                               # noqa: BLE001
+            slots[target] = {"unit": target, "raw": raw, "value": None,
+                             "ok": False, "reason": "不是正数",
+                             "line": lineno}
+            errors.append(f"第 {lineno} 行 {raw!r}：不是正数")
+        else:
+            slots[target] = {"unit": target, "raw": raw, "value": value,
+                             "ok": True, "reason": "", "line": lineno}
+            cursor = target + 1
+    rows = []
+    for i in range(n):
+        row = slots[i]
+        if row is None:
+            row = {"unit": i, "raw": "", "value": None, "ok": False,
+                   "reason": "缺少", "line": 0}
+            errors.append(f"u{i}：缺少值")
+        rows.append(row)
+    return {"ok": not errors, "rows": rows,
+            "values": [r["value"] for r in rows], "errors": errors}
+
+
+def report_path_for(netlist_path) -> Path:
+    path = Path(netlist_path)
+    return path.with_name(path.stem + "_report.txt")
+
+
+def append_report(netlist_path, text: str) -> Path:
+    path = report_path_for(netlist_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    new = not path.is_file() or path.stat().st_size == 0
+    with path.open("a", encoding="utf-8") as fh:
+        if new:
+            fh.write(f"# 核对报告：{Path(netlist_path).name}\n")
+        fh.write(text.rstrip() + "\n")
+    return path
+
+
+def _reconstruct_length_mm(inst: dict, extra_mm: float) -> float:
+    """由网表的臂长 / 耦合 / 转弯参数反推设计腔长（与装配层公式一致）。"""
+    n = int(inst.get("n_arms") or 1)
+    arm_mm = float(inst.get("arm_length_um") or 0.0) / 1000.0
+    cl_mm = float(inst.get("coupling_length_um") or 0.0) / 1000.0
+    pitch_mm = float(inst.get("pitch_um") or 0.0) / 1000.0
+    fillet_mm = float(inst.get("fillet_um") or 0.0) / 1000.0
+    first_gap = float(inst.get("first_turn_gap_um") or 0.0) / 1000.0
+    if first_gap <= 0:
+        first_gap = pitch_mm
+    total_vertical = first_gap + (n - 1) * pitch_mm
+    corner_loss = 2.0 * n * fillet_mm * (2.0 - math.pi / 2.0)
+    return arm_mm * n + cl_mm + total_vertical - corner_loss + extra_mm
+
+
+def compare_export(state: dict, netlist: dict, extra_mm: float = 0.5,
+                   freq_fn=None) -> dict:
+    """页①设计值（目标 f / 腔长 / 耦合）vs 刚导出网表的逐单元实际值。"""
+    units = int(state.get("units") or 0)
+    res = {}
+    for inst in netlist.get("instances") or []:
+        if inst.get("kind") != "meander_hanger":
+            continue
+        u = _res_unit(inst)
+        if u is not None:
+            res[u] = inst
+    rows, mismatches = [], []
+    tol_f, tol_l, tol_c = 1e-3, 1e-4, 1e-6
+    for i in range(units):
+        inst = res.get(i)
+        targets = state.get("target_freqs") or []
+        lens = state.get("res_lengths_mm") or []
+        cpls = state.get("coupling_um") or []
+        target_f = (float(targets[i]) if i < len(targets)
+                    and targets[i] is not None else None)
+        target_l = float(lens[i]) if i < len(lens) else None
+        target_c = float(cpls[i]) if i < len(cpls) else None
+        if inst is None:
+            mismatches.append(f"u{i}：网表缺少该单元")
+            rows.append({"unit": i, "ok": False})
+            continue
+        actual_l = _reconstruct_length_mm(inst, float(extra_mm))
+        actual_c = _float_or_none(inst.get("coupling_length_um"))
+        actual_f = None
+        if freq_fn is not None:
+            try:
+                actual_f = float(freq_fn(actual_l))
+            except Exception:                       # noqa: BLE001
+                actual_f = None
+        checks = {}
+        if target_f is not None and actual_f is not None:
+            checks["目标频率"] = (target_f, actual_f, tol_f, "GHz")
+        if target_l is not None:
+            checks["腔长"] = (target_l, actual_l, tol_l, "mm")
+        if target_c is not None and actual_c is not None:
+            checks["耦合"] = (target_c, actual_c, tol_c, "µm")
+        row = {"unit": i, "ok": True, "values": {}}
+        for label, (design, actual, tol, unit) in checks.items():
+            good = abs(design - actual) <= tol
+            row["ok"] = row["ok"] and good
+            row["values"][label] = {"design": design, "netlist": actual,
+                                    "unit": unit, "ok": good}
+            if not good:
+                mismatches.append(
+                    f"u{i} {label}：设计 {design:.6f} / 网表 {actual:.6f} {unit}")
+        rows.append(row)
+    return {"ok": not mismatches, "rows": rows, "mismatches": mismatches}
+
+
+def format_export_check(result: dict, netlist_name: str,
+                        pf_text: str = "") -> str:
+    lines = [f"[核对] 导出 → {netlist_name}"]
+    if pf_text:
+        lines.extend("  " + ln for ln in pf_text.splitlines())
+    for row in result.get("rows") or []:
+        mark = "✓" if row.get("ok") else "✗"
+        body = "  ".join(
+            f"{label} {v['design']:.6f}/{v['netlist']:.6f}"
+            for label, v in (row.get("values") or {}).items())
+        lines.append(f"  u{row['unit']}  {body}  {mark}")
+    if result.get("mismatches"):
+        lines.append(f"  不一致 {len(result['mismatches'])} 项：")
+        lines.extend("    " + m for m in result["mismatches"])
+        lines.append("  结论：不一致（设计值与网表实际值不同）")
+    else:
+        lines.append("  结论：一致")
+    return "\n".join(lines)
+
+
+def parse_dry_run_summary(text: str) -> dict | None:
+    m = re.search(
+        r"离线：(\d+) 张构造片，unite (\d+) 步，倒角目标 (\{[^}]*\})，"
+        r"端口 (\d+)，桥 (\d+) 座（(\d+) 颗种子）", str(text or ""))
+    if not m:
+        return None
+    fillet = sum(int(v) for v in re.findall(r":\s*(\d+)", m.group(3)))
+    return {"sheets": int(m.group(1)), "unite_steps": int(m.group(2)),
+            "fillet_targets": fillet, "ports": int(m.group(4)),
+            "bridges": int(m.group(5)), "bridge_seeds": int(m.group(6))}
+
+
+def parse_check_line(text: str) -> int | None:
+    m = re.search(r"\[check\] netlist ok:\s*(\d+) instances", str(text or ""))
+    return int(m.group(1)) if m else None
+
+
+def parse_build_log(text: str) -> dict:
+    text = str(text or "")
+    out = {}
+    instances = parse_check_line(text)
+    if instances is not None:
+        out["instances"] = instances
+    patterns = {
+        "sheets": r"\[render\] 构造 (\d+) 张",
+        "unite_steps": r"\[perf\] unite\s+[^\n]*?steps=(\d+)",
+        "fillet_targets": r"\[perf\] fillet\s+[^\n]*?targets=(\d+)",
+        "ports": r"\[perf\] ports\s+[^\n]*?made=(\d+)",
+        "bridges": r"\[perf\] bridges\s+[^\n]*?built=(\d+)",
+    }
+    for key, pattern in patterns.items():
+        m = re.search(pattern, text)
+        if m:
+            out[key] = int(m.group(1))
+    return out
+
+
+_BUILD_LABELS = {
+    "sheets": "构造片",
+    "unite_steps": "unite 步",
+    "fillet_targets": "倒角目标",
+    "ports": "端口",
+    "bridges": "桥座数",
+}
+
+
+def compare_build(expected: dict, actual: dict) -> dict:
+    mismatches, rows = [], []
+    for key, label in _BUILD_LABELS.items():
+        if key not in (expected or {}):
+            continue
+        want = expected.get(key)
+        got = (actual or {}).get(key)
+        if got is None:
+            mismatches.append(f"{label}：预期 {want} / 日志未读到")
+            rows.append({"label": label, "expected": want, "actual": None,
+                         "ok": False})
+        elif int(got) != int(want):
+            mismatches.append(f"{label}：预期 {want} / 实际 {got}")
+            rows.append({"label": label, "expected": want, "actual": got,
+                         "ok": False})
+        else:
+            rows.append({"label": label, "expected": want, "actual": got,
+                         "ok": True})
+    return {"ok": not mismatches, "mismatches": mismatches, "rows": rows}
+
+
+def format_build_check(result: dict, netlist_name: str) -> str:
+    lines = [f"[核对] 建模 → {netlist_name}（dry-run 预期 vs build 日志）"]
+    for row in result.get("rows") or []:
+        actual = "未读到" if row.get("actual") is None else row["actual"]
+        lines.append(f"  {row['label']}: 预期 {row['expected']} / 实际 {actual}"
+                     f"  {'✓' if row.get('ok') else '✗'}")
+    if result.get("mismatches"):
+        lines.append(f"  结论：不一致 {len(result['mismatches'])} 项（仅警告）")
+    else:
+        lines.append("  结论：一致")
+    return "\n".join(lines)
+
+
+def parse_check_model_summary(text: str) -> dict:
+    text = str(text or "")
+    m = re.search(r"对象总数:\s*(\d+)", text)
+    prefixes = {}
+    for name, count in re.findall(r"^\s+(\S+)\s+(\d+)\s+个", text, re.M):
+        prefixes[name] = int(count)
+    return {"objects": int(m.group(1)) if m else None,
+            "prefixes": prefixes}
+
+
+def format_check_model_block(summary: dict) -> str:
+    if not summary or summary.get("objects") is None:
+        return "[核对] 模型清点：未读到对象总数"
+    lines = [f"[核对] 模型清点：对象总数 {summary['objects']}"]
+    for name, count in sorted((summary.get("prefixes") or {}).items(),
+                              key=lambda kv: -kv[1])[:8]:
+        lines.append(f"  {name}: {count}")
+    return "\n".join(lines)
+
+
 if HAVE_TK:
     class ScrollTable(ttk.Frame):
         """带横/纵滚动条的表格容器；扫参矩阵列数多时需要。"""
@@ -565,6 +1354,113 @@ if HAVE_TK:
             self.columnconfigure(0, weight=1)
 
 
+    class FillDialog(tk.Toplevel):
+        """统一值 / 等差 / 粘贴三种入口共用一套解析与范围校验。"""
+
+        def __init__(self, master, title: str, count: int, converter,
+                     on_apply):
+            super().__init__(master)
+            self.title(title)
+            self.count = int(count)
+            self.converter = converter
+            self.on_apply = on_apply
+            self.result = None
+            self.resizable(True, True)
+            self.mode = tk.StringVar(value="uniform")
+            self.v_start = tk.StringVar(value="")
+            self.v_stop = tk.StringVar(value="")
+
+            body = ttk.Frame(self, padding=10)
+            body.pack(fill="both", expand=True)
+            modes = ttk.Frame(body)
+            modes.pack(fill="x")
+            for value, text in (("uniform", "统一值"), ("linear", "等差"),
+                                ("paste", "粘贴 / Excel")):
+                ttk.Radiobutton(modes, text=text, value=value,
+                                variable=self.mode,
+                                command=self._refresh).pack(side="left",
+                                                            padx=(0, 12))
+            values = ttk.Frame(body)
+            values.pack(fill="x", pady=(6, 0))
+            ttk.Label(values, text="起点 / 统一值").pack(side="left")
+            ttk.Entry(values, textvariable=self.v_start,
+                      width=12).pack(side="left", padx=(4, 12))
+            ttk.Label(values, text="终点（等差）").pack(side="left")
+            ttk.Entry(values, textvariable=self.v_stop,
+                      width=12).pack(side="left", padx=(4, 0))
+            self.v_start.trace_add("write", lambda *_a: self._refresh())
+            self.v_stop.trace_add("write", lambda *_a: self._refresh())
+
+            ttk.Label(body, text="粘贴区（换行 / 逗号 / 制表符；u3: 7.123；"
+                                 "# 注释；mm / um 后缀）",
+                      style="Hint.TLabel").pack(anchor="w", pady=(8, 2))
+            self.text = tk.Text(body, height=7, wrap="word",
+                                font=("Consolas", 9))
+            self.text.pack(fill="x")
+            self.text.bind("<KeyRelease>", lambda _e: self._refresh())
+
+            ttk.Label(body, text="预览：单元 | 原文 | 解析值 | 结果",
+                      style="Hint.TLabel").pack(anchor="w", pady=(8, 2))
+            self.preview = tk.Text(body, height=10, wrap="none", state="disabled",
+                                   font=("Consolas", 9),
+                                   background="#f4f6f8")
+            self.preview.pack(fill="both", expand=True)
+
+            buttons = ttk.Frame(body)
+            buttons.pack(fill="x", pady=(8, 0))
+            self.apply_btn = ttk.Button(buttons, text="应用到表格",
+                                        command=self._apply, state="disabled")
+            self.apply_btn.pack(side="right")
+            ttk.Button(buttons, text="取消",
+                       command=self.destroy).pack(side="right", padx=(0, 6))
+            self._refresh()
+
+        def _result(self):
+            if self.mode.get() == "paste":
+                return parse_column(self.text.get("1.0", "end"),
+                                    self.count, self.converter)
+            try:
+                start = float(self.v_start.get())
+                stop = (None if self.mode.get() == "uniform"
+                        else float(self.v_stop.get()))
+                values = fill_series(self.count, start, stop)
+            except Exception as exc:                    # noqa: BLE001
+                return {"ok": False, "rows": [], "values": [],
+                        "errors": [str(exc) or "参数不是数字"]}
+            bad = [i for i, v in enumerate(values) if v <= 0]
+            if bad:
+                return {"ok": False, "rows": _fill_rows(values), "values": [],
+                        "errors": [f"u{i}：必须大于 0" for i in bad]}
+            return {"ok": True, "rows": _fill_rows(values), "values": values,
+                    "errors": []}
+
+        def _refresh(self, *_args):
+            res = self._result()
+            lines = []
+            for row in res.get("rows") or []:
+                value = ("—" if row.get("value") is None
+                         else f"{row['value']:.6g}")
+                lines.append(f"u{row['unit']:<3d} | {row['raw']:<16s} | "
+                             f"{value:<12s} | "
+                             f"{'OK' if row.get('ok') else row.get('reason')}")
+            for err in res.get("errors") or []:
+                lines.append("错误：" + err)
+            self.preview.configure(state="normal")
+            self.preview.delete("1.0", "end")
+            self.preview.insert("1.0", "\n".join(lines) or "（没有值）")
+            self.preview.configure(state="disabled")
+            self.apply_btn.configure(
+                state="normal" if res.get("ok") and res.get("values")
+                else "disabled")
+
+        def _apply(self):
+            res = self._result()
+            if not res.get("ok"):
+                return
+            self.on_apply(res["values"])
+            self.destroy()
+
+
 # ================================================================== 图形界面
 class PanelApp:
     def __init__(self, root):
@@ -587,11 +1483,28 @@ class PanelApp:
         self._build_vars = {}
         self._last_title = ""
         self._pending = []
+        # 新增：摘要缓存、导出一致性、建模核对、持久化。
+        self._summary_cache = {}
+        self._last_export_state = None
+        self._run_lines = []
+        self._expected_counts = None
+        self._last_build_json = None
+        self._pending_select_json = None
+        self._preflight_instances = None
+        self._applying_preset = False
+        self._undo = load_undo(UNDO_FILE)
+        self._build_snapshot = load_build_state(BUILD_STATE_FILE)
 
         self._setup_style()
         self._build_ui()
+        if self._build_snapshot is not None:
+            self._applying_preset = True
+            self._apply_build_opts(self._build_snapshot)
+            self._applying_preset = False
         self._refresh_json_list()
         self._refresh_cmd_preview()
+        self._update_consistency_badge()
+        self._update_undo_button()
         if LOCAL and self.state.get("_needs_replan"):
             # 上次保存的比特数与目标频率列表不一致：启动后自动重算腔长。
             self.root.after(300, self._start_replan)
@@ -627,8 +1540,8 @@ class PanelApp:
     # ---------------------------------------------------------- 总布局
     def _build_ui(self):
         self.root.title("Qaotu 建模助手 — Quantum Metal")
-        self.root.geometry("1000x820")
-        self.root.minsize(880, 660)
+        self.root.geometry("1040x900")
+        self.root.minsize(900, 700)
 
         self.nb = ttk.Notebook(self.root)
         self.nb.pack(fill="both", expand=True, padx=8, pady=(8, 4))
@@ -699,6 +1612,22 @@ class PanelApp:
                   text=("填每颗的仿真 f → 按 k 自动算 ΔL 和新腔长 → "
                         "点“采用新腔长并建模”。② 页里会自动出现新 JSON。"),
                   style="Hint.TLabel").pack(anchor="w", pady=(0, 8))
+
+        self.consistency_label = ttk.Label(outer, text="", style="Hint.TLabel")
+        self.consistency_label.pack(anchor="w", pady=(0, 6))
+
+        sample = ttk.LabelFrame(outer, text="设计样片", padding=6)
+        sample.pack(fill="x", pady=(0, 8))
+        ttk.Label(sample, text="样片").pack(side="left")
+        self.v_sample_design = tk.StringVar(value=SAMPLE_DESIGNS["u10"])
+        self.cmb_sample = ttk.Combobox(
+            sample, textvariable=self.v_sample_design, state="readonly",
+            width=14, values=list(SAMPLE_DESIGNS.values()))
+        self.cmb_sample.pack(side="left", padx=(4, 10))
+        ttk.Button(sample, text="导出样片",
+                   command=self.do_export_sample).pack(side="left")
+        ttk.Label(sample, text="导出标准文件名，自动切到 ② 页并选中",
+                  style="Hint.TLabel").pack(side="left", padx=(10, 0))
 
         top = ttk.LabelFrame(outer, text="阵列", padding=8)
         top.pack(fill="x")
@@ -775,6 +1704,19 @@ class PanelApp:
 
         table = ttk.LabelFrame(outer, text="每单元参数（可直接改）", padding=8)
         table.pack(fill="both", expand=True, pady=8)
+
+        fillbar = ttk.Frame(table)
+        fillbar.pack(fill="x", pady=(0, 6))
+        ttk.Label(fillbar, text="批量填").pack(side="left")
+        self.v_fill_col = tk.StringVar(value="腔长 (mm)")
+        ttk.Combobox(fillbar, textvariable=self.v_fill_col, state="readonly",
+                     width=14,
+                     values=("腔长 (mm)", "耦合长度 (µm)")).pack(
+            side="left", padx=(4, 6))
+        ttk.Button(fillbar, text="统一值 / 等差 / 粘贴…",
+                   command=self.open_fill_dialog).pack(side="left")
+        ttk.Label(fillbar, text="目标频率列不开放批量填",
+                  style="Hint.TLabel").pack(side="left", padx=(10, 0))
 
         self.rows_canvas = tk.Canvas(table, highlightthickness=0, height=300)
         scroll = ttk.Scrollbar(table, orient="vertical",
@@ -913,6 +1855,33 @@ class PanelApp:
     def _update_all_dl(self):
         for i in range(len(self._entries_len)):
             self._update_dl_row(i)
+
+    def open_fill_dialog(self):
+        n = self.state["units"]
+        if self.v_fill_col.get().startswith("腔长"):
+            column, converter = "len", _length_mm_from
+            title = "批量填腔长 (mm)"
+        else:
+            column, converter = "cpl", _um_from
+            title = "批量填耦合长度 (µm)"
+        FillDialog(self.root, title, n, converter,
+                   lambda values: self._apply_fill_column(column, values))
+
+    def _apply_fill_column(self, column: str, values):
+        vars_ = self._entries_len if column == "len" else self._entries_cpl
+        for i, value in enumerate(values):
+            if i >= len(vars_):
+                break
+            if column == "len":
+                vars_[i].set(f"{float(value):.6f}")
+            else:
+                vars_[i].set(f"{float(value):g}")
+        self._collect_params(tolerant=True)
+        self._update_all_dl()
+        self._refresh_cmd_preview()
+        self.status(f"已批量填 {min(len(values), len(vars_))} 个"
+                    f"{'腔长' if column == 'len' else '耦合长度'}；"
+                    "没有自动导出。")
 
     def _update_param_status(self):
         if self.state.get("anchor_on") and self.state.get("anchor_gap"):
@@ -1191,6 +2160,7 @@ class PanelApp:
         targets = [float(v) for v in targets][:units]
         qc_targets = list(old.get("target_qc") or [])
         qc_targets = (qc_targets + [None] * units)[:units]
+        solve = self._solve_from_vars()
 
         self.state = _normalize(dict(
             old, units=units, pitch_mm=pitch,
@@ -1203,7 +2173,8 @@ class PanelApp:
             ask_build_json=bool(self.v_ask_build.get()),
             target_freqs=targets, target_qc=qc_targets,
             sim_freqs=sims, slope_ghz_mm=slope,
-            res_lengths_mm=lengths, coupling_um=coupling))
+            res_lengths_mm=lengths, coupling_um=coupling,
+            **solve))
         self.state["_source"] = "界面编辑"
         self.v_units.set(str(self.state["units"]))
         self.v_pitch.set(f"{self.state['pitch_mm']:.6f}")
@@ -1247,6 +2218,7 @@ class PanelApp:
         self.v_ask_path.set(bool(self.state.get("ask_export_path", True)))
         self.v_ask_build.set(bool(self.state.get("ask_build_json", True)))
         self.v_slope.set(f"{self.state.get('slope_ghz_mm', 1.64):g}")
+        self._set_solve_vars_from_state()
         self._rebuild_rows()
         if hasattr(self, "s1_rows"):
             self._rebuild_sweep_tables(preserve=False)
@@ -1371,9 +2343,24 @@ class PanelApp:
             return
         self._last_export = out
         self._last_export_bridges = bridges
+        self._last_export_state = json.loads(json.dumps(self.state))
         self.v_json.set(str(out))
         cmd = export_cmd(self.state, bridges, out)
         self.run(cmd, f"导出 {'带桥' if bridges else '无桥'} JSON")
+
+    def do_export_sample(self):
+        """页①设计样片：导出固定网表文件名，成功后切到②页选中。"""
+        label = self.v_sample_design.get()
+        key = next((k for k, v in SAMPLE_DESIGNS.items() if v == label), "u10")
+        out = HERE / SAMPLE_FILES[key]
+        exists = out.is_file()
+        question = (f"将导出「{label}」到\n{out}\n"
+                    + ("同名文件已存在，会被覆盖。\n" if exists else "")
+                    + "\n继续吗？")
+        if not messagebox.askyesno("导出样片", question):
+            return
+        self._pending_select_json = out
+        self.run(sample_export_cmd(key, out), f"导出样片：{label}")
 
     def do_export_and_build(self):
         """改完参数一步到位：导出 JSON → 直接进 AEDT 建模。"""
@@ -1390,6 +2377,7 @@ class PanelApp:
             return
         self._last_export = out
         self._last_export_bridges = bridges
+        self._last_export_state = json.loads(json.dumps(self.state))
         self.v_json.set(str(out))
         opts = self._build_opts()
         opts["json"] = str(out)
@@ -1400,6 +2388,132 @@ class PanelApp:
              f"导出 {'带桥' if bridges else '无桥'} JSON"),
             (build_cmd(opts), "AEDT 建模"),
         ]
+        self._start_next()
+
+    # ---------------------------------------------------------- 核对块
+    @staticmethod
+    def _load_netlist_dict(path) -> dict | None:
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except Exception:                               # noqa: BLE001
+            return None
+
+    def _export_extra_mm(self) -> float:
+        spec = _load_spec_module()
+        if spec is not None:
+            try:
+                return _mm_from(spec.RES_LENGTH_SHORTEN)
+            except Exception:                           # noqa: BLE001
+                pass
+        return 0.5
+
+    @staticmethod
+    def _freq_fn():
+        if not LOCAL:
+            return None
+        try:
+            from Qaotu.src.toolbox_metal.design_resonator import freq_for_length
+        except Exception:                               # noqa: BLE001
+            return None
+        return lambda mm: freq_for_length(float(mm) * 1e-3)
+
+    def _verify_export_block(self):
+        path, state = self._last_export, self._last_export_state
+        if path is None or state is None:
+            return
+        data = self._load_netlist_dict(path)
+        if data is None:
+            self.log(f"[核对] 读取网表失败：{path}", "bad")
+            return
+        result = compare_export(state, data, self._export_extra_mm(),
+                                self._freq_fn())
+        summary = summarize_netlist(data)
+        block = format_export_check(
+            result, Path(path).name,
+            format_pf_params(summary) if summary.get("ok") else "")
+        self.log(block, "ok" if result["ok"] else "bad")
+        try:
+            append_report(path, block)
+        except Exception as exc:                        # noqa: BLE001
+            self.log(f"[核对] 写报告失败：{exc}", "bad")
+        self._refresh_summary_card()
+        self._update_consistency_badge()
+
+    def _verify_build_block(self):
+        path = self._last_build_json
+        if path is None:
+            return
+        actual = parse_build_log("\n".join(self._run_lines))
+        if self._expected_counts is None:
+            self.log("[核对] 没有取到 dry-run 预期计数，跳过建模核对。", "bad")
+            return
+        result = compare_build(self._expected_counts, actual)
+        block = format_build_check(result, Path(path).name)
+        self.log(block, "ok" if result["ok"] else "bad")
+        try:
+            append_report(path, block)
+        except Exception as exc:                        # noqa: BLE001
+            self.log(f"[核对] 写报告失败：{exc}", "bad")
+
+    def _append_check_model_block(self):
+        summary = parse_check_model_summary("\n".join(self._run_lines))
+        block = format_check_model_block(summary)
+        self.log(block, "ok" if summary.get("objects") is not None else "bad")
+        if self._last_build_json is not None:
+            try:
+                append_report(self._last_build_json, block)
+            except Exception as exc:                    # noqa: BLE001
+                self.log(f"[核对] 写报告失败：{exc}", "bad")
+
+    def _preflight_pass(self):
+        plan = parse_dry_run_summary("\n".join(self._run_lines))
+        instances = self._preflight_instances
+        if not plan:
+            self.log("预飞：没有解析到 dry-run 摘要。", "bad")
+            return
+        self.log(
+            f"预飞通过：合同 {instances if instances is not None else '—'} 实例，"
+            f"计划 {plan['sheets']} 张片 / {plan['unite_steps']} 步 unite / "
+            f"{plan['fillet_targets']} 个倒角目标 / {plan['ports']} 端口 / "
+            f"{plan['bridges']} 座桥", "ok")
+
+    def _expected_counts_for(self, path: Path, opts: dict) -> dict | None:
+        cmd = build_cmd(dict(opts, json=str(path), dry_run=True,
+                             solve=False, check_only=False))
+        try:
+            proc = subprocess.run(
+                cmd, cwd=str(PROJECT_ROOT if LOCAL else HERE), env=_env(),
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=180)
+        except Exception:                               # noqa: BLE001
+            return None
+        return parse_dry_run_summary((proc.stdout or "") + (proc.stderr or ""))
+
+    def _select_pending_export(self):
+        path = self._pending_select_json
+        self._pending_select_json = None
+        if path is None or not Path(path).is_file():
+            return
+        path = Path(path)
+        self.v_json.set(path.name if path.parent == HERE else str(path))
+        try:
+            self.nb.select(1)
+        except Exception:                               # noqa: BLE001
+            pass
+        self._on_json_selected()
+
+    def preflight(self):
+        path = self._json_path()
+        if path is None or not path.is_file():
+            messagebox.showwarning(
+                "找不到 JSON",
+                "请先在 ① 页导出 JSON，或在 ② 页点“选择文件…”选一个 JSON。")
+            return
+        opts = self._build_opts()
+        opts["json"] = str(path)
+        self._preflight_instances = None
+        self._pending = preflight_cmds(opts)
         self._start_next()
 
     def do_write_spec(self):
@@ -1448,12 +2562,32 @@ class PanelApp:
             text="建模前弹出文件选择（“导出并建模”直接用刚导出的文件）",
             variable=self.v_ask_build).pack(anchor="w", pady=(0, 8))
 
+        card = ttk.LabelFrame(outer, text="网表摘要", padding=6)
+        card.pack(fill="x", pady=(0, 8))
+        self.summary_text = tk.Text(card, height=8, wrap="none", state="disabled",
+                                    font=("Consolas", 9), background="#f4f6f8")
+        self.summary_text.pack(fill="x")
+        self.v_summary_units = tk.BooleanVar(value=False)
+        ttk.Checkbutton(card, text="显示逐单元臂长 / 耦合",
+                        variable=self.v_summary_units,
+                        command=self._refresh_summary_card).pack(
+            anchor="w", pady=(4, 0))
+
         opts = ttk.LabelFrame(outer, text="建模选项", padding=8)
         opts.pack(fill="x", pady=(0, 8))
+        preset_row = ttk.Frame(opts)
+        preset_row.grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
+        ttk.Label(preset_row, text="预设").pack(side="left")
+        self.v_preset = tk.StringVar(value="自定义")
+        self.cmb_preset = ttk.Combobox(
+            preset_row, textvariable=self.v_preset, state="readonly",
+            width=12, values=PRESET_NAMES)
+        self.cmb_preset.pack(side="left", padx=(4, 0))
+        self.cmb_preset.bind("<<ComboboxSelected>>",
+                             lambda _e: self._on_preset_selected())
         checks = [
             ("fresh", "新建设计 (--fresh)"),
-            ("arc", "弧段 (--arc)"),
-            ("fillet_after", "统一后倒角 (--fillet-after-unite)"),
+            ("no_fillet", "关闭倒角 (--no-fillet)"),
             ("keep_etch", "保留负片 (--keep-etch)"),
             ("substrate", "硅基底 (--substrate)"),
             ("airbox", "空气盒 (--airbox)"),
@@ -1466,16 +2600,57 @@ class PanelApp:
             var = tk.BooleanVar(value=DEFAULT_BUILD.get(key, False))
             self._build_vars[key] = var
             ttk.Checkbutton(opts, text=text, variable=var,
-                            command=self._refresh_cmd_preview).grid(
-                row=idx // 3, column=idx % 3, sticky="w", padx=6, pady=2)
+                            command=self._on_build_option_changed).grid(
+                row=idx // 3 + 1, column=idx % 3, sticky="w",
+                padx=6, pady=2)
 
-        fillet_row = ttk.Frame(opts)
-        fillet_row.grid(row=(len(checks) + 2) // 3, column=0, columnspan=3,
-                        sticky="w", pady=(6, 0))
-        ttk.Label(fillet_row, text="倒角半径 (µm)").pack(side="left", padx=6)
-        self.v_fillet = tk.StringVar(value="1.5")
-        ttk.Entry(fillet_row, textvariable=self.v_fillet, width=8).pack(side="left")
-        self.v_fillet.trace_add("write", lambda *_a: self._refresh_cmd_preview())
+        solve_box = ttk.LabelFrame(outer, text="求解设置（留空 = 渲染端默认）",
+                                   padding=6)
+        solve_box.pack(fill="x", pady=(0, 8))
+        st = self.state
+        self.v_eigen_min = tk.StringVar(
+            value="" if st.get("eigen_min_ghz") is None
+            else f"{float(st['eigen_min_ghz']):g}")
+        self.v_eigen_modes = tk.StringVar(
+            value="" if st.get("eigen_modes") is None
+            else str(int(st["eigen_modes"])))
+        self.v_eigen_passes = tk.StringVar(
+            value="" if st.get("eigen_passes") is None
+            else str(int(st["eigen_passes"])))
+        self.v_eigen_delta = tk.StringVar(
+            value="" if st.get("eigen_delta") is None
+            else f"{float(st['eigen_delta']):g}")
+        self.v_port_term = tk.StringVar(
+            value=_choice_or_default(st.get("port_termination"),
+                                     ("lumped_rlc", "impedance"),
+                                     "lumped_rlc"))
+        self.v_port_ohm = tk.StringVar(
+            value="" if st.get("port_ohm") is None
+            else f"{float(st['port_ohm']):g}")
+        for col, (label, var, width, values) in enumerate((
+                ("最低频率 (GHz)", self.v_eigen_min, 8, None),
+                ("模式数", self.v_eigen_modes, 6, None),
+                ("passes", self.v_eigen_passes, 6, None),
+                ("ΔF (%)", self.v_eigen_delta, 6, None))):
+            ttk.Label(solve_box, text=label).grid(
+                row=0, column=col * 2, sticky="w", padx=(2, 4))
+            ttk.Entry(solve_box, textvariable=var, width=width).grid(
+                row=0, column=col * 2 + 1, sticky="w", padx=(0, 10))
+            var.trace_add("write", lambda *_a: self._on_build_option_changed())
+        ttk.Label(solve_box, text="端口终端").grid(
+            row=1, column=0, sticky="w", padx=(2, 4), pady=(4, 0))
+        ttk.Combobox(solve_box, textvariable=self.v_port_term,
+                     values=("lumped_rlc", "impedance"), state="readonly",
+                     width=12).grid(row=1, column=1, sticky="w", pady=(4, 0))
+        ttk.Label(solve_box, text="端口阻抗 (Ω)").grid(
+            row=1, column=2, sticky="w", padx=(10, 4), pady=(4, 0))
+        ttk.Entry(solve_box, textvariable=self.v_port_ohm, width=8).grid(
+            row=1, column=3, sticky="w", pady=(4, 0))
+        ttk.Label(solve_box,
+                  text="默认：6.5 GHz / 模式数=比特数 / 99 passes / ΔF 1.0% / "
+                       "阻抗取网表 z0；未勾选“求解”时这些旗标不进命令",
+                  style="Hint.TLabel").grid(
+            row=2, column=0, columnspan=6, sticky="w", pady=(6, 0))
 
         adv = ttk.LabelFrame(outer, text="高级（一般不用改）", padding=8)
         adv.pack(fill="x")
@@ -1493,10 +2668,10 @@ class PanelApp:
                                             padx=(2, 4), pady=2)
             ttk.Entry(adv, textvariable=var, width=width).grid(
                 row=0, column=col * 2 + 1, sticky="w", padx=(0, 10))
-            var.trace_add("write", lambda *_a: self._refresh_cmd_preview())
+            var.trace_add("write", lambda *_a: self._on_build_option_changed())
         ttk.Checkbutton(adv, text="复用已有工程 (--reuse-project)",
                         variable=self.v_reuse,
-                        command=self._refresh_cmd_preview).grid(
+                        command=self._on_build_option_changed).grid(
             row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
         buttons = ttk.Frame(outer)
@@ -1507,16 +2682,15 @@ class PanelApp:
                    command=self.check_json).pack(side="left", padx=2)
         ttk.Button(buttons, text="dry-run（不连 AEDT）",
                    command=self.dry_run).pack(side="left", padx=2)
+        ttk.Button(buttons, text="开跑前体检",
+                   command=self.preflight).pack(side="left", padx=2)
         ttk.Button(buttons, text="开始建模", style="Big.TButton",
                    command=self.start_build).pack(side="right", padx=2)
 
     def _build_opts(self, overrides=None) -> dict:
         opts = {key: var.get() for key, var in self._build_vars.items()}
         opts["json"] = self.v_json.get().strip()
-        try:
-            opts["fillet_um"] = float(self.v_fillet.get())
-        except Exception:                               # noqa: BLE001
-            opts["fillet_um"] = DEFAULT_BUILD["fillet_um"]
+        opts.update(self._solve_from_vars())
         opts["aedt_version"] = self.v_aedt.get().strip()
         opts["machine"] = self.v_machine.get().strip()
         try:
@@ -1528,6 +2702,74 @@ class PanelApp:
         if overrides:
             opts.update(overrides)
         return opts
+
+    def _solve_from_vars(self) -> dict:
+        data = {
+            "eigen_min_ghz": self.v_eigen_min.get(),
+            "eigen_modes": self.v_eigen_modes.get(),
+            "eigen_passes": self.v_eigen_passes.get(),
+            "eigen_delta": self.v_eigen_delta.get(),
+            "port_termination": self.v_port_term.get(),
+            "port_ohm": self.v_port_ohm.get(),
+        }
+        sol = normalize_solve_opts(data)
+        for key, value in sol.items():
+            self.state[key] = value
+        return sol
+
+    def _set_solve_vars_from_state(self) -> None:
+        st = self.state
+        self.v_eigen_min.set(
+            "" if st.get("eigen_min_ghz") is None
+            else f"{float(st['eigen_min_ghz']):g}")
+        self.v_eigen_modes.set(
+            "" if st.get("eigen_modes") is None else str(int(st["eigen_modes"])))
+        self.v_eigen_passes.set(
+            "" if st.get("eigen_passes") is None
+            else str(int(st["eigen_passes"])))
+        self.v_eigen_delta.set(
+            "" if st.get("eigen_delta") is None
+            else f"{float(st['eigen_delta']):g}")
+        self.v_port_term.set(_choice_or_default(
+            st.get("port_termination"), ("lumped_rlc", "impedance"),
+            "lumped_rlc"))
+        self.v_port_ohm.set(
+            "" if st.get("port_ohm") is None else f"{float(st['port_ohm']):g}")
+
+    def _apply_build_opts(self, opts: dict) -> None:
+        for key, var in self._build_vars.items():
+            if key in opts:
+                var.set(bool(opts[key]))
+        self.v_aedt.set(str(opts.get("aedt_version",
+                                     DEFAULT_BUILD["aedt_version"])))
+        self.v_machine.set(str(opts.get("machine", "")))
+        self.v_port.set(str(opts.get("port", DEFAULT_BUILD["port"])))
+        self.v_pdir.set(str(opts.get("project_dir",
+                                     DEFAULT_BUILD["project_dir"])))
+        self.v_reuse.set(bool(opts.get("reuse_project", False)))
+        self.v_preset.set(self._detect_preset(opts))
+
+    @staticmethod
+    def _detect_preset(opts: dict) -> str:
+        for name, preset in BUILD_PRESETS.items():
+            if all(opts.get(key) == value for key, value in preset.items()):
+                return name
+        return "自定义"
+
+    def _on_preset_selected(self):
+        name = self.v_preset.get()
+        if name == "自定义":
+            return
+        self._applying_preset = True
+        self._apply_build_opts(apply_build_preset(name, self._build_opts()))
+        self._applying_preset = False
+        self._refresh_cmd_preview()
+        self.status(f"已套用预设：{name}")
+
+    def _on_build_option_changed(self, *_args):
+        if not self._applying_preset:
+            self.v_preset.set("自定义")
+        self._refresh_cmd_preview()
 
     def _json_path(self) -> Path | None:
         name = self.v_json.get().strip()
@@ -1570,7 +2812,77 @@ class PanelApp:
                 found = _netlist_has_bridges(p)
                 bridges = found if found is not None else ("_bridges" in name)
             self._build_vars["bridges"].set(bridges)
+        self._refresh_summary_card()
+        self._update_consistency_badge()
         self._refresh_cmd_preview()
+
+    def _selected_summary(self) -> dict | None:
+        path = self._json_path()
+        if path is None or not path.is_file():
+            return None
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            return None
+        cached = self._summary_cache.get("selected")
+        if cached and cached[0] == path and cached[1] == mtime:
+            return cached[2]
+        summary = summarize_netlist(path)
+        self._summary_cache["selected"] = (path, mtime, summary)
+        return summary
+
+    def _selected_netlist_data(self):
+        path = self._json_path()
+        if path is None or not path.is_file():
+            return None
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            return None
+        cached = self._summary_cache.get("data")
+        if cached and cached[0] == path and cached[1] == mtime:
+            return cached[2]
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:                               # noqa: BLE001
+            data = None
+        self._summary_cache["data"] = (path, mtime, data)
+        return data
+
+    def _refresh_summary_card(self):
+        if getattr(self, "summary_text", None) is None:
+            return
+        summary = self._selected_summary()
+        if summary is None:
+            text = "先在上方选一个网表。"
+        else:
+            text = format_summary(summary, bool(self.v_summary_units.get()))
+            lines = format_hints(
+                summary, self._build_opts(),
+                netlist_contract_problems(self._selected_netlist_data()))
+            if lines:
+                text += "\n" + "\n".join(lines)
+        self.summary_text.configure(state="normal")
+        self.summary_text.delete("1.0", "end")
+        self.summary_text.insert("1.0", text)
+        self.summary_text.configure(state="disabled")
+
+    def _update_consistency_badge(self):
+        label = getattr(self, "consistency_label", None)
+        if label is None or not LOCAL:
+            return
+        summary = self._selected_summary()
+        if summary is None:
+            label.configure(text="")
+            return
+        diffs = consistency_diffs(self.state, summary)
+        name = summary.get("name") or "网表"
+        if diffs:
+            label.configure(
+                text=f"⚠ 与网表 {name} 有 {len(diffs)} 处不同（改过未导出）",
+                style="Bad.TLabel")
+        else:
+            label.configure(text=f"✓ 与网表 {name} 一致", style="Ok.TLabel")
 
     def _browse_json(self):
         path = filedialog.askopenfilename(
@@ -1582,12 +2894,18 @@ class PanelApp:
             self._on_json_selected()
 
     def reset_build_opts(self):
-        for key, value in DEFAULT_BUILD.items():
-            if key in self._build_vars:
-                self._build_vars[key].set(value)
-        self.v_fillet.set(f"{DEFAULT_BUILD['fillet_um']:g}")
+        try:
+            BUILD_STATE_FILE.unlink()
+        except FileNotFoundError:
+            pass
+        except Exception:                               # noqa: BLE001
+            pass
+        self._build_snapshot = None
+        self._applying_preset = True
+        self._apply_build_opts(apply_build_preset("正式建模"))
+        self._applying_preset = False
         self._on_json_selected()
-        self.status("已恢复正式建模的默认选项。")
+        self.status("已恢复正式建模的默认选项，并清空本地建模选项快照。")
 
     def _choose_build_json(self, current: Path | None) -> Path | None:
         """打开文件对话框选 JSON；选 out/ 里的文件时保持下拉框短名字。"""
@@ -1618,6 +2936,13 @@ class PanelApp:
             return
         opts = self._build_opts(overrides)
         opts["json"] = str(path)
+        live = not overrides.get("check_only") and not overrides.get("dry_run")
+        if live:
+            self._last_build_json = path
+            self._expected_counts = self._expected_counts_for(path, opts)
+            save_build_state(BUILD_STATE_FILE, opts)
+            save_state(self.state)
+            self._build_snapshot = _normalize_build_snapshot(opts)
         self.run(build_cmd(opts), title)
 
     def start_build(self):
@@ -1809,6 +3134,15 @@ class PanelApp:
                    command=self.sweep_final).pack(anchor="w", pady=8)
         ttk.Button(f, text="从 results_stage2.csv 导入",
                    command=self._import_stage2_csv).pack(anchor="w")
+
+        ttk.Label(f, text="选用值回填（回填前写 out/panel_undo.json）",
+                  style="Hint.TLabel").pack(anchor="w", pady=(12, 4))
+        ttk.Button(f, text="选用值回填到 ①",
+                   command=self.backfill_sweep).pack(anchor="w")
+        self.btn_undo = ttk.Button(f, text=undo_label(self._undo),
+                                   command=self.undo_backfill)
+        self.btn_undo.pack(anchor="w", pady=(6, 0))
+        self._update_undo_button()
 
     def _update_sweep_summary(self):
         if not LOCAL or getattr(self, "sweep_summary", None) is None:
@@ -2154,6 +3488,66 @@ class PanelApp:
             cmd.append("--bridges")
         self.run(cmd, "扫参最终复核")
 
+    def _update_undo_button(self):
+        self._undo = load_undo(UNDO_FILE)
+        btn = getattr(self, "btn_undo", None)
+        if btn is not None:
+            btn.configure(text=undo_label(self._undo),
+                          state="normal" if self._undo else "disabled")
+
+    def backfill_sweep(self):
+        if not LOCAL:
+            return
+        ready = self._sweep_prepare()
+        if ready is None:
+            return
+        couplings = self._sweep_chosen_couplings()
+        lengths = self._sweep_chosen_lengths()
+        if couplings is None or lengths is None:
+            return
+        new_state, info = merge_sweep_choices(self.state, couplings, lengths)
+        if not messagebox.askyesno(
+                "回填选用值",
+                f"用扫参选用值覆盖 ① 页：\n"
+                f"  完整来自扫参：{info['from_sweep']} 颗\n"
+                f"  只回填一项：{info['partial']} 颗\n"
+                f"  沿用当前值：{info['kept']} 颗\n\n"
+                f"回填会清空仿真 f，并先把当前设计写到\n{UNDO_FILE}\n"
+                "继续吗？"):
+            return
+        try:
+            self._undo = save_undo(UNDO_FILE, self.state)
+        except Exception as exc:                        # noqa: BLE001
+            messagebox.showerror("写撤销快照失败", str(exc))
+            return
+        self.state = _normalize(new_state)
+        self.state["_source"] = "扫参回填"
+        save_state(self.state)
+        self._rebuild_rows()
+        if hasattr(self, "s1_rows"):
+            self._rebuild_sweep_tables(preserve=True)
+        self._set_solve_vars_from_state()
+        self._refresh_cmd_preview()
+        self._update_undo_button()
+        self.nb.select(0)
+        self.status(f"已回填扫参选用值；撤销快照 {UNDO_FILE}")
+
+    def undo_backfill(self):
+        undo = load_undo(UNDO_FILE)
+        if not undo:
+            messagebox.showwarning("没有快照", "还没有可撤销的回填。")
+            return
+        self.state = _normalize(dict(undo["state"]))
+        self.state["_source"] = "撤销回填"
+        save_state(self.state)
+        self._rebuild_rows()
+        if hasattr(self, "s1_rows"):
+            self._rebuild_sweep_tables(preserve=True)
+        self._set_solve_vars_from_state()
+        self._refresh_cmd_preview()
+        self.nb.select(0)
+        self.status(f"已撤销到 {undo.get('saved_at')} 的设计状态。")
+
     def _import_stage1_csv(self):
         path = filedialog.askopenfilename(
             parent=self.root, title="导入第一阶段结果",
@@ -2252,6 +3646,7 @@ class PanelApp:
             messagebox.showwarning("正在运行", "上一个任务还没结束，请等它结束或点“停止”。")
             return
         self._last_title = title
+        self._run_lines = []
         self.cmd_var.set(self._quote_cmd(cmd))
         self.log("")
         self.log("=" * 78, "cmd")
@@ -2295,7 +3690,9 @@ class PanelApp:
                 if line is None:
                     finished = True
                     break
-                self.log(line.rstrip("\r\n"), self._line_tag(line))
+                text = line.rstrip("\r\n")
+                self._run_lines.append(text)
+                self.log(text, self._line_tag(line))
         except queue.Empty:
             pass
         except AttributeError:
@@ -2311,9 +3708,12 @@ class PanelApp:
                 self._after_success()
                 if self._pending:
                     self.root.after(120, self._start_next)
-            elif self._pending:
-                self.log("[链] 上一步失败，后续步骤已取消。", "bad")
-                self._pending = []
+            else:
+                if self._last_title.startswith("导出样片"):
+                    self._pending_select_json = None
+                if self._pending:
+                    self.log("[链] 上一步失败，后续步骤已取消。", "bad")
+                    self._pending = []
             return
         if self.proc is not None:
             self.root.after(80, self._poll)
@@ -2327,12 +3727,32 @@ class PanelApp:
         return None
 
     def _after_success(self):
+        title = self._last_title
         if LOCAL and self.state["units"] != getattr(self, "_shown_units", None):
             self._rebuild_rows()
-        if self._last_title.startswith("导出"):
+        if title.startswith("导出"):
             self._refresh_json_list()
-        if self._last_title.startswith("扫参"):
+        if title.startswith("扫参"):
             self._update_sweep_summary()
+        if title.startswith("导出样片"):
+            self._select_pending_export()
+        elif title.startswith("导出"):
+            self._verify_export_block()
+        elif title == "AEDT 建模":
+            self._verify_build_block()
+            save_build_state(
+                BUILD_STATE_FILE, self._build_opts(),
+                success={"at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                         "json": (str(self._last_build_json)
+                                  if self._last_build_json else "")})
+            self._pending.append((check_model_cmd(), "清点模型"))
+        elif title.startswith("预飞：校验合同"):
+            self._preflight_instances = parse_check_line(
+                "\n".join(self._run_lines))
+        elif title.startswith("预飞：dry-run"):
+            self._preflight_pass()
+        elif title.startswith("清点模型"):
+            self._append_check_model_block()
         self._refresh_cmd_preview()
 
     def _refresh_cmd_preview(self):
@@ -2356,6 +3776,8 @@ class PanelApp:
                 self.cmd_var.set(self._quote_cmd(self._sweep_stage1_cmd()))
             except Exception:                           # noqa: BLE001
                 self.cmd_var.set("（扫参页：点按钮生成）")
+        if tab == 0 and LOCAL:
+            self._update_consistency_badge()
 
     @staticmethod
     def _quote_cmd(cmd) -> str:
@@ -2421,6 +3843,12 @@ class PanelApp:
         if LOCAL:
             try:
                 self._collect_params(tolerant=True)
+                save_state(self.state)
+            except Exception:                           # noqa: BLE001
+                pass
+        else:
+            try:
+                self._solve_from_vars()
                 save_state(self.state)
             except Exception:                           # noqa: BLE001
                 pass
@@ -2505,6 +3933,29 @@ def text_menu() -> int:
             print("请输入 0–6。")
 
 
+def summary_cli(argv) -> int:
+    """``--summary [网表 ...]``：打印摘要；缺省列出 out/ 里所有 *_netlist.json。"""
+    try:
+        start = argv.index("--summary") + 1
+    except ValueError:
+        start = len(argv)
+    explicit = [a for a in argv[start:] if not a.startswith("--")]
+    paths = [Path(a) for a in explicit] if explicit else _json_files()
+    if not paths:
+        print("[summary] 没有网表；请给路径或把 *_netlist.json 放到 out/。")
+        return 2
+    failed = 0
+    for path in paths:
+        print("=" * 68)
+        print(f"== {path} ==")
+        summary = summarize_netlist(path)
+        print(format_summary(summary, per_unit=True))
+        if not summary.get("ok"):
+            failed += 1
+    print("=" * 68)
+    return 1 if failed else 0
+
+
 # ================================================================== 自检
 def selftest() -> int:
     st = _normalize(dict(BUILTIN_STATE, units=3,
@@ -2574,6 +4025,103 @@ def selftest() -> int:
         assert _netlist_has_bridges(probe) is False
         assert _netlist_has_bridges(probe.with_name("missing.json")) is None
 
+    # 批量填 / 粘贴。
+    assert fill_series(3, 100, 300) == [100.0, 200.0, 300.0]
+    assert fill_series(2, 200) == [200.0, 200.0]
+    parsed = parse_column("200\n210\n# 注释\nu2: 230um", 3, _um_from)
+    assert parsed["ok"] and [r["value"] for r in parsed["rows"]] == [
+        200.0, 210.0, 230.0], parsed
+    parsed_bad = parse_column("200\nabc\n0\nu5: 210", 3, _um_from)
+    assert not parsed_bad["ok"] and len(parsed_bad["errors"]) == 3
+    # 扫参回填与撤销快照。
+    merged, info = merge_sweep_choices(st, [210, 230, None], [4.3, 4.4, None])
+    assert merged["sim_freqs"] == [None] * 3
+    assert info["from_sweep"] == 2 and info["kept"] == 1, info
+    with tempfile.TemporaryDirectory() as td:
+        undo_path = Path(td) / "panel_undo.json"
+        save_undo(undo_path, st, now="2026-12-01 12:00")
+        assert load_undo(undo_path)["units"] == 3
+        assert "2026-12-01" in undo_label(load_undo(undo_path))
+        undo_path.write_text("{broken", encoding="utf-8")
+        assert load_undo(undo_path) is None
+    # 建模选项归一化 / 预设 / 体检命令。
+    snap = _normalize_build_snapshot(
+        {"no_fillet": "yes", "fillet_after": False, "port": "bad",
+         "arc": True, "fillet_um": "1.5"})
+    assert snap["no_fillet"] is True and snap["port"] == DEFAULT_BUILD["port"]
+    assert "arc" not in snap and "fillet_um" not in snap
+    fast = apply_build_preset("快速冒烟")
+    assert fast["solve"] is False and fast["bridges"] is False
+    assert apply_build_preset("只建金属+地")["substrate"] is False
+    pc = preflight_cmds(dict(DEFAULT_BUILD, json="x.json", bridges=True))
+    assert "--check" in pc[0][0] and "--dry-run" in pc[1][0]
+    assert "--solve" not in pc[1][0]
+    sample_cmd = sample_export_cmd("sample", HERE / "sample_netlist.json")
+    assert sample_cmd[sample_cmd.index("--design") + 1] == "sample"
+    for dead in ("--arc", "--fillet-um", "--fillet-after-unite"):
+        assert dead not in build_cmd(dict(DEFAULT_BUILD, json="x.json"))
+
+    # 摘要 / 一致性 / 导出核对 / 建模核对。
+    n_arms, pitch_um, fillet_um, fg_um = 4, 50.0, 25.0, 100.0
+    tv_mm = (fg_um + (n_arms - 1) * pitch_um) / 1000.0
+    corner_mm = 2.0 * n_arms * fillet_um / 1000.0 * (2.0 - math.pi / 2.0)
+    insts = [{"name": "pf", "kind": "purcell_filter",
+              "L_bus_um": 30000.0, "n_stubs": 4}]
+    for i in range(3):
+        arm_mm = ((st["res_lengths_mm"][i] - 0.5
+                   - st["coupling_um"][i] / 1000.0 - tv_mm
+                   + corner_mm) / n_arms)
+        insts.append({"name": f"u{i}_res", "kind": "meander_hanger",
+                      "arm_length_um": arm_mm * 1000.0,
+                      "coupling_length_um": st["coupling_um"][i],
+                      "n_arms": n_arms, "pitch_um": pitch_um,
+                      "fillet_um": fillet_um, "first_turn_gap_um": fg_um})
+    net = {"format": "qaotu-netlist", "version": 1,
+           "meta": {"n_units": 3},
+           "derived": {"pitch_um": st["pitch_mm"] * 1000.0},
+           "instances": insts, "bridges": {"seeds": [{"n": 2}]},
+           "ports": [{}, {}], "features": [{}, {}], "merged_etches": []}
+    summary = summarize_netlist(net)
+    assert summary["ok"] and summary["units"] == 3 and summary["bridges"] == 2
+    assert len(netlist_hints(summary, {"bridges": False, "ports": True,
+                                       "solve": False})) == 1
+    problems = netlist_contract_problems(net)
+    assert problems is not None and any("splice" in p for p in problems)
+    assert consistency_diffs(st, summary) == [], consistency_diffs(st, summary)
+    freq_table = {round(l, 3): f for l, f in
+                  zip(st["res_lengths_mm"], st["target_freqs"])}
+    ok_check = compare_export(
+        st, net, 0.5,
+        lambda mm: freq_table.get(round(float(mm), 3), 9.9))
+    assert ok_check["ok"], ok_check["mismatches"]
+    bad_net = json.loads(json.dumps(net))
+    bad_net["instances"][2]["coupling_length_um"] += 50.0
+    assert not compare_export(st, bad_net, 0.5,
+                              lambda mm: 7.0)["ok"]
+    dry_line = ("[render] 离线：4 张构造片，unite 2 步，"
+                "倒角目标 {'ground_C_chip': 6}，端口 2，桥 2 座"
+                "（1 颗种子）。未连 AEDT")
+    assert parse_dry_run_summary(dry_line)["fillet_targets"] == 6
+    build_log = "\n".join([
+        "[check] netlist ok: 4 instances",
+        "[render] 构造 4 张（合并负片 0，复制 0 张，弧面 0 张），用时 0.1s",
+        "[perf] unite  0.1s  steps=2 calls=1 failed=0",
+        "[perf] fillet 0.1s  targets=6 calls=1 done=6 failed=0",
+        "[perf] ports  0.1s  made=2",
+        "[perf] bridges 0.1s  built=2 expected=2",
+    ])
+    build_actual = parse_build_log(build_log)
+    assert compare_build(parse_dry_run_summary(dry_line),
+                         build_actual)["ok"]
+    assert not compare_build(parse_dry_run_summary(dry_line),
+                             dict(build_actual, sheets=3))["ok"]
+    assert parse_check_model_summary("对象总数: 7\n")["objects"] == 7
+    with tempfile.TemporaryDirectory() as td:
+        net_path = Path(td) / "u3_netlist.json"
+        net_path.write_text(json.dumps(net), encoding="utf-8")
+        assert report_path_for(net_path).name == "u3_netlist_report.txt"
+        append_report(net_path, "核对块")
+
     print(f"[selftest] LOCAL={LOCAL}  HERE={HERE}")
     print(f"[selftest] JSON 文件 {len(_json_files())} 个")
     print("SELFTEST OK")
@@ -2585,6 +4133,8 @@ def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
     if "--selftest" in argv:
         return selftest()
+    if "--summary" in argv:
+        return summary_cli(argv)
     force_menu = "--menu" in argv
     if not force_menu:
         if not HAVE_TK:

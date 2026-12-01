@@ -8,16 +8,48 @@
 - 第 ① 页（需完整仓库）——参数、逐单元表、由仿真 f 算 `ΔL`、采用新腔长，
   以及导出 / 导出后建模 / 写回 `spec.py`。写 `spec.py` 会先渲染并 `exec` 校验，
   再备份后覆盖，这是唯一直接改参数源的 GUI 路径。
+  - “设计样片”下拉：u10 / sample / swapped / transmon，点“导出样片”前确认一次，
+    导出标准文件名后自动切到第 ② 页并选中。
+  - 每单元参数列支持批量填：统一值、含两端的等差、从剪贴板/Excel 粘贴；
+    粘贴支持换行/逗号/制表符、`u3:` 指定位、`#` 注释和 `mm`/`um` 后缀，
+    预览里错误行标红且禁用“应用”。目标频率列不开放批量填。
+  - 导出成功后把表格里的目标频率、腔长、耦合与网表逐单元实际值对比，
+    日志末尾打核对块并写 `<网表名>_report.txt`；不一致只警告。
+  - “与网表一致”徽标只比比特数、pitch、PF 支节数、`L_bus` 和逐单元耦合。
 - 第 ② 页（裸 `out/` 也可用）——网表下拉（`*_netlist.json`，含 sample/swapped）、
   刷新、选择文件、建模前弹文件选择；构建旗标；`--check` 与 `--dry-run` 按钮。
   选中网表时按它的 `bridges` 块自动勾选“空气桥”，读不到才退回文件名里的
   `_bridges`。
+  - 文件行下方只读网表摘要：格式/版本、比特、实例、端口、桥座/种子、特征、
+    合并负片面、芯片尺寸、PF 全部参数（`L_bus`/`L_ext`/`n_stubs`/`L1..L4`/
+    `stub_offset`/`w`/`gap_bus`/`w_stub`/`gap_stub`/`d`/`R`）、逐单元臂长与
+    耦合、大小/mtime/sha256 前 12 位。坏文件只显示读取失败。卡片末尾最多两条
+    勾选提示（有桥未勾、无端口却勾端口、求解未勾端口），并用同目录
+    `build_hfss.check_netlist` 懒加载报合同问题数；导入失败只少一行。
+  - 求解设置组：`--eigen-min-ghz`、`--eigen-modes`、`--eigen-passes`、
+    `--eigen-delta`、`--port-termination`、`--port-ohm`。留空用渲染端默认；
+    未勾“求解”时控件不禁用，但这些旗标不进命令。值写进 `panel_state.json`。
+  - “开跑前体检”依次跑 `--check`、`--dry-run`，前一步失败即停；日志末行给
+    “预飞通过：合同 N 实例，计划 X 张片 / Y 步 unite / Z 个倒角目标 / P 端口 /
+    B 座桥”。
+  - 正式建模成功后再跑 `check_model.py`，把对象总数和前缀清点追加到 report。
+  - 建模选项持久化到独立的 `out/panel_build_state.json`（不进受控制的
+    `panel_state.json`）；预设只有正式建模、快速冒烟、只建金属+地、自定义。
+    “恢复正式建模默认”同时删除本地快照。
+  - 死控件已清理：没有“弧段”勾选和“倒角半径”输入框；“关闭倒角 (--no-fillet)”
+    实际控制 `--no-fillet`。
 - 第 ③ 页（裸 `out/` 也可用）——pyaedt API 检查与当前 AEDT 模型清点。
 - 第 ④ 页（需完整仓库）——扫参三个子页：耦合长度/Qc、腔长/频率、最终复核；
-  带 CSV 导入，只生成包和批处理，不自动求解。
-- `--selftest`——无头检查：命令拼装（导出/建模/检查旗标）、目标频率均分、
-  `u3` 命名、`Local` 时的 `render_spec` 往返（含 anchor 开/关）、以及
-  `_netlist_has_bridges` 的三种返回；不建 Tk，不开窗口。
+  带 CSV 导入，只生成包和批处理，不自动求解。最终复核子页可把选用耦合与
+  腔长回填到第 ① 页，回填前写 `out/panel_undo.json`；“撤销上次采用”恢复一级。
+- `--selftest`——无头检查：命令拼装（导出/建模/检查旗标、求解设置是否只在
+  勾选求解时出现）、目标频率均分、`u3` 命名、`Local` 时的 `render_spec` 往返
+  （含 anchor 开/关）、`_netlist_has_bridges` 三种返回，以及新增纯函数：
+  `summarize_netlist`、`consistency_diffs`、`parse_column`、`fill_series`、
+  `merge_sweep_choices`、撤销快照、`_normalize_build_snapshot`、
+  `preflight_cmds`、导出/建模核对块解析与对比；不建 Tk，不开窗口。
+- `--summary [网表 …]`——打印网表摘要（缺省列出 `out/` 里所有
+  `*_netlist.json`）；坏文件返回非 0，但不影响其他文件。
 - `--menu` / 自动退化——没有 tkinter 时用文字菜单。
 
 ## 怎么到达（用户视角）
@@ -39,7 +71,13 @@ agent 驱动自检，不驱动窗口。
 set PYTHONPATH=projects;.
 set PYTHONUTF8=1
 .venv\Scripts\python.exe -m Qaotu.src.cli.run gui --selftest
+.venv\Scripts\python.exe projects\Qaotu\src\out\panel.py --summary src\out\u10_netlist.json
+.venv\Scripts\python.exe -m Qaotu.src.cli.run export --design sample --out out\scratch\sample_netlist.json
 ```
+
+`--design` 取 u10 / sample / swapped / transmon；默认 u10，与不带该旗标逐字节一致。
+`test_gui_panel.py` 用 importlib 加载 `panel.py` 的模块层纯函数，不建 Tk、
+不连 AEDT、不写受跟踪网表。
 
 裸 `out/` 布局（唯一真正走到裸分支的证明）：把 `panel.py`、`build_hfss.py`、
 `check_model.py`、`建模助手.bat` 和一个 `*_netlist.json` 拷到空目录，清掉
@@ -66,5 +104,9 @@ python panel.py --selftest
 - `out/panel_state.json` 只在比 `spec.py` 新（或 `spec.py` 缺失）时被采用，且只
   恢复部分键（`target_freqs` 不恢复）。删掉文件或点“恢复 spec 默认”才回到
   `spec.py` 的值；依赖默认值的验证不要假设它不存在。
+- 新增落盘文件都已被 `.gitignore` 覆盖：`src/out/panel_build_state.json`、
+  `src/out/panel_undo.json`、`src/out/*_report.txt`。`panel_state.json` 仍受
+  版本控制，不要在验证里改写它。
+- report 写在网表旁边（`<网表名>_report.txt`），导出核对与建模核对追加到同一份。
 - 面板的多数真实动作就是功能 02/03/05 里的 CLI 命令；第 ① 页的“写入 spec.py”
   是例外，它没有 CLI 等价物。

@@ -1,5 +1,31 @@
 # 变更说明
 
+## 2026-12-01 GUI 建模助手：求解设置、样片、核对与批量填
+
+- 页②新增求解设置：`--eigen-min-ghz` / `--eigen-modes` / `--eigen-passes` /
+  `--eigen-delta` / `--port-termination` / `--port-ohm`。留空用渲染端默认，
+  未勾“求解”时这些旗标不进命令；值写进 `panel_state.json`。
+- 页①新增“设计样片”下拉（u10 / sample / swapped / transmon）。`cli/run.py`
+  `export` 新增 `--design`，默认 u10 行为不变；非 u10 调用既有
+  `export_*_netlist` hook，默认文件名沿用交付名。
+- 导出后按页①表格的目标频率/腔长/耦合逐单元核对网表实际值；建模后用
+  dry-run 预期计数核对 build 日志，建模成功再跑 `check_model.py` 清点。
+  两块都只警告，并追加到网表旁的 `<网表名>_report.txt`。
+- 页②新增网表摘要卡（格式、计数、PF 全参数、逐单元臂长/耦合、sha256），
+  页①新增“与网表一致 / N 处不同”徽标。
+- “开跑前体检”依次跑 `--check`、`--dry-run`，前一步失败即停。
+- 页①每单元参数支持统一值、等差和粘贴批量填，预览错误行并禁用应用。
+- 页④最终复核支持把选用值回填到页①，回填前写 `out/panel_undo.json`，
+  可撤销一级。
+- 建模选项持久化到独立的 `out/panel_build_state.json`；预设只保留正式建模、
+  快速冒烟、只建金属+地。`panel_state.json` 不写入建模选项。
+- 删除死控件“弧段”和“倒角半径”；“关闭倒角 (--no-fillet)”实际控制
+  `--no-fillet`。
+- 纯函数进 `panel.py --selftest`；新增 `tests/test_gui_panel.py`（20 项），
+  加入 `run_all.py` QUICK，离线套件 20 → 21、快套件 15 → 16。
+- 新增本地文件写入 `.gitignore`：`src/out/panel_build_state.json`、
+  `src/out/panel_undo.json`、`src/out/*_report.txt`。
+
 ## 2026-12-01 P6 新 kind 自带特征/端口/禁区/桥跨度
 
 - 组件声明仍是唯一入口：`metadata["qaotu"]` 新增可选 `features`、`ports`、
