@@ -1,5 +1,25 @@
 # 变更说明
 
+## 2026-12-01 导入件直线与圆弧拟合
+
+- 新增 `FitPolicy`。内置 kind 与共享边合并面走 `shared`，门禁和合并面段数 ≤8
+  保持原样；导入 kind 走 `free`，点偏差 0.05 µm、面积差 1e-4、对称差 5e-4、
+  Hausdorff 0.05 µm。`metadata["qaotu"].fit` 可显式覆盖。
+- 上游 `ReadoutResFC` 金属环 3274 点拟合为 105 段，89 直线 + 16 弧；C 片合并面
+  2385 点拟合为 103 段，87 直线 + 16 弧。直角十字没有可拟合的弧，保持点列。
+- `free` 合并面若与段式负片共边则退回 `shared`。原生 u10/sample/swapped 三份
+  网表逐字节不变。
+- 上游网表重新导出，新增内容都是已有 schema 的 `arc_segments`。
+
+## 2026-12-01 负片 subtract 修复
+
+- P6 起 `etches` 存 `(对象名, 组名)` 元组，subtract 仍把元组和金属名混在一起
+  交给 AEDT。AEDT 跳过元组，负片没有参与减法，只减了中心导体。新增
+  `_etch_names()` 归一，subtract 和 delete 都先取对象名；旧写法加源码守卫。
+- 影响：P6 之后用旧脚本建的模型没有切出缝。修复后 subtract 工具同时包含
+  `etch_*` 与金属名。
+- `test_build_guards` 新增 2 例，`test_source_guards` 新增 2 例；全量门禁绿。
+
 ## 2026-12-01 P6 新 kind 自带特征/端口/禁区/桥跨度
 
 - 组件声明仍是唯一入口：`metadata["qaotu"]` 新增可选 `features`、`ports`、
