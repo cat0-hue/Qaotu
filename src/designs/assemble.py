@@ -603,14 +603,11 @@ def build_pf_only(pf_opts: dict | None = None) -> DesignFlipChip:
     """
     design = DesignFlipChip({}, overwrite_enabled=True)
     design.chips[BASE_CHIP]["size"]["size_z"] = f"-{SUBSTRATE_THICKNESS}"
-    # Q_chip 没有几何；留着会让导出端的“每芯片都要有包围盒”检查报错。
     design.chips.pop(FLIP_CHIP, None)
 
     opts = dict(spec.PF_OPTS)
     if pf_opts:
         opts.update(pf_opts)
-    # 与 build_array 相同：4 支节时下排接点在 ±(L_bus/2 + stub_offset)，
-    # L_ext 必须伸到那里，否则下排两根支节落在总线外面（金属悬空）。
     if int(opts.get("n_stubs", 2)) == 4:
         _off = float(design.parse_value(opts.get("stub_offset", "200um")))
         _need = _off + float(design.parse_value(spec.PF_BUS_EXT_MARGIN))

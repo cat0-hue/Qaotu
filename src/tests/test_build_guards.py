@@ -612,8 +612,6 @@ def test_unite_verification_detects_surviving_tools():
     assert BH._unite_leftovers(["b"], {"a"}) == []
 
 
-# ---------------- 5b) 负片记录：subtract 只吃对象名 ----------------
-
 def test_etch_names_normalizes_group_records_and_plain_names():
     """etches 存 (名字, 组)，也兼容纯名字；交给 subtract 的 tools 全是字符串。"""
     etches = {"C_chip": [("etch_C_chip", "etch_C_chip"),

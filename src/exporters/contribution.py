@@ -87,7 +87,6 @@ def polygon_contribution(design, comp, name: str, kind: str,
     oy = nl._um(design, comp.options.pos_y)
     ang = nl._orient_deg(comp)
     chip = str(comp.options.chip)
-    # 内置 kind 走 shared（严格共边门禁），导入组件走 free；metadata 可覆盖。
     policy = nl.fit_policy_for(
         kind, (getattr(comp, "metadata", None) or {}).get("qaotu"))
     parts = []

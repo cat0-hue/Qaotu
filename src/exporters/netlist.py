@@ -150,7 +150,7 @@ def _rings_um(geom) -> list[list[list[float]]]:
 ARC_FIT_TOL_UM = 0.005        # 内部拟合接受阈值；比 0.05 门禁更严，给面积留余量
 ARC_GATE_DEV_UM = 0.05
 ARC_GATE_AREA_REL = 1e-4      # 0.01%
-ARC_GATE_SYM_REL_FREE = 5e-4  # 导入件允许的对称差上限
+ARC_GATE_SYM_REL_FREE = 5e-4
 ARC_GATE_HAUS_UM = 0.05
 ARC_MIN_REDUCTION = 2.0       # 至少减半，否则不写（Cbit 焊盘约 2.07x）
 ARC_RECON_STEP_UM = 0.02
@@ -184,7 +184,6 @@ FIT_FREE = FitPolicy(
     sym_rel=ARC_GATE_SYM_REL_FREE, haus_um=ARC_GATE_HAUS_UM,
     min_reduction=ARC_MIN_REDUCTION, merged_max_segments=None)
 
-#: Qaotu 原生 kind：走 shared。导入组件的 kind 由装配层声明，走 free。
 BUILTIN_FIT_KINDS = frozenset(
     {"meander_hanger", "cbit", "flip_unit", "qubit_moat", "purcell_filter"})
 
@@ -720,7 +719,6 @@ def _declared_components(design):
         if not kinds:
             raise ValueError(f"u{unit}: 没有声明任何组件")
         units.append({"unit": unit, "kinds": kinds})
-    # 只剩 PF 的设计没有任何 unit；units 为空由上层按 0 单元处理。
     return pf_name, pf_comp, pf_meta, units, loose
 
 
@@ -765,7 +763,6 @@ def _geometry_rings(geom) -> list[dict]:
     return out
 
 
-#: free 合并面与段式负片的共边判据：边界交叠长度 > 1e-3 µm 即视为共边。
 COEDGE_MIN_UM = 1e-3
 
 
@@ -921,7 +918,6 @@ def _connections(units: list[dict], pf_name: str) -> list[dict]:
     for u in units:
         res = u["kinds"].get("meander_hanger")
         if res is None:
-            # 没有 MeanderHanger 的单元没有 coupling/end 语义，跳过该单元。
             continue
         cbit = u["kinds"].get("cbit")
         if cbit is not None:
@@ -978,8 +974,6 @@ def _splice(units: list[dict], pf: dict,
             "order": members,
         },
     ]
-    # 没有 MeanderHanger / Cbit 的设计（如只建 PF）不生成空成员组，
-    # 免得渲染端拿到只有 ground_C_chip 的组。
     if res_names:
         merge_groups.append({
             "name": "res_short_ground",
@@ -1127,8 +1121,6 @@ def _resolve_bridges(spans: list[dict], keepouts: list[dict],
         else:
             raise ValueError(f"未知桥跨度类型 {kind!r}")
     # 渲染端（不 import QM / lib）建桥要的尺寸：按首次使用的槽宽收紧 s。
-    # PF 参数可把槽宽改到工艺表盖不住的值（如 w_stub=25 + gap 3 → slot 31）；
-    # 这类段不声明桥并打印警告，而不是让整份网表导出失败。
     sizes = {}
     dropped: dict[str, str] = {}
     for sd in seeds:
@@ -1621,8 +1613,6 @@ def check_netlist_contract(data: dict) -> list[str]:
     elif not data["connections"] and any(
             i.get("kind") == "meander_hanger"
             for i in data.get("instances") or []):
-        # 没有谐振器的设计（如只建 PF）没有谐振器–总线连接可写；只有出现
-        # MeanderHanger 时，空连接才说明导出漏了东西。
         bad.append("缺连接")
     if "bridges" not in data:
         bad.append("缺种子桥")

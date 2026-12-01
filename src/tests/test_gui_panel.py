@@ -31,7 +31,6 @@ def _panel():
 P = _panel()
 
 
-# ------------------------------------------------------------------ 合成网表
 def _synth_netlist(units=3, coupling=(200.0, 210.0, 220.0),
                    lengths=(4.2, 4.1, 4.0), extra_mm=0.5,
                    bridges=(3, 4, 5), n_ports=2, features=6,
@@ -87,7 +86,6 @@ def _state(units=3, coupling=(200.0, 210.0, 220.0),
     }
 
 
-# ------------------------------------------------------------------ 摘要 / 一致性
 def test_summarize_netlist_reads_counts_and_pf():
     net = _synth_netlist()
     with tempfile.TemporaryDirectory() as td:
@@ -156,7 +154,6 @@ def test_netlist_hints_and_contract():
     assert "合同：通过" in "\n".join(lines)
 
 
-# ------------------------------------------------------------------ 批量填
 def test_parse_column_handles_separators_comments_and_index():
     rows = P.parse_column("200\n210\n# 注释\nu2: 230um\n", 3, P._um_from)
     assert [r["value"] for r in rows["rows"]] == [200.0, 210.0, 230.0]
@@ -191,7 +188,6 @@ def test_fill_series_uniform_and_linear():
         raise AssertionError("step=0 应报错")
 
 
-# ------------------------------------------------------------------ 扫参回填 / 撤销
 def test_merge_sweep_choices_counts_and_clears_sim():
     st = _state()
     st["sim_freqs"] = [7.1, 7.2, 7.3]
@@ -205,7 +201,7 @@ def test_merge_sweep_choices_counts_and_clears_sim():
     assert info["from_sweep"] == 2
     assert info["partial"] == 0
     assert info["kept"] == 1
-    assert st["coupling_um"] == [200.0, 210.0, 220.0]  # 不改输入
+    assert st["coupling_um"] == [200.0, 210.0, 220.0]
 
 
 def test_undo_snapshot_roundtrip_and_bad_file():
@@ -223,7 +219,6 @@ def test_undo_snapshot_roundtrip_and_bad_file():
         assert P.load_undo(Path(td) / "missing.json") is None
 
 
-# ------------------------------------------------------------------ 建模选项
 def test_normalize_build_snapshot_tolerates_legacy_and_bad_types():
     raw = {"no_fillet": "yes", "fillet_after": False, "arc": True,
            "fillet_um": "1.5", "port": "abc", "bridges": 1,
@@ -237,7 +232,7 @@ def test_normalize_build_snapshot_tolerates_legacy_and_bad_types():
     assert opts["substrate"] is False
     assert opts["aedt_version"] == "2023"
     assert opts["machine"] == ""
-    assert opts["nonmodel"] is False              # 旧快照没有该键
+    assert opts["nonmodel"] is False
     assert "arc" not in opts and "fillet_um" not in opts
     assert P._normalize_build_snapshot({"nonmodel": "yes"})["nonmodel"] is True
     assert P._normalize_build_snapshot({"nonmodel": 0})["nonmodel"] is False
@@ -269,7 +264,6 @@ def test_build_presets_are_distinct_and_apply():
     assert opts["solve"] is True
 
 
-# ------------------------------------------------------------------ 命令拼装
 def test_build_cmd_new_flags_and_no_dead_flags():
     opts = dict(P.DEFAULT_BUILD, json="u10_netlist.json", solve=True,
                 eigen_min_ghz=5.5, eigen_modes=12, eigen_passes=77,
@@ -288,13 +282,12 @@ def test_build_cmd_new_flags_and_no_dead_flags():
     for flag in ("--eigen-min-ghz", "--eigen-modes", "--port-ohm",
                  "--port-termination", "--solve"):
         assert flag not in off, flag
-    assert "--ports" in off  # 端口与求解分开
+    assert "--ports" in off
 
     assert "--no-fillet" in P.build_cmd(dict(P.DEFAULT_BUILD, json="x",
                                              no_fillet=True))
     assert "--no-fillet" not in P.build_cmd(dict(P.DEFAULT_BUILD, json="x"))
 
-    # 负片 non-model 默认关闭，只有勾选才发 --gap-nonmodel。
     assert "--gap-nonmodel" not in P.build_cmd(dict(P.DEFAULT_BUILD, json="x"))
     assert "--gap-nonmodel" in P.build_cmd(
         dict(P.DEFAULT_BUILD, json="x", nonmodel=True))
@@ -426,7 +419,6 @@ def test_write_pf_override_roundtrip_and_failure():
         assert P.write_pf_override({"n_stubs": 2}, bad) is None
 
 
-# ------------------------------------------------------------------ 导出一致性
 def _freq_of(lengths=(4.2, 4.1, 4.0), targets=(7.0, 7.2, 7.4)):
     table = {round(float(l), 3): float(f) for l, f in zip(lengths, targets)}
     return lambda mm: table.get(round(float(mm), 3), 9.9)
@@ -475,7 +467,6 @@ def test_export_check_block_marks_rows_and_names_unit():
     assert "u1" in text and "设计" in text and "网表" in text
 
 
-# ------------------------------------------------------------------ 建模后核对
 def test_dry_run_and_build_log_parsers():
     dry = ("[render] 离线：100 张构造片，unite 25 步，"
            "倒角目标 {'ground_C_chip': 82}，端口 2，桥 571 座"

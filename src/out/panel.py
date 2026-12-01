@@ -62,7 +62,6 @@ QSIM8 = HERE.parent                             # src
 PROJECT_ROOT = QSIM8.parent.parent              # 含 Qaotu 包的目录（本快照 projects/Qaotu）
 SPEC_PATH = QSIM8 / "spec.py"
 STATE_FILE = HERE / "panel_state.json"
-# 建模选项与撤销快照单独落盘：不进受版本控制的 panel_state.json。
 BUILD_STATE_FILE = HERE / "panel_build_state.json"
 UNDO_FILE = HERE / "panel_undo.json"
 
@@ -76,7 +75,6 @@ SAMPLE_FILES = {
     "array": "u10_netlist.json",
     "pf": "pf_only_netlist.json",
 }
-# 页①阵列/PF 导出共用的临时 PF 覆盖文件（不进 git）。
 PF_OVERRIDE_FILE = HERE / "panel_pf_params.json"
 PF_EXPORT_FILE = HERE / "pf_only_netlist.json"
 
@@ -92,7 +90,6 @@ PF_FIELDS = (
 )
 PF_LENGTH_KEYS = tuple(key for key, _ in PF_FIELDS if key != "n_stubs")
 
-# spec.py 读不到时的兜底值（与当前 spec.PF_OPTS 一致）。
 BUILTIN_PF_OPTS = dict(
     n_stubs=4,
     L1="11280um", L2="11280um", L3="11280um", L4="11280um",
@@ -168,7 +165,6 @@ DEFAULT_BUILD = dict(
     reuse_project=False,
 )
 
-# 预设只放真正不同的几组；“自定义”表示不合任何预设。
 BUILD_PRESETS = {
     "正式建模": dict(DEFAULT_BUILD),
     "快速冒烟": dict(no_fillet=True, keep_etch=False, substrate=False,
@@ -768,8 +764,6 @@ def _numeric_steps(start: float, stop: float, step: float) -> list[float]:
     return out
 
 
-# ================================================================== 纯函数层
-# GUI 只取值和显示；下面这些函数进 --selftest 和 tests/test_gui_panel.py。
 def netlist_hints(summary: dict, opts: dict) -> list[str]:
     """最多两条勾选提示；不阻断。"""
     if not summary or not summary.get("ok"):
@@ -1615,7 +1609,6 @@ class PanelApp:
         self._build_vars = {}
         self._last_title = ""
         self._pending = []
-        # 新增：摘要缓存、导出一致性、建模核对、持久化。
         self._summary_cache = {}
         self._last_export_state = None
         self._run_lines = []
@@ -2658,7 +2651,6 @@ class PanelApp:
         ]
         self._start_next()
 
-    # ---------------------------------------------------------- 核对块
     @staticmethod
     def _load_netlist_dict(path) -> dict | None:
         try:
@@ -4264,7 +4256,6 @@ def selftest() -> int:
     assert cmd[cmd.index("--lengths") + 1] == "4.200000mm,4.100000mm,4.000000mm"
     assert "--no-anchor" in export_cmd(dict(st, anchor_on=False), False, out)
 
-    # 页①模型：阵列 / PF 两区，PF 参数归一化、校验、持久化与命令拼装。
     assert set(SAMPLE_DESIGNS) == {"array", "pf"}, SAMPLE_DESIGNS
     pf_defaults = default_pf_params()
     assert pf_defaults["n_stubs"] in (2, 4), pf_defaults
@@ -4353,7 +4344,6 @@ def selftest() -> int:
         assert _netlist_has_bridges(probe) is False
         assert _netlist_has_bridges(probe.with_name("missing.json")) is None
 
-    # 批量填 / 粘贴。
     assert fill_series(3, 100, 300) == [100.0, 200.0, 300.0]
     assert fill_series(2, 200) == [200.0, 200.0]
     parsed = parse_column("200\n210\n# 注释\nu2: 230um", 3, _um_from)
@@ -4361,7 +4351,6 @@ def selftest() -> int:
         200.0, 210.0, 230.0], parsed
     parsed_bad = parse_column("200\nabc\n0\nu5: 210", 3, _um_from)
     assert not parsed_bad["ok"] and len(parsed_bad["errors"]) == 3
-    # 扫参回填与撤销快照。
     merged, info = merge_sweep_choices(st, [210, 230, None], [4.3, 4.4, None])
     assert merged["sim_freqs"] == [None] * 3
     assert info["from_sweep"] == 2 and info["kept"] == 1, info
@@ -4372,7 +4361,6 @@ def selftest() -> int:
         assert "2026-12-01" in undo_label(load_undo(undo_path))
         undo_path.write_text("{broken", encoding="utf-8")
         assert load_undo(undo_path) is None
-    # 建模选项归一化 / 预设 / 体检命令。
     snap = _normalize_build_snapshot(
         {"no_fillet": "yes", "fillet_after": False, "port": "bad",
          "arc": True, "fillet_um": "1.5"})
@@ -4393,7 +4381,6 @@ def selftest() -> int:
     for dead in ("--arc", "--fillet-um", "--fillet-after-unite"):
         assert dead not in build_cmd(dict(DEFAULT_BUILD, json="x.json"))
 
-    # 摘要 / 一致性 / 导出核对 / 建模核对。
     n_arms, pitch_um, fillet_um, fg_um = 4, 50.0, 25.0, 100.0
     tv_mm = (fg_um + (n_arms - 1) * pitch_um) / 1000.0
     corner_mm = 2.0 * n_arms * fillet_um / 1000.0 * (2.0 - math.pi / 2.0)

@@ -430,7 +430,6 @@ def test_free_merged_surface_falls_back_on_coedge():
         return {"type": "line", "p0": [float(a[0]), float(a[1])],
                 "p1": [float(b[0]), float(b[1])]}
 
-    # 沿外环最长的直边贴一块 1 µm 宽的负片，边界与合并面严格共边。
     instances[0]["sheets"] = [{
         "name": "fake_gap", "subtract": True,
         "segments": [line(p0, p1), line(p1, q1), line(q1, q0), line(q0, p0)],

@@ -66,7 +66,6 @@ def test_ports_and_fillets_come_only_from_pf():
     data = _data()
     assert [p["attach"] for p in data["ports"]] == ["pf.p1", "pf.p2"]
     assert len(data["ports"]) == 2
-    # PF 的 4 根支节各 8 个特征点：末端 ground/metal、T 结 A/B、基部 C/D。
     assert len(data["features"]) == 32, len(data["features"])
     assert {f["owner"] for f in data["features"]} == {
         "stub1", "stub2", "stub3", "stub4"}
@@ -93,7 +92,6 @@ def test_bridges_only_from_pf():
     assert {s.get("segment") for s in seeds} == {
         "feed_L", "feed_M", "feed_R", "stub1", "stub2", "stub3", "stub4"}
     assert sum(int(s.get("n") or 0) for s in seeds) == 416
-    # 没有谐振器耦合段，禁区为空。
     assert data["bridges"]["keepouts"] == []
     assert data["splice"]["keepouts"] == []
 
