@@ -46,6 +46,35 @@ def _declare(comp, kind: str, unit: int | None) -> None:
     comp.metadata["qaotu"] = {"kind": kind, "unit": unit}
 
 
+def _declare_ports(comp, design, pins) -> None:
+    """把端口公式声明到 ``metadata["qaotu"]["ports"]``（数值，µm）。
+
+    公式在装配层按组件选项算一次；导出端原样序列化，渲染端按所属实例帧
+    解析成 quad / 积分线。重建组件后须重新调用，避免沿用旧公式。
+    """
+    u = 1e3
+    lb = float(design.parse_value(comp.options.L_bus)) * u
+    le = float(design.parse_value(comp.options.L_ext)) * u
+    w = float(design.parse_value(comp.options.w)) * u
+    gb = float(design.parse_value(comp.options.gap_bus)) * u
+    ports = []
+    for _owner, tag, z0 in pins:
+        sign = -1 if tag == "p1" else 1
+        ports.append({
+            "name": f"Port_{comp.name}_{tag}",
+            "pin": tag,
+            "z0_ohm": float(z0),
+            "formula": {
+                "x_end_um": sign * (lb / 2.0 + le),
+                "y_um": 0.0,
+                "width_um": w,
+                "gap_um": gb,
+                "orientation": sign,
+            },
+        })
+    comp.metadata["qaotu"]["ports"] = ports
+
+
 def fit_chips(design, margin: str = "0.4mm", gap: str = "0.15mm",
               min_size: str = "2.0mm", square: bool = False) -> dict:
     """让每片芯片的尺寸/中心跟着内容走。
@@ -442,6 +471,7 @@ def build_array(n_units: int | None = None,
 
     pf = PurcellFilter(design, "pf", options=_pfkw)
     _declare(pf, "purcell_filter", None)
+    _declare_ports(pf, design, spec.PORT_PINS)
     print(f"[pf] L_bus={_lbus_final * 1e3:.1f} µm；"
           f"基准 u{_anchor_unit} 第一转弯 → 最近支节 "
           f"{_gap_anchor * 1e3:.1f} µm（{_anchor_source}）")
@@ -516,6 +546,7 @@ def build_swapped() -> DesignFlipChip:
     design.delete_component("pf", force=True)
     new_pf = PurcellFilter(design, "pf", options=pf_opts)
     new_pf.metadata["qaotu"] = pf_meta
+    _declare_ports(new_pf, design, spec.PORT_PINS)
 
     # ② u0 的 Moat：半径 + SWAP_MOAT_EXTRA，位置/朝向不变
     old_moat = design.components["u0_moat"]

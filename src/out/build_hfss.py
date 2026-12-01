@@ -201,6 +201,49 @@ def _unit_count(data: dict) -> int:
 # 材料/边界分工：Sheet 金属在几何完成后统一施加 Perfect E；
 # 三维金属实体（例如空气桥桥墩）使用 pec 材料；介质实体使用真实介质材料。
 
+PORT_FORMULA_KEYS = ("x_end_um", "y_um", "width_um", "gap_um", "orientation")
+
+
+def _ports_contract(data: dict) -> list[str]:
+    """端口声明：名字/挂接非空且唯一；formula 为数值键、orientation ∈ {-1, 1}。
+
+    旧的表达式字符串（如 ``"w"``、``"-(L_bus/2 + L_ext)"``）一律拒绝，
+    渲染端只解析数值，不代公式。
+    """
+    ports = data.get("ports")
+    if not ports:
+        return ["missing ports"]
+    bad: list[str] = []
+    seen: set[str] = set()
+    for p in ports:
+        if not isinstance(p, dict):
+            bad.append("port is not an object")
+            continue
+        name = str(p.get("name") or "").strip()
+        if not name:
+            bad.append("port missing name")
+        elif name in seen:
+            bad.append(f"port name duplicated: {name}")
+        seen.add(name)
+        if not str(p.get("attach") or "").strip():
+            bad.append(f"{name or '?'}: port missing attach")
+        f = p.get("formula")
+        if not isinstance(f, dict):
+            bad.append(f"{name or '?'}: port missing formula")
+            continue
+        for key in PORT_FORMULA_KEYS:
+            if key not in f:
+                bad.append(f"{name or '?'}: formula missing {key}")
+        for key in ("x_end_um", "y_um", "width_um", "gap_um"):
+            v = f.get(key)
+            if (isinstance(v, bool) or not isinstance(v, (int, float))
+                    or not math.isfinite(float(v))):
+                bad.append(f"{name or '?'}: formula.{key} must be numeric")
+        if f.get("orientation") not in (-1, 1):
+            bad.append(f"{name or '?'}: formula.orientation must be -1 or 1")
+    return bad
+
+
 def check_netlist(data: dict) -> list[str]:
     """网表离线合同：不依赖绝对 fillet_targets，也不要求烤熟 rings。"""
     errs = []
@@ -210,8 +253,6 @@ def check_netlist(data: dict) -> list[str]:
         errs.append("missing instances")
     if "splice" not in data:
         errs.append("missing splice declaration")
-    if "ports" not in data:
-        errs.append("missing ports")
     if "bridges" not in data:
         errs.append("missing bridges")
     kinds = {i.get("kind") for i in data.get("instances") or []}
@@ -222,10 +263,7 @@ def check_netlist(data: dict) -> list[str]:
     for name, info in (data.get("chips") or {}).items():
         if isinstance(info, dict) and "fillet_targets" in info:
             errs.append(f"{name}: absolute fillet_targets")
-    ports = data.get("ports") or []
-    for p in ports:
-        if not (p.get("formula") or p.get("attach_formula")):
-            errs.append(f"{p.get('name','?')}: port needs a formula, not only a baked quad")
+    errs.extend(_ports_contract(data))
     units = data.get("units") or {}
     if units.get("length") not in ("um", "µm"):
         errs.append("units.length must be um")
@@ -2723,23 +2761,34 @@ def feature_fillet_targets(netlist: dict):
 # ---------------- 端口（公式） / 空气桥（种子） ----------------
 
 def netlist_ports(netlist: dict):
-    """按 PF 参数与端口公式算端口 sheet + 积分线（全局坐标）。"""
-    pf = _purcell_filter(netlist)
-    ang, ox, oy = _inst_frame(pf)
+    """按端口公式在所属实例的帧里解析端口 sheet + 积分线（全局坐标）。
+
+    ``attach = "<实例>.<pin>"`` 指向实例；公式是数值（µm），不再读 PF 参数，
+    也不认 kind。任何实例声明的端口都走同一条路径。
+    """
+    by_name = {i.get("name"): i for i in netlist.get("instances") or []}
     chips = netlist.get("chips") or {}
-    lb, le = float(pf["L_bus_um"]), float(pf["L_ext_um"])
-    w, g = float(pf["w_um"]), float(pf["gap_bus_um"])
     out = []
     for p in netlist.get("ports") or []:
         f = p.get("formula") or {}
-        o = int(f.get("orientation", -1 if p["name"].endswith("p1") else 1))
-        x_end = o * (lb / 2 + le)
+        owner = str(p.get("attach") or "").split(".", 1)[0]
+        inst = by_name.get(owner)
+        if inst is None:
+            raise ValueError(
+                f"port {p.get('name')}: attach 指向未知实例 {owner!r}")
+        ang, ox, oy = _inst_frame(inst)
+        o = int(f.get("orientation", 1))
+        x_end = float(f["x_end_um"])
+        y = float(f.get("y_um", 0.0))
+        w = float(f["width_um"])
+        g = float(f["gap_um"])
         xa = x_end if o > 0 else x_end - g
         xb = xa + g
-        quad = transform_points([(xa, -w / 2), (xb, -w / 2), (xb, w / 2), (xa, w / 2)],
-                                ang, ox, oy)
-        s, e = transform_points([(x_end, 0.0), (x_end + o * g, 0.0)], ang, ox, oy)
-        chip = p.get("chip") or pf.get("chip")
+        quad = transform_points(
+            [(xa, y - w / 2), (xb, y - w / 2), (xb, y + w / 2), (xa, y + w / 2)],
+            ang, ox, oy)
+        s, e = transform_points([(x_end, y), (x_end + o * g, y)], ang, ox, oy)
+        chip = p.get("chip") or inst.get("chip")
         out.append({"name": p["name"], "chip": chip,
                     "z_um": float((chips.get(chip) or {}).get("z_um", 0.0)),
                     "quad": [[round(x, 6), round(y, 6)] for x, y in quad],

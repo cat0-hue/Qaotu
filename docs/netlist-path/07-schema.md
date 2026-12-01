@@ -19,9 +19,9 @@
 | `segments` | list | 所有实例段的展平副本 + 合成 `bus` |
 | `connections` | list | 连接规则 |
 | `splice` | dict | 合并、倒角特征类、禁区、芯片计划 |
-| `features` | list | 倒角目标 `[{class, owner, chip, xy}]`，世界坐标；缺省视为空 |
+| `features` | list | 倒角目标 `[{class, owner, chip, xy}]`，世界坐标；内置 kind 计算 + 组件声明，缺省视为空 |
 | `bridges` | dict | 种子 + 座数 + 尺寸 + 禁区 |
-| `ports` | list | 端口公式 |
+| `ports` | list | 端口公式（数值；`attach` 指向实例） |
 | `chips` | dict | 地平面范围、z、衬底 |
 | `hygiene` | dict | 伪边塌缩策略 |
 | `derived` | dict | `n_units`、`L_ext_um`、`L_bus_um`、`pitch_um` |
@@ -156,15 +156,24 @@
 
 ## 端口 `ports[]`
 
+端口由组件在 `metadata["qaotu"]["ports"]` 里声明；导出端把声明写成顶层
+`ports`。**实例 metadata 本身不进网表**。`attach = "<实例>.<pin>"` 指向
+声明的实例，渲染端在该实例的帧（`pos_*` + `orientation_deg`）里解析。
+
 | 字段 | 含义 |
 |:--|:--|
-| `name` | `Port_pf_p1` / `Port_pf_p2` |
-| `attach` | `pf.p1` / `pf.p2` |
+| `name` | 端口名，非空且唯一 |
+| `attach` | `<实例名>.<pin>`，如 `pf.p1` |
 | `chip` | 端口所在芯片 |
 | `z0_ohm` | 50 |
-| `formula` | `x_end`、`y`、`width`、`gap`、`orientation`（表达式字符串） |
+| `formula.x_end_um` | 端口中心 x（实例局部，µm，带符号） |
+| `formula.y_um` | 端口中心 y（实例局部，µm） |
+| `formula.width_um` | 中心导体宽（µm） |
+| `formula.gap_um` | 缝宽（µm） |
+| `formula.orientation` | `-1` / `1`，决定 sheet 与积分线朝外方向 |
 
-渲染端用 PF 实例参数代公式，生成 quad 与积分线。
+公式是数值；渲染端只用它们和实例帧算 quad 与积分线，不再读 PF 参数。
+旧网表里的表达式字符串（`"w"`、`"-(L_bus/2 + L_ext)"`）会被合同拒绝。
 
 ## 芯片 `chips`
 
@@ -191,7 +200,7 @@
 |:--|:--|
 | `construct_sheets` | `instances[].kind/chip/z/pos/orientation/etch_group`、`sheets`（PF/谐振器）、`local_contours`（多边形）、`hygiene` |
 | `feature_fillet_targets` | 顶层 `features`（class/owner/chip/xy） |
-| `netlist_ports` | `ports[].formula`、`instances` 的 PF 参数、`chips[].z_um` |
+| `netlist_ports` | `ports[].attach/formula`、`instances[].pos/orientation`（所属实例帧）、`chips[].z_um` |
 | `netlist_bridge_items` | `bridges.sizes/seeds/pitch_um`、`chips[].z_um` |
 | `unite_steps` | `splice.merge_groups` |
 | `_render_boxes` | `chips[].z_um/substrate_um/ground_plan_um` |

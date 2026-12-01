@@ -372702,10 +372702,10 @@
    "chip": "C_chip",
    "z0_ohm": 50.0,
    "formula": {
-    "x_end": "-(L_bus/2 + L_ext)",
-    "y": 0,
-    "width": "w",
-    "gap": "gap_bus",
+    "x_end_um": -19200.0,
+    "y_um": 0.0,
+    "width_um": 10.0,
+    "gap_um": 5.0,
     "orientation": -1
    }
   },
@@ -372715,10 +372715,10 @@
    "chip": "C_chip",
    "z0_ohm": 50.0,
    "formula": {
-    "x_end": "+(L_bus/2 + L_ext)",
-    "y": 0,
-    "width": "w",
-    "gap": "gap_bus",
+    "x_end_um": 19200.0,
+    "y_um": 0.0,
+    "width_um": 10.0,
+    "gap_um": 5.0,
     "orientation": 1
    }
   }

@@ -18,6 +18,7 @@ import math
 from dataclasses import dataclass, field
 
 from .. import spec
+from ..toolbox_metal import bridges as BR
 from ..toolbox_metal import cpw
 
 
@@ -62,6 +63,12 @@ class InstanceContribution:
     extra: dict = field(default_factory=dict)
     #: 合并负片组名；Q 层按单元一组，其余按芯片一组（渲染端 --keep-etch 同粒度）。
     etch_group: str = ""
+    #: 该组件声明的耦合禁区（原 ``_keepouts`` 的逐单元条目）。
+    keepouts: list[dict] = field(default_factory=list)
+    #: 该组件声明的桥跨度（总线 / 支节 / 谐振器），由导出端通用解析器排桥。
+    bridge_spans: list[dict] = field(default_factory=list)
+    #: 桥尺寸槽：``size_key -> (w_um, gap_um)``，解析器据此算 ``BR.size_of``。
+    bridge_sizes: dict = field(default_factory=dict)
 
 
 def etch_group_for(chip: str, layer: str, unit) -> str:
@@ -182,6 +189,20 @@ def pf_contribution(design, comp, name: str) -> InstanceContribution:
             "butt_join": "bus_edge",
             "already_radiused": ["pf_stub_R"],  # 支节自身 R
         })
+    key_bus = BR.pick_size(w + 2 * gb)
+    key_stub = BR.pick_size(ws + 2 * gs)
+    spans = []
+    for seg in segments:
+        if seg["role"] == "bus":
+            spans.append({"kind": "bus", "segment": seg["id"],
+                          "x0_um": seg["x0_um"], "x1_um": seg["x1_um"],
+                          "size_key": key_bus})
+        elif seg["role"] == "stub":
+            spans.append({"kind": "stub", "segment": seg["id"],
+                          "xj_um": seg["xj_um"], "side": seg["side"],
+                          "sy": seg["sy"], "length_um": seg["length_um"],
+                          "d_um": seg["d_um"], "R_um": seg["R_um"],
+                          "size_key": key_stub})
     return InstanceContribution(
         name=name,
         kind="purcell_filter",
@@ -209,10 +230,25 @@ def pf_contribution(design, comp, name: str) -> InstanceContribution:
             "L1_um": L1, "L2_um": L2, "L3_um": L3, "L4_um": L4,
         },
         etch_group=etch_group_for(str(pf.options.chip), "C", None),
+        bridge_spans=spans,
+        bridge_sizes={key_bus: (w, gb), key_stub: (ws, gs)},
     )
 
 
-def resonator_contribution(design, comp, name: str) -> InstanceContribution:
+def _trace_ring_um(comp):
+    """组件 ``trace`` 金属行的外环（世界坐标，µm）；没有则 None。"""
+    table = comp.qgeometry_table("poly")
+    if table is None:
+        return None
+    for _, row in table.iterrows():
+        if str(row["name"]) == "trace" and not bool(row["subtract"]):
+            return [(float(x) * 1e3, float(y) * 1e3)
+                    for x, y in row.geometry.exterior.coords]
+    return None
+
+
+def resonator_contribution(design, comp, name: str,
+                           unit=None) -> InstanceContribution:
     """把旧 ``_resonator_instance`` 的计算搬进贡献记录（参数与段原样）。"""
     from . import netlist as nl
 
@@ -277,6 +313,30 @@ def resonator_contribution(design, comp, name: str) -> InstanceContribution:
             "already_radiused": ["turn_fillet_25um"],
         })
         cur_x = xl if k % 2 == 1 else x1
+
+    margin = float(spec.BRIDGE_KEEPOUT_MARGIN_UM)
+    kyc = -(0.5 * bw + 0.5 * bg + 0.5 * w)
+    kx0, kx1 = ox - 0.5 * cl, ox + 0.5 * cl
+    ky0, ky1 = kyc - 0.5 * w - bg, 0.5 * bw + bg
+    keepout = {
+        "kind": "coupling",
+        "unit": unit,
+        "x0_um": kx0,
+        "x1_um": kx1,
+        "y0_um": ky0,
+        "y1_um": ky1,
+        "margin_um": margin,
+        "x_range_expanded": [kx0 - margin, kx1 + margin],
+    }
+    span = {
+        "kind": "resonator",
+        "unit": unit,
+        "ring": _trace_ring_um(res),
+        "trace_width_um": w,
+        "trace_gap_um": g,
+        "end_clear_um": float(spec.BRIDGE_END_CLEAR_RES_UM),
+        "keepout": keepout,
+    }
     return InstanceContribution(
         name=name,
         kind="meander_hanger",
@@ -309,6 +369,9 @@ def resonator_contribution(design, comp, name: str) -> InstanceContribution:
             "mirror": _truthy(res.options.get("mirror", False)),
         },
         etch_group=etch_group_for(str(res.options.chip), "C", None),
+        keepouts=[keepout],
+        bridge_spans=[span],
+        bridge_sizes={BR.pick_size(w + 2 * g): (w, g)},
     )
 
 

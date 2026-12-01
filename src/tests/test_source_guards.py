@@ -100,5 +100,19 @@ def test_keep_etch_uses_declared_group():
     assert "etch_group" in body
 
 
+def test_netlist_has_no_port_pin_table():
+    """端口由装配层写进 ``metadata``；导出端不得再读 ``spec.PORT_PINS``。"""
+    src = NETLIST.read_text(encoding="utf-8")
+    assert "PORT_PINS" not in src, "netlist.py 仍引用 spec.PORT_PINS"
+
+
+def test_renderer_ports_do_not_read_pf_params():
+    """``netlist_ports`` 只解析数值公式；不得回读 ``_purcell_filter`` 或 PF 参数。"""
+    body = _function_source(BUILD.read_text(encoding="utf-8"), "netlist_ports")
+    assert body, "找不到 netlist_ports"
+    assert "_purcell_filter" not in body
+    assert "L_bus_um" not in body
+
+
 if __name__ == "__main__":
     run_as_script(globals())

@@ -1,5 +1,29 @@
 # 变更说明
 
+## 2026-12-01 P6 新 kind 自带特征/端口/禁区/桥跨度
+
+- 组件声明仍是唯一入口：`metadata["qaotu"]` 新增可选 `features`、`ports`、
+  `keepouts`、`bridge_spans` / `bridge_sizes`。新 kind 不需要改导出端或渲染端。
+- `features`：`_declared_features` 按实例帧把局部 xy 落到世界坐标，与内置
+  kind 计算的列表合并；现有设计不声明，特征集不变。
+- `ports`：`_declare_ports` 在装配层按组件选项算数值公式（µm）。导出端
+  `_declared_ports` 拼 `attach = "<实例>.<pin>"`；删除 `_ports` 与
+  `spec.PORT_PINS` 引用。渲染端 `netlist_ports` 按 `attach` 找实例帧解析，
+  不再读 `_purcell_filter` / PF 参数。合同要求数值 `formula`，拒绝表达式字符串。
+- 禁区与桥：`InstanceContribution` 新增 `keepouts` / `bridge_spans` /
+  `bridge_sizes`。`resonator_contribution` 声明耦合禁区与 trace 跨度，
+  `pf_contribution` 声明总线/支节跨度与尺寸槽；导出端 `_resolve_bridges`
+  通用排桥，删除 `_keepouts` / `_bridge_seeds`。`bridges` 与 `splice.keepouts`
+  逐字段不变。
+- 等价性（`out/_verify/scratch/p6/pin.py after`）：u10 / sample / swapped /
+  transmon_swap 的 features、解析端口、keepouts、bridges、倒角目标与 dry-run
+  摘要全部等价；唯一有意变化是 `ports[].formula` 由表达式改为数值。
+- 新增验收：`test_new_kind_can_declare_features` /
+  `test_new_kind_can_declare_ports`（Q_chip 上的 `probe_probe`）。
+- 源码守卫 `test_source_guards`：netlist.py 不得出现 `PORT_PINS`；
+  `netlist_ports` 不得出现 `_purcell_filter` / `L_bus_um`。
+- 重新导出三个交付网表，更新 `VARIABLES.md` 哈希与 `build_hfss.py` 行。
+
 ## 2026-12-01 P5 导出端只读装配声明
 
 - 装配层给每个组件写 `metadata["qaotu"] = {kind, unit}`（`_declare`）。

@@ -129,5 +129,66 @@ def test_new_kind_component_uses_generic_polygon_path():
     assert summary["n_sheets"] > 0
 
 
+def _probe(design):
+    from Qaotu.src.qlibrary.qubit_moat import QubitMoat
+
+    return QubitMoat(design, "probe", options=dict(
+        radius="20um", chip="Q_chip", pos_x="1.2mm", pos_y="0.6mm",
+        orientation="0"))
+
+
+def test_new_kind_can_declare_features():
+    """新 kind 自带倒角特征：导出端只做坐标变换，不认 kind。"""
+    from Qaotu.src.designs.assemble import build_sample
+    from Qaotu.src.exporters import export_ir
+
+    design = build_sample()
+    probe = _probe(design)
+    probe.metadata["qaotu"] = {
+        "kind": "probe_probe",
+        "unit": 0,
+        "features": [{"class": "res_shorted_end_ground", "xy": [20.0, 0.0]}],
+    }
+
+    data = export_ir.export_netlist(design, bridges=False)
+    feats = [f for f in data["features"] if f.get("owner") == "probe"]
+    assert len(feats) == 1, feats
+    assert feats[0]["class"] == "res_shorted_end_ground"
+    assert feats[0]["xy"] == [1220.0, 600.0], feats[0]["xy"]
+    assert NL.check_netlist_contract(data) == []
+    assert BH.check_netlist(data) == []
+
+
+def test_new_kind_can_declare_ports():
+    """新 kind 自带端口公式：渲染端按实例帧解析，不认 kind。"""
+    from Qaotu.src.designs.assemble import build_sample
+    from Qaotu.src.exporters import export_ir
+
+    design = build_sample()
+    probe = _probe(design)
+    probe.metadata["qaotu"] = {
+        "kind": "probe_probe",
+        "unit": 0,
+        "ports": [{"name": "Port_probe", "pin": "probe", "z0_ohm": 50.0,
+                   "formula": {"x_end_um": 20.0, "y_um": 0.0,
+                               "width_um": 20.0, "gap_um": 5.0,
+                               "orientation": 1}}],
+    }
+
+    data = export_ir.export_netlist(design, bridges=False)
+    port = next(p for p in data["ports"] if p["name"] == "Port_probe")
+    assert port["attach"] == "probe.probe"
+    assert port["chip"] == "Q_chip"
+    assert port["formula"]["x_end_um"] == 20.0
+
+    resolved = {p["name"]: p for p in BH.netlist_ports(data)}
+    assert resolved["Port_probe"]["quad"] == [
+        [1220.0, 590.0], [1225.0, 590.0], [1225.0, 610.0], [1220.0, 610.0]]
+    assert resolved["Port_probe"]["intline"] == {
+        "start": [1220.0, 600.0], "end": [1225.0, 600.0]}
+    assert NL.check_netlist_contract(data) == []
+    assert BH.check_netlist(data) == []
+
+
 if __name__ == "__main__":
     run_as_script(globals())

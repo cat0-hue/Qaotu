@@ -612,7 +612,7 @@ def _hygienic_rings(local_rings, threshold_um, keep_min_edge_um):
 KIND_ORDER = {"meander_hanger": 0, "cbit": 1, "flip_unit": 2, "qubit_moat": 3}
 
 
-def _ordered_kinds(kinds: dict) -> list[tuple[str, tuple[str, object]]]:
+def _ordered_kinds(kinds: dict) -> list[tuple[str, tuple[str, object, dict]]]:
     """一个单元的实例顺序：已知 kind 按旧顺序，未知 kind 按声明顺序。"""
     return sorted(kinds.items(),
                   key=lambda kv: KIND_ORDER.get(kv[0], len(KIND_ORDER)))
@@ -621,9 +621,9 @@ def _ordered_kinds(kinds: dict) -> list[tuple[str, tuple[str, object]]]:
 def _declared_components(design):
     """读 ``QComponent.metadata["qaotu"]`` 声明，返回网表所需的组件集合。
 
-    返回 ``(pf_name, pf_comp, units, loose)``：``units`` 是
-    ``[{"unit": i, "kinds": {kind: (name, comp)}}]``，按 unit 升序；
-    ``loose`` 是没有单元归属的 ``(name, comp, kind)``，按声明顺序。
+    返回 ``(pf_name, pf_comp, pf_meta, units, loose)``：``units`` 是
+    ``[{"unit": i, "kinds": {kind: (name, comp, meta)}}]``，按 unit 升序；
+    ``loose`` 是没有单元归属的 ``(name, comp, kind, meta)``，按声明顺序。
     没有声明的组件不导出；声明冲突或缺少 PF/谐振器时报错。
     """
     declared = []
@@ -641,22 +641,22 @@ def _declared_components(design):
         if (kind, unit) in seen:
             raise ValueError(f"kind={kind} unit={unit} 声明了两次")
         seen.add((kind, unit))
-        declared.append((name, comp, kind, unit))
+        declared.append((name, comp, kind, unit, meta))
 
-    pfs = [(n, c) for n, c, k, _ in declared if k == "purcell_filter"]
+    pfs = [(n, c, m) for n, c, k, _, m in declared if k == "purcell_filter"]
     if len(pfs) != 1:
         raise ValueError(f"须恰好声明一个 purcell_filter，实际 {len(pfs)} 个")
-    pf_name, pf_comp = pfs[0]
+    pf_name, pf_comp, pf_meta = pfs[0]
 
     by_unit: dict[int, dict] = {}
-    loose: list[tuple[str, object, str]] = []
-    for name, comp, kind, unit in declared:
+    loose: list[tuple[str, object, str, dict]] = []
+    for name, comp, kind, unit, meta in declared:
         if kind == "purcell_filter":
             continue
         if unit is None:
-            loose.append((name, comp, kind))
+            loose.append((name, comp, kind, meta))
             continue
-        by_unit.setdefault(unit, {})[kind] = (name, comp)
+        by_unit.setdefault(unit, {})[kind] = (name, comp, meta)
 
     units = []
     for unit in sorted(by_unit):
@@ -666,7 +666,7 @@ def _declared_components(design):
         units.append({"unit": unit, "kinds": kinds})
     if not units:
         raise ValueError("设计里没有任何 unit 声明")
-    return pf_name, pf_comp, units, loose
+    return pf_name, pf_comp, pf_meta, units, loose
 
 
 def _contribution(design, name: str, comp, kind: str, unit):
@@ -674,7 +674,7 @@ def _contribution(design, name: str, comp, kind: str, unit):
     if kind == "purcell_filter":
         return pf_contribution(design, comp, name)
     if kind == "meander_hanger":
-        return resonator_contribution(design, comp, name)
+        return resonator_contribution(design, comp, name, unit=unit)
     already = ["cbit_neck_AB"] if kind == "cbit" else False
     return polygon_contribution(design, comp, name, kind, already, unit=unit)
 
@@ -926,133 +926,101 @@ def _splice(units: list[dict], pf: dict,
     }
 
 
-def _keepouts(design, units: list[dict]) -> list[dict]:
-    out = []
-    for u in units:
-        res = u["kinds"]["meander_hanger"][1]
-        px = _um(design, res.options.pos_x)
-        cl = _um(design, res.options.coupling_length)
-        wtr = _um(design, res.options.trace_width)
-        wbs = _um(design, res.options.bus_width)
-        gbs = _um(design, res.options.bus_gap)
-        yc = -(0.5 * wbs + 0.5 * gbs + 0.5 * wtr)
-        x0, x1 = px - 0.5 * cl, px + 0.5 * cl
-        y0, y1 = yc - 0.5 * wtr - gbs, 0.5 * wbs + gbs
-        out.append({
-            "kind": "coupling",
-            "unit": u["unit"],
-            "x0_um": x0,
-            "x1_um": x1,
-            "y0_um": y0,
-            "y1_um": y1,
-            "margin_um": KEEPOUT_MARGIN_UM,
-            "x_range_expanded": [x0 - KEEPOUT_MARGIN_UM, x1 + KEEPOUT_MARGIN_UM],
-        })
-    return out
+def _resolve_bridges(spans: list[dict], keepouts: list[dict],
+                     size_slots: dict, bridge_mode: str,
+                     first_unit=None) -> dict:
+    """把组件声明的桥跨度解析成种子（原 ``_bridge_seeds`` 的通用版）。
 
-
-def _trace_ring_um(comp):
-    for _, row in comp.qgeometry_table("poly").iterrows():
-        if str(row["name"]) == "trace" and not bool(row["subtract"]):
-            return [(float(x) * 1e3, float(y) * 1e3)
-                    for x, y in row.geometry.exterior.coords]
-    return None
-
-
-def _bridge_seeds(design, units: list[dict], pf: dict, keepouts: list[dict],
-                  bridge_mode: str) -> dict:
-    key_bus = BR.pick_size(pf["w_um"] + 2 * pf["gap_bus_um"])
-    key_stub = BR.pick_size(pf["w_stub_um"] + 2 * pf["gap_stub_um"])
-    seeds = []
+    总线 / 支节 / 谐振器一律按 span 顺序处理，尺寸取自声明的 ``size_slots``；
+    不再按组件名或 PF 参数分支。输出结构与旧实现逐字段相同。
+    """
     # 总线：整段按固定 pitch 排座（与现行布桥 ``bridge_layout`` 同一网格），
     # 再剔除落在耦合禁区（含 margin）里的座；剩下的连续座按自由区间分组，
     # 每组一颗种子 + 座数（DuplicateAlongLine 等距复制）。不重新均分，
     # 以免座数和位置与现行交付不一致。
-    bus_keep = [(k["x_range_expanded"][0], k["x_range_expanded"][1]) for k in keepouts]
-    for seg in pf["segments"]:
-        if seg["role"] != "bus":
-            continue
-        lo, hi = sorted((seg["x0_um"], seg["x1_um"]))
-        grid, pitch = BR.spread(lo, hi)
-        free = _cut_intervals(lo, hi, bus_keep)
-        for iv in free:
-            xs = [x for x in grid
-                  if iv[0] <= x <= iv[1]
-                  and not any(a <= x <= b for a, b in bus_keep)]
-            seeds.append({
-                "segment": seg["id"],
-                "group": seg["id"],
-                "interval": [round(iv[0], 6), round(iv[1], 6)],
-                "end_clear_um": 0.0,
-                "pitch": pitch,
-                "n": len(xs),
-                "seed": {"s0_um": round(xs[0], 6), "y_um": 0.0} if xs else None,
-                "size_key": key_bus,
-                "orientation": "x",
-                "grid": "segment_fixed_pitch",
-            })
-    # 支节水平段：区间按从小到大排（左侧支节 x 递减，原先直接传反向区间会得 0 座）
-    d, R = pf["d_um"], pf["R_um"]
-    for seg in pf["segments"]:
-        if seg["role"] != "stub":
-            continue
-        length = seg["length_um"]
-        s_ctr = length - (d - min(R, d)) - 0.5 * math.pi * min(R, d)
-        xj, side, sy = seg["xj_um"], seg["side"], seg["sy"]
-        x0 = xj + side * min(R, d)
-        x1 = xj + side * (min(R, d) + s_ctr)
-        yc = d if sy > 0 else -d
-        seeds.append(_seed_from_spread(
-            seg["id"], tuple(sorted((x0, x1))), key_stub, yc=yc,
-            extra={"group": seg["id"], "side": int(side)}))
-
-    # 谐振器：exact 时每腔按自己的臂长出种子；奇数排穿插规则写入种子
-    end_clear = spec.BRIDGE_END_CLEAR_RES_UM
-    first_unit = units[0]["unit"]
-    for idx, u in enumerate(units):
-        if bridge_mode == "template" and u["unit"] != first_unit:
-            continue
-        res = u["kinds"]["meander_hanger"][1]
-        ring = _trace_ring_um(res)
-        if not ring:
-            continue
-        ko = keepouts[idx]
-        keepout = (ko["x0_um"], ko["x1_um"], ko["y0_um"], ko["y1_um"])
-        w = _um(design, res.options.trace_width)
-        g = _um(design, res.options.trace_gap)
-        laid = BR.resonator_bridges(
-            ring, w, g, end_clear=end_clear, keepout=keepout,
-            margin=KEEPOUT_MARGIN_UM)
-        by_seg: dict[str, list] = {}
-        for b in laid:
-            by_seg.setdefault(b["segment"], []).append(b)
-        for seg, items in by_seg.items():
-            xs = [b["xc"] for b in items]
-            ys = items[0]["yc"]
-            pitch = items[-1].get("pitch") or (xs[1] - xs[0] if len(xs) > 1 else BR.PITCH)
-            k = int(seg.replace("res_run", "") or 0)
-            seeds.append({
-                "segment": f"{seg}_u{u['unit']}",
-                "unit": u["unit"],
-                "interval": None,
-                "end_clear_um": end_clear,
-                "pitch": pitch,
-                "n": len(items),
-                "seed": {"s0_um": round(xs[0], 6), "y_um": round(ys, 6)},
-                "size_key": items[0]["key"],
-                "orientation": "x",
-                "interleave": bool(k % 2 == 1),
-                "group": f"{seg}_u{u['unit']}",
-            })
+    bus_keep = [(k["x_range_expanded"][0], k["x_range_expanded"][1])
+                for k in keepouts]
+    seeds = []
+    for span in spans:
+        kind = span.get("kind")
+        if kind == "bus":
+            lo, hi = sorted((span["x0_um"], span["x1_um"]))
+            grid, pitch = BR.spread(lo, hi)
+            for iv in _cut_intervals(lo, hi, bus_keep):
+                xs = [x for x in grid
+                      if iv[0] <= x <= iv[1]
+                      and not any(a <= x <= b for a, b in bus_keep)]
+                seeds.append({
+                    "segment": span["segment"],
+                    "group": span["segment"],
+                    "interval": [round(iv[0], 6), round(iv[1], 6)],
+                    "end_clear_um": 0.0,
+                    "pitch": pitch,
+                    "n": len(xs),
+                    "seed": {"s0_um": round(xs[0], 6), "y_um": 0.0} if xs else None,
+                    "size_key": span["size_key"],
+                    "orientation": "x",
+                    "grid": "segment_fixed_pitch",
+                })
+        elif kind == "stub":
+            # 支节水平段：区间按从小到大排（左侧支节 x 递减）
+            d, R = span["d_um"], span["R_um"]
+            length = span["length_um"]
+            s_ctr = length - (d - min(R, d)) - 0.5 * math.pi * min(R, d)
+            xj, side, sy = span["xj_um"], span["side"], span["sy"]
+            x0 = xj + side * min(R, d)
+            x1 = xj + side * (min(R, d) + s_ctr)
+            yc = d if sy > 0 else -d
+            seeds.append(_seed_from_spread(
+                span["segment"], tuple(sorted((x0, x1))), span["size_key"],
+                yc=yc, extra={"group": span["segment"], "side": int(side)}))
+        elif kind == "resonator":
+            # exact 时每腔按自己的臂长出种子；奇数排穿插规则写入种子
+            if bridge_mode == "template" and span.get("unit") != first_unit:
+                continue
+            ring = span.get("ring")
+            if not ring:
+                continue
+            end_clear = float(span.get("end_clear_um", spec.BRIDGE_END_CLEAR_RES_UM))
+            ko = span["keepout"]
+            keepout = (ko["x0_um"], ko["x1_um"], ko["y0_um"], ko["y1_um"])
+            laid = BR.resonator_bridges(
+                ring, span["trace_width_um"], span["trace_gap_um"],
+                end_clear=end_clear, keepout=keepout, margin=KEEPOUT_MARGIN_UM)
+            by_seg: dict[str, list] = {}
+            for b in laid:
+                by_seg.setdefault(b["segment"], []).append(b)
+            unit = span.get("unit")
+            for seg, items in by_seg.items():
+                xs = [b["xc"] for b in items]
+                ys = items[0]["yc"]
+                pitch = items[-1].get("pitch") or (
+                    xs[1] - xs[0] if len(xs) > 1 else BR.PITCH)
+                k = int(seg.replace("res_run", "") or 0)
+                seeds.append({
+                    "segment": f"{seg}_u{unit}",
+                    "unit": unit,
+                    "interval": None,
+                    "end_clear_um": end_clear,
+                    "pitch": pitch,
+                    "n": len(items),
+                    "seed": {"s0_um": round(xs[0], 6), "y_um": round(ys, 6)},
+                    "size_key": items[0]["key"],
+                    "orientation": "x",
+                    "interleave": bool(k % 2 == 1),
+                    "group": f"{seg}_u{unit}",
+                })
+        else:
+            raise ValueError(f"未知桥跨度类型 {kind!r}")
     # 渲染端（不 import QM / lib）建桥要的尺寸：按首次使用的槽宽收紧 s
     sizes = {}
-    slot_of = {key_bus: (pf["w_um"], pf["gap_bus_um"]),
-               key_stub: (pf["w_stub_um"], pf["gap_stub_um"])}
     for sd in seeds:
         k = sd["size_key"]
         if k in sizes:
             continue
-        w_, g_ = slot_of.get(k, (pf["w_um"], pf["gap_bus_um"]))
+        if k not in size_slots:
+            raise ValueError(f"桥尺寸槽 {k!r} 没有任何组件声明")
+        w_, g_ = size_slots[k]
         z = BR.size_of(k, w_, g_)
         sizes[k] = {kk: float(z[kk]) for kk in ("a", "b", "c", "d", "s")}
         sizes[k]["h"] = float(BR.AB_H)
@@ -1066,25 +1034,46 @@ def _bridge_seeds(design, units: list[dict], pf: dict, keepouts: list[dict],
     }
 
 
-def _ports(pf_name: str, pf: dict) -> list[dict]:
-    out = []
-    chip = pf["chip"]
-    for _comp, tag, z0 in spec.PORT_PINS:
-        sign = -1 if tag == "p1" else +1
-        formula = {
-            "x_end": ("-(L_bus/2 + L_ext)" if sign < 0 else "+(L_bus/2 + L_ext)"),
-            "y": 0,
-            "width": "w",
-            "gap": "gap_bus",
-            "orientation": sign,
-        }
-        out.append({
-            "name": f"Port_{pf_name}_{tag}",
-            "attach": f"{pf_name}.{tag}",
-            "chip": chip,
-            "z0_ohm": float(z0),
-            "formula": formula,
-        })
+def _declared_ports(instances: list[dict], meta_of: dict) -> list[dict]:
+    """组件在 ``metadata["qaotu"]["ports"]`` 里声明的端口。
+
+    导出端只拼 ``attach = "<实例>.<pin>"``、取实例 chip、原样写数值公式；
+    端口名必须非空且唯一。
+    """
+    out: list[dict] = []
+    seen: set[str] = set()
+    for inst in instances:
+        name = inst.get("name")
+        meta = meta_of.get(name) or {}
+        for decl in meta.get("ports") or []:
+            pname = str(decl.get("name") or "").strip()
+            pin = str(decl.get("pin") or "").strip()
+            if not pname:
+                raise ValueError(f"{name}: 声明的端口缺 name")
+            if not pin:
+                raise ValueError(f"{name}: 端口 {pname} 缺 pin")
+            if pname in seen:
+                raise ValueError(f"端口名重复 {pname}")
+            seen.add(pname)
+            f = decl.get("formula") or {}
+            try:
+                formula = {
+                    "x_end_um": float(f["x_end_um"]),
+                    "y_um": float(f.get("y_um", 0.0)),
+                    "width_um": float(f["width_um"]),
+                    "gap_um": float(f["gap_um"]),
+                    "orientation": int(f["orientation"]),
+                }
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"{name}: 端口 {pname} 的 formula 缺数值键（{exc}）") from None
+            out.append({
+                "name": pname,
+                "attach": f"{name}.{pin}",
+                "chip": inst.get("chip"),
+                "z0_ohm": float(decl.get("z0_ohm", 50.0)),
+                "formula": formula,
+            })
     return out
 
 
@@ -1346,6 +1335,33 @@ def _features(instances: list[dict], splice: dict) -> list[dict]:
     return out
 
 
+def _declared_features(instances: list[dict], meta_of: dict) -> list[dict]:
+    """组件在 ``metadata["qaotu"]["features"]`` 里声明的特征点。
+
+    声明的是实例局部坐标 ``[local_x_um, local_y_um]``；导出端只按实例帧
+    （``cpw._inst_frame`` / ``transform_points``）落到世界坐标，不认 kind。
+    """
+    out: list[dict] = []
+    for inst in instances:
+        meta = meta_of.get(inst.get("name")) or {}
+        for feat in meta.get("features") or []:
+            cls = feat.get("class")
+            xy = feat.get("xy")
+            if not cls or not isinstance(xy, (list, tuple)) or len(xy) != 2:
+                raise ValueError(
+                    f"{inst.get('name')}: 声明的特征点缺 class 或 xy")
+            ang, ox, oy = cpw._inst_frame(inst)
+            x, y = cpw.transform_points(
+                [(float(xy[0]), float(xy[1]))], ang, ox, oy)[0]
+            out.append({
+                "class": str(cls),
+                "owner": inst["name"],
+                "chip": inst.get("chip", "C_chip"),
+                "xy": [round(x, 6), round(y, 6)],
+            })
+    return out
+
+
 def export_netlist(design=None, *, bridges: bool = True,
                    bridge_mode: str | None = None, merge_etches: bool = True,
                    **kwargs) -> dict:
@@ -1355,27 +1371,40 @@ def export_netlist(design=None, *, bridges: bool = True,
     """
     if design is None:
         design = _default_design()
-    pf_name, pf_comp, units, loose = _declared_components(design)
+    pf_name, pf_comp, pf_meta, units, loose = _declared_components(design)
     n_units = len(units)
-    pf = to_instance(pf_contribution(design, pf_comp, pf_name))
+    contribs = [pf_contribution(design, pf_comp, pf_name)]
+    pf = to_instance(contribs[0])
     instances: list[dict] = [pf]
-    for name, comp, kind in loose:
-        instances.append(to_instance(
-            _contribution(design, name, comp, kind, None)))
+    meta_of: dict[str, dict] = {pf_name: pf_meta}
+    for name, comp, kind, meta in loose:
+        meta_of[name] = meta
+        c = _contribution(design, name, comp, kind, None)
+        contribs.append(c)
+        instances.append(to_instance(c))
     for u in units:
-        for kind, (name, comp) in _ordered_kinds(u["kinds"]):
-            instances.append(to_instance(
-                _contribution(design, name, comp, kind, u["unit"])))
+        for kind, (name, comp, meta) in _ordered_kinds(u["kinds"]):
+            meta_of[name] = meta
+            c = _contribution(design, name, comp, kind, u["unit"])
+            contribs.append(c)
+            instances.append(to_instance(c))
 
     # 构造段实例（PF / 谐振器）附加图元配方：渲染端优先按 ``sheets`` 逐张建面。
     for inst in instances:
         if inst.get("kind") in SEGMENT_KINDS:
             inst["sheets"] = segment_sheets(inst)
 
-    keepouts = _keepouts(design, units)
+    # 禁区 / 桥跨度由组件声明，导出端只做通用解析。
+    keepouts = [ko for c in contribs for ko in c.keepouts]
+    spans = [s for c in contribs for s in c.bridge_spans]
+    size_slots: dict = {}
+    for c in contribs:
+        size_slots.update(c.bridge_sizes)
     mode = bridge_mode or spec.BRIDGE_MODE
+    first_unit = units[0]["unit"] if units else None
     if bridges:
-        bridge_block = _bridge_seeds(design, units, pf, keepouts, mode)
+        bridge_block = _resolve_bridges(spans, keepouts, size_slots,
+                                        mode, first_unit)
     else:
         bridge_block = {"mode": "seed_duplicate_along_line",
                         "layout_mode": mode, "pitch_um": BR.PITCH,
@@ -1410,7 +1439,7 @@ def export_netlist(design=None, *, bridges: bool = True,
         "when": "pre_boolean",
     }
     splice = _splice(units, pf, keepouts=keepouts, seed_cs=seed_cs)
-    features = _features(instances, splice)
+    features = _features(instances, splice) + _declared_features(instances, meta_of)
     replica_groups = _replica_groups(instances)
     data = {
         "format": FORMAT,
@@ -1430,7 +1459,7 @@ def export_netlist(design=None, *, bridges: bool = True,
         "splice": splice,
         "features": features,
         "bridges": bridge_block,
-        "ports": _ports(pf_name, pf),
+        "ports": _declared_ports(instances, meta_of),
         "chips": _chips(design, pf_comp),
         "hygiene": hygiene_block,
         "replica_groups": replica_groups,
@@ -1464,8 +1493,6 @@ def check_netlist_contract(data: dict) -> list[str]:
         bad.append("缺连接")
     if "bridges" not in data:
         bad.append("缺种子桥")
-    if "ports" not in data or not data["ports"]:
-        bad.append("缺端口")
     units = data.get("units") or {}
     if units.get("length") not in ("um", "µm"):
         bad.append("单位未标注为 um")
@@ -1500,13 +1527,11 @@ def check_netlist_contract(data: dict) -> list[str]:
             # 允许种子为空（-- 无桥），但结构必须是字典
             if not isinstance(bridges, dict):
                 bad.append("桥必须以种子+座数结构表达")
-    for p in data.get("ports") or []:
-        if not (p.get("formula") or p.get("attach_formula")):
-            bad.append(f"端口 {p.get('name')} 缺少公式")
     if not (data.get("chips") or data.get("derived")):
         bad.append("缺芯片与派生参数")
     for i in inst:
         bad.extend(_segment_sheets_contract(i))
+    bad.extend(_ports_contract(data))
     bad.extend(_features_contract(data))
     bad.extend(_merged_etch_contract(data))
     bad.extend(_replica_contract(data))
@@ -1546,6 +1571,46 @@ def _segment_sheets_contract(inst: dict) -> list[str]:
             cpw.check_closed_segments(segs)
         except ValueError as exc:
             bad.append(f"{name}/{sname}: {exc}")
+    return bad
+
+
+def _ports_contract(data: dict) -> list[str]:
+    """端口声明：名字/挂接非空且唯一；formula 为数值键、orientation ∈ {-1, 1}。
+
+    旧的表达式字符串（如 ``"w"``、``"-(L_bus/2 + L_ext)"``）一律拒绝，
+    渲染端只解析数值。
+    """
+    ports = data.get("ports")
+    if not ports:
+        return ["缺端口"]
+    bad: list[str] = []
+    seen: set[str] = set()
+    for p in ports:
+        if not isinstance(p, dict):
+            bad.append("端口不是对象")
+            continue
+        name = str(p.get("name") or "").strip()
+        if not name:
+            bad.append("端口缺 name")
+        elif name in seen:
+            bad.append(f"端口名重复 {name}")
+        seen.add(name)
+        if not str(p.get("attach") or "").strip():
+            bad.append(f"端口 {name or '?'} 缺 attach")
+        f = p.get("formula")
+        if not isinstance(f, dict):
+            bad.append(f"端口 {name or '?'} 缺 formula")
+            continue
+        for key in ("x_end_um", "y_um", "width_um", "gap_um", "orientation"):
+            if key not in f:
+                bad.append(f"端口 {name or '?'}: formula 缺 {key}")
+        for key in ("x_end_um", "y_um", "width_um", "gap_um"):
+            v = f.get(key)
+            if (isinstance(v, bool) or not isinstance(v, (int, float))
+                    or not math.isfinite(float(v))):
+                bad.append(f"端口 {name or '?'}: formula.{key} 须为数值")
+        if f.get("orientation") not in (-1, 1):
+            bad.append(f"端口 {name or '?'}: formula.orientation 须为 -1 或 1")
     return bad
 
 

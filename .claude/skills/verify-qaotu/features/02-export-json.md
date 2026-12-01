@@ -52,6 +52,11 @@ mkdir "%RUN%"
 
 - 组件角色由装配层 `metadata["qaotu"]` 声明，导出端不解析 `u{i}_*` 名字。
   未声明的组件不进网表。新 kind 走多边形通用路径。
+- 新 kind 可在同一份 metadata 里自带 `features`（局部 xy）、`ports`（数值公式）、
+  `keepouts`、`bridge_spans` / `bridge_sizes`。导出端只做实例帧变换与通用排桥；
+  渲染端按 `ports[].attach` 找实例、按 `features` 分组，都不认 kind。
+- 端口 `formula` 是数值（`x_end_um` / `y_um` / `width_um` / `gap_um` /
+  `orientation`），合同拒绝旧表达式字符串。
 - 默认 `--out` 是 `src/out/u10_netlist.json`（受版本控制）；验证时务必传 `--out`。
 - `--json` 已停用；旧 `u10_nb*.json` 归档在 `archive/old-path/`，不要拿来比对。
 - 合同拒绝绝对 `fillet_targets` 和 `aedt_commands`/`modeling_steps` 字段；
