@@ -81,6 +81,7 @@ python check_model.py
 |:--|:--|
 | 重导网表或改 `build_hfss.py`/`check_model.py` 后，同步 `VARIABLES.md` 的字节数与 sha256 | `tests/test_delivery_hashes.py`（解析表格并和实际文件比对） |
 | 长 AEDT 会话中途的对象/几何检查只用 `hfss.modeler.oeditor`，禁止 `hfss.modeler[name]`（pyaedt 会整模型解析，能把会话带死） | `tests/test_source_guards.py`（AST 检查受守卫函数） |
+| 组件角色由装配层写进 `metadata["qaotu"]`；导出端不得按 `u{i}_*` 名字枚举，`--keep-etch` 读网表 `etch_group` | `tests/test_source_guards.py`（`test_exporter_does_not_enumerate_component_names`、`test_keep_etch_uses_declared_group`） |
 | 离线套件清单只在 `tests/run_all.py` 的 `QUICK`/`SLOW` 维护 | 架构：SKILL/runbook 只引用命令，不再复制清单 |
 
 ## Common failure signatures

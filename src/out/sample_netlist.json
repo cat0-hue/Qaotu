@@ -19,6 +19,7 @@
    "object_name": "pf",
    "chip": "C_chip",
    "layer": "C",
+   "etch_group": "etch_C_chip",
    "z_um": 0.0,
    "pos_x_um": 0.0,
    "pos_y_um": 0.0,
@@ -600,6 +601,7 @@
    "object_name": "trace_u0_res",
    "chip": "C_chip",
    "layer": "C",
+   "etch_group": "etch_C_chip",
    "z_um": 0.0,
    "pos_x_um": 900.0,
    "pos_y_um": 0.0,
@@ -1417,6 +1419,7 @@
    "kind": "cbit",
    "chip": "C_chip",
    "layer": "C",
+   "etch_group": "etch_C_chip",
    "z_um": 0.0,
    "pos_x_um": 1555.0,
    "pos_y_um": -265.0,
@@ -9719,6 +9722,7 @@
    "kind": "flip_unit",
    "chip": "Q_chip",
    "layer": "Q",
+   "etch_group": "etch_Q_chip_u0",
    "z_um": 14.0,
    "pos_x_um": 1555.0,
    "pos_y_um": -265.0,
@@ -33327,6 +33331,7 @@
    "kind": "qubit_moat",
    "chip": "Q_chip",
    "layer": "Q",
+   "etch_group": "etch_Q_chip_u0",
    "z_um": 14.0,
    "pos_x_um": 1555.0,
    "pos_y_um": -265.0,
@@ -38445,12 +38450,6 @@
  "merged_etches": [
   {
    "group": "etch_C_chip",
-   "key": [
-    "C_chip",
-    0.0,
-    "chip",
-    null
-   ],
    "chip": "C_chip",
    "z_um": 0.0,
    "merged_surfaces": [
@@ -40591,12 +40590,6 @@
   },
   {
    "group": "etch_Q_chip_u0",
-   "key": [
-    "Q_chip",
-    14.0,
-    "unit",
-    0
-   ],
    "chip": "Q_chip",
    "z_um": 14.0,
    "merged_surfaces": [

@@ -303,16 +303,18 @@ def test_merged_etch_plan_attaches_surface_arcs():
 
 
 def _strip_arc_hints(instances):
-    """去掉渲染提示 arc_segments / hole_arc_segments 与 ``sheets`` 配方，
-    只留物理语义字段。
+    """去掉渲染提示 arc_segments / hole_arc_segments、``sheets`` 配方与
+    ``etch_group`` 声明，只留物理语义字段。
 
     弧段由同一份 exterior/holes 点列拟合而来；``sheets`` 由同一份段/参数
-    经 ``toolbox_metal.cpw`` 算出的图元配方。两者都是导出端的渲染优化，
-    不改任何点、段、连接、倒角或桥；语义哈希比较时剔除。
+    经 ``toolbox_metal.cpw`` 算出的图元配方；``etch_group`` 只决定负片合并
+    粒度。三者都是导出端的渲染优化，不改任何点、段、连接、倒角或桥；
+    语义哈希比较时剔除。
     """
     out = copy.deepcopy(instances or [])
     for inst in out:
         inst.pop("sheets", None)
+        inst.pop("etch_group", None)
         for row in inst.get("local_contours") or []:
             for lr in row.get("local_rings") or []:
                 if isinstance(lr, dict):

@@ -9,8 +9,9 @@
   `format/version/meta/units/variables/instances/segments/connections/splice/
   features/bridges/ports/chips/hygiene/replica_groups/derived`，以及
   `merged_etches`（11 组、20 个合并面）。PF/谐振器实例另带 `sheets`
-  （10 张 PF + 20 张谐振器，共 30 张）。u10：41 实例、58 段、20 连接、
-  82 个倒角特征、57 颗种子 / 571 座桥、2 个端口。
+  （10 张 PF + 20 张谐振器，共 30 张）。每个实例带 `etch_group`（Q 层按
+  单元、其余按芯片）；合并负片与 `--keep-etch` 都按它分组。u10：41 实例、
+  58 段、20 连接、82 个倒角特征、57 颗种子 / 571 座桥、2 个端口。
 - 桥总是随网表声明；CLI 的 `--bridges` 对导出无实际作用，渲染端再用
   `--bridges` 决定是否建。
 - `--lengths`、`--coupling-lengths`、`--anchor-unit` + `--anchor-gap`、`--no-anchor`、
@@ -49,6 +50,8 @@ mkdir "%RUN%"
 
 ## 坑与注意
 
+- 组件角色由装配层 `metadata["qaotu"]` 声明，导出端不解析 `u{i}_*` 名字。
+  未声明的组件不进网表。新 kind 走多边形通用路径。
 - 默认 `--out` 是 `src/out/u10_netlist.json`（受版本控制）；验证时务必传 `--out`。
 - `--json` 已停用；旧 `u10_nb*.json` 归档在 `archive/old-path/`，不要拿来比对。
 - 合同拒绝绝对 `fillet_targets` 和 `aedt_commands`/`modeling_steps` 字段；

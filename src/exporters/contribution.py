@@ -8,8 +8,9 @@
 与参数，``segments`` 与 ``parts`` 同为实例的一等字段。``to_instance``
 按 kind 序列化成 v1 网表的实例 dict，键与顺序与旧的 netlist 函数一致。
 
-枚举与 kind 赋值仍留在 ``netlist.export_netlist``（P5 再拆）。本模块
-不改变任何输出字段，渲染端不感知它。
+枚举由装配层在 ``QComponent.metadata["qaotu"]`` 里声明，``netlist.export_netlist``
+按声明分派到本模块；它不再解析实例名。本模块不改变任何输出字段的语义，
+渲染端只消费序列化结果。
 """
 from __future__ import annotations
 
@@ -59,11 +60,20 @@ class InstanceContribution:
     parts: list[Part]
     segments: list[dict] = field(default_factory=list)
     extra: dict = field(default_factory=dict)
+    #: 合并负片组名；Q 层按单元一组，其余按芯片一组（渲染端 --keep-etch 同粒度）。
+    etch_group: str = ""
+
+
+def etch_group_for(chip: str, layer: str, unit) -> str:
+    """负片合并组：组名由芯片/层/单元声明决定，不解析实例名。"""
+    if layer == "Q" and unit is not None:
+        return f"etch_{chip}_u{int(unit)}"
+    return f"etch_{chip}"
 
 
 def polygon_contribution(design, comp, name: str, kind: str,
-                         already_radiused) -> InstanceContribution:
-    """执行 ``_polygon_instance`` 原有的几何工作，返回贡献记录。"""
+                         already_radiused, unit=None) -> InstanceContribution:
+    """执行旧 ``_polygon_instance`` 的几何工作，返回贡献记录。"""
     from . import netlist as nl
 
     ox = nl._um(design, comp.options.pos_x)
@@ -98,18 +108,20 @@ def polygon_contribution(design, comp, name: str, kind: str,
             local_rings.append(lr)
         parts.append(Part(row=str(row["name"]), subtract=bool(row["subtract"]),
                           rings=local_rings))
+    layer = ("Q" if "Q" in chip or "Flip" in chip
+             or kind in ("flip_unit", "qubit_moat") else "C")
     contrib = InstanceContribution(
         name=name,
         kind=kind,
         chip=chip,
-        layer="Q" if "Q" in chip or "Flip" in chip
-        or kind in ("flip_unit", "qubit_moat") else "C",
+        layer=layer,
         z_um=nl._chip_z_um(design, chip),
         pos_x_um=ox,
         pos_y_um=oy,
         orientation_deg=ang,
         already_radiused=already_radiused,
         parts=parts,
+        etch_group=etch_group_for(chip, layer, unit),
     )
     if kind == "cbit":
         contrib.extra["object_name"] = name
@@ -120,11 +132,11 @@ def polygon_contribution(design, comp, name: str, kind: str,
     return contrib
 
 
-def pf_contribution(design) -> InstanceContribution:
-    """把 ``_pf_instance`` 的计算搬进贡献记录（参数与段原样）。"""
+def pf_contribution(design, comp, name: str) -> InstanceContribution:
+    """把旧 ``_pf_instance`` 的计算搬进贡献记录（参数与段原样）。"""
     from . import netlist as nl
 
-    pf = design.components["pf"]
+    pf = comp
     Lb = nl._um(design, pf.options.L_bus)
     Le = nl._um(design, pf.options.L_ext)
     w = nl._um(design, pf.options.w)
@@ -171,7 +183,7 @@ def pf_contribution(design) -> InstanceContribution:
             "already_radiused": ["pf_stub_R"],  # 支节自身 R
         })
     return InstanceContribution(
-        name="pf",
+        name=name,
         kind="purcell_filter",
         chip=str(pf.options.chip),
         layer="C",
@@ -183,7 +195,7 @@ def pf_contribution(design) -> InstanceContribution:
         parts=[],
         segments=segments,
         extra={
-            "object_name": "pf",
+            "object_name": name,
             "L_bus_um": Lb,
             "L_ext_um": Le,
             "w_um": w,
@@ -196,15 +208,15 @@ def pf_contribution(design) -> InstanceContribution:
             "stub_offset_um": off,
             "L1_um": L1, "L2_um": L2, "L3_um": L3, "L4_um": L4,
         },
+        etch_group=etch_group_for(str(pf.options.chip), "C", None),
     )
 
 
-def resonator_contribution(design, i: int) -> InstanceContribution:
-    """把 ``_resonator_instance`` 的计算搬进贡献记录（参数与段原样）。"""
+def resonator_contribution(design, comp, name: str) -> InstanceContribution:
+    """把旧 ``_resonator_instance`` 的计算搬进贡献记录（参数与段原样）。"""
     from . import netlist as nl
 
-    name = f"u{i}_res"
-    res = design.components[name]
+    res = comp
     ox = nl._um(design, res.options.pos_x)
     oy = nl._um(design, res.options.pos_y)
     ang = nl._orient_deg(res)
@@ -278,7 +290,7 @@ def resonator_contribution(design, i: int) -> InstanceContribution:
         parts=[],
         segments=segments,
         extra={
-            "object_name": f"trace_u{i}_res",
+            "object_name": f"trace_{name}",
             "coupling_length_um": cl,
             "arm_length_um": arm,
             "n_arms": n_arms,
@@ -296,6 +308,7 @@ def resonator_contribution(design, i: int) -> InstanceContribution:
             "pin_overlap_um": nl._opt_um(design, res, "pin_overlap", 0.0) or 0.0,
             "mirror": _truthy(res.options.get("mirror", False)),
         },
+        etch_group=etch_group_for(str(res.options.chip), "C", None),
     )
 
 
@@ -307,6 +320,7 @@ def _segment_instance(contrib: InstanceContribution) -> dict:
         "object_name": contrib.extra["object_name"],
         "chip": contrib.chip,
         "layer": contrib.layer,
+        "etch_group": contrib.etch_group,
         "z_um": contrib.z_um,
         "pos_x_um": contrib.pos_x_um,
         "pos_y_um": contrib.pos_y_um,
@@ -422,6 +436,7 @@ def to_instance(contrib: InstanceContribution) -> dict:
         "kind": contrib.kind,
         "chip": contrib.chip,
         "layer": contrib.layer,
+        "etch_group": contrib.etch_group,
         "z_um": contrib.z_um,
         "pos_x_um": contrib.pos_x_um,
         "pos_y_um": contrib.pos_y_um,

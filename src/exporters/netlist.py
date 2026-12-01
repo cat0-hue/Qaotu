@@ -12,7 +12,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import re
 from functools import lru_cache
 from typing import Any
 
@@ -445,10 +444,6 @@ def _fit_surface_arcs(surfaces):
     return surfaces
 
 
-def _row_comp(design, row):
-    return design._components.get(int(row["component"]))
-
-
 def _cut_intervals(x0: float, x1: float, keepouts: list[tuple[float, float]]):
     lo, hi = (x0, x1) if x0 <= x1 else (x1, x0)
     iv = [(lo, hi)]
@@ -487,19 +482,6 @@ def _seed_from_spread(tag, interval, size_key, yc, orient="x", end_clear=0.0,
     if extra:
         seed.update(extra)
     return seed
-
-
-def _resonator_instance(design, i: int) -> dict:
-    return to_instance(resonator_contribution(design, i))
-
-
-def _pf_instance(design) -> dict:
-    return to_instance(pf_contribution(design))
-
-
-def _polygon_instance(design, name: str, kind: str, already_radiused) -> dict:
-    return to_instance(polygon_contribution(
-        design, design.components[name], name, kind, already_radiused))
 
 
 # =====================================================================
@@ -627,31 +609,74 @@ def _hygienic_rings(local_rings, threshold_um, keep_min_edge_um):
     return out
 
 
-def _v1_compat_etch_data(inst: dict) -> tuple[str, list, list[str]]:
-    """P1 过渡：把实例映射到合并组，并列出该实例的 segment 原生弧负片名。
+KIND_ORDER = {"meander_hanger": 0, "cbit": 1, "flip_unit": 2, "qubit_moat": 3}
 
-    这是本文件唯一按 chip/layer/name 决定分组的地方；P5 用 Part 声明的
-    ``etch_group`` 替换后删除。Q 层按单元一组，其余按芯片一组。
+
+def _ordered_kinds(kinds: dict) -> list[tuple[str, tuple[str, object]]]:
+    """一个单元的实例顺序：已知 kind 按旧顺序，未知 kind 按声明顺序。"""
+    return sorted(kinds.items(),
+                  key=lambda kv: KIND_ORDER.get(kv[0], len(KIND_ORDER)))
+
+
+def _declared_components(design):
+    """读 ``QComponent.metadata["qaotu"]`` 声明，返回网表所需的组件集合。
+
+    返回 ``(pf_name, pf_comp, units, loose)``：``units`` 是
+    ``[{"unit": i, "kinds": {kind: (name, comp)}}]``，按 unit 升序；
+    ``loose`` 是没有单元归属的 ``(name, comp, kind)``，按声明顺序。
+    没有声明的组件不导出；声明冲突或缺少 PF/谐振器时报错。
     """
-    chip = str(inst.get("chip"))
-    z = float(inst.get("z_um", 0.0))
-    m = re.search(r"u(\d+)_", str(inst.get("name")))
-    unit = int(m.group(1)) if m else None
-    if str(inst.get("layer")) == "Q" and unit is not None:
-        # 组名带 ``_u<unit>_``：--keep-etch 的旧合组按 ``_uN_`` 认单元，
-        # 合并面沿用它才能仍旧得到 C 一张、每单元一张（对象数 58/1771）。
-        group, key = f"etch_{chip}_u{unit}", [chip, z, "unit", unit]
-    else:
-        group, key = f"etch_{chip}", [chip, z, "chip", None]
-    kind = inst.get("kind")
-    raw: list[str] = []
+    declared = []
+    seen = set()
+    for name, comp in design.components.items():
+        meta = (getattr(comp, "metadata", None) or {}).get("qaotu")
+        if not meta:
+            continue
+        kind = meta.get("kind")
+        unit = meta.get("unit")
+        if not isinstance(kind, str) or not kind:
+            raise ValueError(f"{name}: metadata['qaotu'] 缺 kind")
+        if unit is not None and not isinstance(unit, int):
+            raise ValueError(f"{name}: metadata['qaotu'].unit 须是整数或 None")
+        if (kind, unit) in seen:
+            raise ValueError(f"kind={kind} unit={unit} 声明了两次")
+        seen.add((kind, unit))
+        declared.append((name, comp, kind, unit))
+
+    pfs = [(n, c) for n, c, k, _ in declared if k == "purcell_filter"]
+    if len(pfs) != 1:
+        raise ValueError(f"须恰好声明一个 purcell_filter，实际 {len(pfs)} 个")
+    pf_name, pf_comp = pfs[0]
+
+    by_unit: dict[int, dict] = {}
+    loose: list[tuple[str, object, str]] = []
+    for name, comp, kind, unit in declared:
+        if kind == "purcell_filter":
+            continue
+        if unit is None:
+            loose.append((name, comp, kind))
+            continue
+        by_unit.setdefault(unit, {})[kind] = (name, comp)
+
+    units = []
+    for unit in sorted(by_unit):
+        kinds = by_unit[unit]
+        if "meander_hanger" not in kinds:
+            raise ValueError(f"u{unit}: 缺 meander_hanger 声明（谐振器）")
+        units.append({"unit": unit, "kinds": kinds})
+    if not units:
+        raise ValueError("设计里没有任何 unit 声明")
+    return pf_name, pf_comp, units, loose
+
+
+def _contribution(design, name: str, comp, kind: str, unit):
+    """按声明的 kind 分派贡献函数；未内置的 kind 走多边形通用路径。"""
     if kind == "purcell_filter":
-        raw.append(f"gap_bus_{inst['name']}")
-        raw += [f"gap_{s['id']}_{inst['name']}"
-                for s in inst.get("segments") or [] if s.get("role") == "stub"]
-    elif kind == "meander_hanger":
-        raw.append(f"cut_{inst['name']}")
-    return group, key, raw
+        return pf_contribution(design, comp, name)
+    if kind == "meander_hanger":
+        return resonator_contribution(design, comp, name)
+    already = ["cbit_neck_AB"] if kind == "cbit" else False
+    return polygon_contribution(design, comp, name, kind, already, unit=unit)
 
 
 def _polygon_in_world(local_rings, frame):
@@ -698,17 +723,27 @@ def merge_etches(instances: list[dict], hygiene: dict | None = None) -> list[dic
     buckets: dict[str, dict] = {}
 
     for inst in instances:
-        group, key, raw_names = _v1_compat_etch_data(inst)
+        group = inst.get("etch_group")
+        if not group:
+            raise ValueError(f"{inst.get('name')}: 缺 etch_group，负片没有合并组")
+        chip = str(inst.get("chip"))
+        z = float(inst.get("z_um", 0.0))
         frame = (float(inst.get("orientation_deg", 0.0)),
                  float(inst.get("pos_x_um", 0.0)),
                  float(inst.get("pos_y_um", 0.0)))
-        b = buckets.setdefault(group, {
-            "group": group, "key": key, "chip": str(inst.get("chip")),
-            "z_um": float(inst.get("z_um", 0.0)),
-            "polys": [], "provenance": [], "raw_parts": [],
-            "raw_points": 0, "raw_n": 0, "error": None,
-        })
-        b["raw_parts"].extend(raw_names)
+        b = buckets.get(group)
+        if b is None:
+            b = buckets[group] = {
+                "group": group, "chip": chip, "z_um": z,
+                "polys": [], "provenance": [], "raw_parts": [],
+                "raw_points": 0, "raw_n": 0, "error": None,
+            }
+        elif b["chip"] != chip or abs(b["z_um"] - z) > 1e-9:
+            raise ValueError(f"{group}: 同组实例的 chip/z 不一致（{b['chip']} vs {chip}）")
+        # segment 原生弧负片的名字由实例 ``sheets`` 声明，不再按 kind 拼。
+        b["raw_parts"].extend(
+            str(sh["name"]) for sh in inst.get("sheets") or []
+            if sh.get("subtract"))
         for row in inst.get("local_contours") or []:
             if not row.get("subtract"):
                 continue
@@ -757,7 +792,6 @@ def merge_etches(instances: list[dict], hygiene: dict | None = None) -> list[dic
                     len(s["exterior"]) + sum(len(h) for h in s["holes"]) for s in merged)
         groups.append({
             "group": b["group"],
-            "key": b["key"],
             "chip": b["chip"],
             "z_um": b["z_um"],
             "merged_surfaces": merged if status == "ok" else [],
@@ -777,25 +811,31 @@ def merge_etches(instances: list[dict], hygiene: dict | None = None) -> list[dic
 _merge_etches_impl = merge_etches
 
 
-def _connections(design, n_units: int) -> list[dict]:
+def _connections(units: list[dict], pf_name: str) -> list[dict]:
     out = []
-    for i in range(n_units):
+    for u in units:
+        res = u["kinds"]["meander_hanger"][0]
+        cbit = u["kinds"].get("cbit")
+        if cbit is not None:
+            out.append({
+                "from": f"{res}.end",
+                "to": f"{cbit[0]}.feed",
+                "rule": "centerline_align",
+            })
         out.append({
-            "from": f"u{i}_res.end",
-            "to": f"u{i}_cbit.feed",
-            "rule": "centerline_align",
-        })
-        out.append({
-            "from": f"u{i}_res.coupling",
-            "to": "pf.bus",
+            "from": f"{res}.coupling",
+            "to": f"{pf_name}.bus",
             "rule": "coupled_not_united",
             "gap_from": "bus",
         })
     return out
 
 
-def _splice(design, n_units: int, pf: dict,
-             keepouts=None, seed_cs=None) -> dict:
+def _splice(units: list[dict], pf: dict,
+            keepouts=None, seed_cs=None) -> dict:
+    n_units = len(units)
+    res_names = [u["kinds"]["meander_hanger"][0] for u in units]
+    cbit_names = [u["kinds"]["cbit"][0] for u in units if "cbit" in u["kinds"]]
     stub_ids = [s["id"] for s in pf["segments"] if s["role"] == "stub"]
     bus_ids = [s["id"] for s in pf["segments"] if s["role"] == "bus"]
     n_stubs = pf["n_stubs"]
@@ -833,15 +873,15 @@ def _splice(design, n_units: int, pf: dict,
                 "name": "res_short_ground",
                 "description": "谐振器耦合段近端与地共边（短路端）→ 与地 unite",
                 "pairwise_unite": True,
-                "members": [f"u{i}_res" for i in range(n_units)] + ["ground_C_chip"],
-                "order": [f"u{i}_res" for i in range(n_units)] + ["ground_C_chip"],
+                "members": res_names + ["ground_C_chip"],
+                "order": res_names + ["ground_C_chip"],
             },
             {
                 "name": "cbit_pad_ground",
                 "description": "Cbit 焊盘经颈部接谐振器末端（与旧 JSON unite_with=ground_C_chip 一致）→ 与地 unite",
                 "pairwise_unite": True,
-                "members": [f"u{i}_cbit.pad" for i in range(n_units)] + ["ground_C_chip"],
-                "order": [f"u{i}_cbit.pad" for i in range(n_units)] + ["ground_C_chip"],
+                "members": [f"{n}.pad" for n in cbit_names] + ["ground_C_chip"],
+                "order": [f"{n}.pad" for n in cbit_names] + ["ground_C_chip"],
             },
             {
                 "name": "q_layer",
@@ -886,10 +926,10 @@ def _splice(design, n_units: int, pf: dict,
     }
 
 
-def _keepouts(design, n_units: int) -> list[dict]:
+def _keepouts(design, units: list[dict]) -> list[dict]:
     out = []
-    for i in range(n_units):
-        res = design.components[f"u{i}_res"]
+    for u in units:
+        res = u["kinds"]["meander_hanger"][1]
         px = _um(design, res.options.pos_x)
         cl = _um(design, res.options.coupling_length)
         wtr = _um(design, res.options.trace_width)
@@ -900,7 +940,7 @@ def _keepouts(design, n_units: int) -> list[dict]:
         y0, y1 = yc - 0.5 * wtr - gbs, 0.5 * wbs + gbs
         out.append({
             "kind": "coupling",
-            "unit": i,
+            "unit": u["unit"],
             "x0_um": x0,
             "x1_um": x1,
             "y0_um": y0,
@@ -911,17 +951,15 @@ def _keepouts(design, n_units: int) -> list[dict]:
     return out
 
 
-def _trace_ring_um(design, comp_name: str):
-    for _, row in design.qgeometry.tables["poly"].iterrows():
-        c = _row_comp(design, row)
-        if (c is not None and c.name == comp_name
-                and str(row["name"]) == "trace" and not bool(row["subtract"])):
+def _trace_ring_um(comp):
+    for _, row in comp.qgeometry_table("poly").iterrows():
+        if str(row["name"]) == "trace" and not bool(row["subtract"]):
             return [(float(x) * 1e3, float(y) * 1e3)
                     for x, y in row.geometry.exterior.coords]
     return None
 
 
-def _bridge_seeds(design, n_units: int, pf: dict, keepouts: list[dict],
+def _bridge_seeds(design, units: list[dict], pf: dict, keepouts: list[dict],
                   bridge_mode: str) -> dict:
     key_bus = BR.pick_size(pf["w_um"] + 2 * pf["gap_bus_um"])
     key_stub = BR.pick_size(pf["w_stub_um"] + 2 * pf["gap_stub_um"])
@@ -970,14 +1008,15 @@ def _bridge_seeds(design, n_units: int, pf: dict, keepouts: list[dict],
 
     # 谐振器：exact 时每腔按自己的臂长出种子；奇数排穿插规则写入种子
     end_clear = spec.BRIDGE_END_CLEAR_RES_UM
-    for i in range(n_units):
-        if bridge_mode == "template" and i != 0:
+    first_unit = units[0]["unit"]
+    for idx, u in enumerate(units):
+        if bridge_mode == "template" and u["unit"] != first_unit:
             continue
-        res = design.components[f"u{i}_res"]
-        ring = _trace_ring_um(design, f"u{i}_res")
+        res = u["kinds"]["meander_hanger"][1]
+        ring = _trace_ring_um(res)
         if not ring:
             continue
-        ko = keepouts[i]
+        ko = keepouts[idx]
         keepout = (ko["x0_um"], ko["x1_um"], ko["y0_um"], ko["y1_um"])
         w = _um(design, res.options.trace_width)
         g = _um(design, res.options.trace_gap)
@@ -993,8 +1032,8 @@ def _bridge_seeds(design, n_units: int, pf: dict, keepouts: list[dict],
             pitch = items[-1].get("pitch") or (xs[1] - xs[0] if len(xs) > 1 else BR.PITCH)
             k = int(seg.replace("res_run", "") or 0)
             seeds.append({
-                "segment": f"{seg}_u{i}",
-                "unit": i,
+                "segment": f"{seg}_u{u['unit']}",
+                "unit": u["unit"],
                 "interval": None,
                 "end_clear_um": end_clear,
                 "pitch": pitch,
@@ -1003,7 +1042,7 @@ def _bridge_seeds(design, n_units: int, pf: dict, keepouts: list[dict],
                 "size_key": items[0]["key"],
                 "orientation": "x",
                 "interleave": bool(k % 2 == 1),
-                "group": f"{seg}_u{i}",
+                "group": f"{seg}_u{u['unit']}",
             })
     # 渲染端（不 import QM / lib）建桥要的尺寸：按首次使用的槽宽收紧 s
     sizes = {}
@@ -1027,10 +1066,10 @@ def _bridge_seeds(design, n_units: int, pf: dict, keepouts: list[dict],
     }
 
 
-def _ports(design, pf: dict) -> list[dict]:
+def _ports(pf_name: str, pf: dict) -> list[dict]:
     out = []
     chip = pf["chip"]
-    for comp, tag, z0 in spec.PORT_PINS:
+    for _comp, tag, z0 in spec.PORT_PINS:
         sign = -1 if tag == "p1" else +1
         formula = {
             "x_end": ("-(L_bus/2 + L_ext)" if sign < 0 else "+(L_bus/2 + L_ext)"),
@@ -1040,8 +1079,8 @@ def _ports(design, pf: dict) -> list[dict]:
             "orientation": sign,
         }
         out.append({
-            "name": f"Port_{comp}_{tag}",
-            "attach": f"{comp}.{tag}",
+            "name": f"Port_{pf_name}_{tag}",
+            "attach": f"{pf_name}.{tag}",
             "chip": chip,
             "z0_ohm": float(z0),
             "formula": formula,
@@ -1052,7 +1091,7 @@ def _ports(design, pf: dict) -> list[dict]:
 FLIP_INSET_UM = 200.0     # 与旧 export_ir 相同：顶片两端各从支节 x=±L_bus/2 内缩一个桥间距
 
 
-def _chip_ground_extents_um(design) -> dict:
+def _chip_ground_extents_um(design, pf_comp) -> dict:
     """地面范围 = 旧 export_ir 的算法（复刻，不是整片 die）：
     各片几何包围盒 + BUFFER_UM（qm_tables.chip_extent_um, use_die=False）；
     Q 片（Flip 层）再按旧规则裁切：x = ±(L_bus/2 − 200 µm)，y 与 C 片地面同宽。"""
@@ -1065,10 +1104,7 @@ def _chip_ground_extents_um(design) -> dict:
         raise ValueError(f"芯片 {missing} 没有任何几何记录，无法按包围盒 + 缓冲定地面范围")
     ext = {chip: [round(float(v), 4) for v in chip_extent_um(design, chip, records, False)]
            for chip in design.chips}
-    try:
-        pf = design.components["pf"]
-    except Exception:                                       # noqa: BLE001
-        pf = None
+    pf = pf_comp
     q_chips = [q for q in ("Q_chip", "Q") if q in ext]
     c = ext.get("C_chip") or ext.get("C")
     if q_chips and (pf is None or c is None):
@@ -1082,8 +1118,8 @@ def _chip_ground_extents_um(design) -> dict:
     return ext
 
 
-def _chips(design) -> dict:
-    ext = _chip_ground_extents_um(design)
+def _chips(design, pf_comp) -> dict:
+    ext = _chip_ground_extents_um(design, pf_comp)
     out = {}
     for chip in design.chips:
         out[chip] = {
@@ -1319,32 +1355,27 @@ def export_netlist(design=None, *, bridges: bool = True,
     """
     if design is None:
         design = _default_design()
-    n_units = sum(1 for name in design.components if name.endswith("_res"))
-    if n_units <= 0:
-        n_units = int(getattr(spec, "UNITS", 0) or 0)
-    pf = _pf_instance(design)
+    pf_name, pf_comp, units, loose = _declared_components(design)
+    n_units = len(units)
+    pf = to_instance(pf_contribution(design, pf_comp, pf_name))
     instances: list[dict] = [pf]
-    for i in range(n_units):
-        instances.append(_resonator_instance(design, i))
-        if f"u{i}_cbit" in design.components:
-            instances.append(_polygon_instance(
-                design, f"u{i}_cbit", "cbit", already_radiused=["cbit_neck_AB"]))
-        if f"u{i}_unit" in design.components:
-            instances.append(_polygon_instance(
-                design, f"u{i}_unit", "flip_unit", already_radiused=False))
-        if f"u{i}_moat" in design.components:
-            instances.append(_polygon_instance(
-                design, f"u{i}_moat", "qubit_moat", already_radiused=False))
+    for name, comp, kind in loose:
+        instances.append(to_instance(
+            _contribution(design, name, comp, kind, None)))
+    for u in units:
+        for kind, (name, comp) in _ordered_kinds(u["kinds"]):
+            instances.append(to_instance(
+                _contribution(design, name, comp, kind, u["unit"])))
 
     # 构造段实例（PF / 谐振器）附加图元配方：渲染端优先按 ``sheets`` 逐张建面。
     for inst in instances:
         if inst.get("kind") in SEGMENT_KINDS:
             inst["sheets"] = segment_sheets(inst)
 
-    keepouts = _keepouts(design, n_units)
+    keepouts = _keepouts(design, units)
     mode = bridge_mode or spec.BRIDGE_MODE
     if bridges:
-        bridge_block = _bridge_seeds(design, n_units, pf, keepouts, mode)
+        bridge_block = _bridge_seeds(design, units, pf, keepouts, mode)
     else:
         bridge_block = {"mode": "seed_duplicate_along_line",
                         "layout_mode": mode, "pitch_um": BR.PITCH,
@@ -1378,7 +1409,7 @@ def export_netlist(design=None, *, bridges: bool = True,
         "keep_min_edge_um": spec.HYGIENE_KEEP_EDGE_UM,
         "when": "pre_boolean",
     }
-    splice = _splice(design, n_units, pf, keepouts=keepouts, seed_cs=seed_cs)
+    splice = _splice(units, pf, keepouts=keepouts, seed_cs=seed_cs)
     features = _features(instances, splice)
     replica_groups = _replica_groups(instances)
     data = {
@@ -1395,12 +1426,12 @@ def export_netlist(design=None, *, bridges: bool = True,
         "variables": {},
         "instances": instances,
         "segments": flat_segments,
-        "connections": _connections(design, n_units),
+        "connections": _connections(units, pf_name),
         "splice": splice,
         "features": features,
         "bridges": bridge_block,
-        "ports": _ports(design, pf),
-        "chips": _chips(design),
+        "ports": _ports(pf_name, pf),
+        "chips": _chips(design, pf_comp),
         "hygiene": hygiene_block,
         "replica_groups": replica_groups,
         "derived": {
@@ -1570,7 +1601,9 @@ def _merged_etch_contract(data: dict) -> list[str]:
     # 该组实际拥有的轮廓负片名（与 construct_sheets 同一命名）。
     expected: dict[str, set[str]] = {}
     for inst in data.get("instances") or []:
-        gid, _key, _raw = _v1_compat_etch_data(inst)
+        gid = inst.get("etch_group")
+        if not gid:
+            continue
         for row in inst.get("local_contours") or []:
             if not row.get("subtract"):
                 continue

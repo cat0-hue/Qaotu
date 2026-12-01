@@ -35,14 +35,15 @@ u9_res  u9_cbit  u9_unit  u9_moat
 | `build_u10()` | 10 比特复刻 | 默认 spec；交付网表来源 |
 | `build_sample()` | 单腔小样 | 1 个单元、PF 2 支节；快速验证全流程 |
 | `build_swapped()` | 换组件测试 | 在 `build_u10()` 基础上换 PF 2 支节、u0 大 Moat，重新 `fit_chips` |
+| `build_transmon_swap()` | 换比特结构测试 | 把 `u0_unit` 换成上游 `TransmonStar`，改名 `u0_star`，仍声明为 unit 0 的 `flip_unit` |
 
-三个入口最终都调用 `build_array()`，所以摆放规则只有一份。
+四个入口最终都调用 `build_array()`，所以摆放规则只有一份。
 
 ## 装配不变量（导出会隐式依赖）
 
 | 不变量 | 为什么导出依赖它 |
 |:--|:--|
-| 每单元有 `u{i}_res / cbit / unit / moat` | `_resonator_instance` / `_polygon_instance` 按名字取组件 |
+| 每个组件在 `metadata["qaotu"]` 声明 `{kind, unit}` | 导出端按声明枚举与分派，不再按 `u{i}_*` 名字取组件 |
 | 调腔前 `last_arm_extra=0`，调完设回 500 µm | 否则腔长短 500 µm，网表里的臂长直接错 |
 | Q 盘圆心间距 = `pitch`，残差 < 1 nm | 网表只记录 `pos_x/pos_y`，不再记阵列关系 |
 | Cbit 用 `place_by_pin` 挂 `res.end`，再按金属中心线修正 | 网表里 Cbit 是独立实例，位置错就整体错 |

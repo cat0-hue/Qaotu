@@ -53,13 +53,13 @@
 | 端口 | `PORT_PINS` | p1、p2 | — | PF 两个端口 |
 | 端口 | 端口阻抗 | 50 | Ω | Eigenmode 下赋 50 Ω 集总 RLC |
 
-### 1.1 网表交付哈希（2026-11-30）
+### 1.1 网表交付哈希（2026-12-01）
 
 | 文件 | 字节 | sha256 |
 |:--|--:|:--|
-| `u10_netlist.json` | 7 299 956 | `15abc3b652086c8761186401296d26536bdefa7cc53c0c63f1aefa0b868008a2` |
-| `sample_netlist.json` | 747 662 | `38e742fcc08df79cede7403dbcfb0f5a6ecb03152479be0452f74b68fe088f13` |
-| `swapped_netlist.json` | 7 289 395 | `cbd1889573528eeee31c78dd14de96dbac8721b2528933acd2c57ec2b1cacfa7` |
+| `u10_netlist.json` | 7 300 641 | `a1dc952eb75f506c1e6692f2033468ebc6e360f243ee45eb44155eea6d2fe5b2` |
+| `sample_netlist.json` | 747 699 | `4b354a95a531ca891f466c8cdc92c6c9b407a7b7e0a7ececc752d72dda1d7b63` |
+| `swapped_netlist.json` | 7 290 080 | `13b32e5d596e706a25e201e82bccf45b8536b1be419ab36455ad16a4cce7857a` |
 
 ## 2. 每单元独立变量
 
@@ -85,7 +85,7 @@
 
 | 项目 | `u10_netlist.json` |
 |:--|--:|
-| 文件大小 (B) | 7,299,956 |
+| 文件大小 (B) | 7,300,641 |
 | 实例数 | 41 |
 | 构造段 | 58 |
 | 桥种子 / 桥座 | 57 / 571 |
@@ -94,13 +94,13 @@
 | unite 步 | 25 |
 | 倒角目标 | 82（顶层 `features`） |
 | 端口 | 2 |
-| SHA256 | `15abc3b652086c8761186401296d26536bdefa7cc53c0c63f1aefa0b868008a2` |
+| SHA256 | `a1dc952eb75f506c1e6692f2033468ebc6e360f243ee45eb44155eea6d2fe5b2` |
 
 ## 4. 建模脚本
 
 | 文件 | 大小 (B) | SHA256 |
 |:--|--:|:--|
-| `build_hfss.py` | 168,207 | `7c6ec1eb2ca3171d338958cbcef1cd31274a5d22f70dac1dae17f99f0dd45013` |
+| `build_hfss.py` | 168,763 | `32ef7aa7245dde19ea3c6817c43c2e2a1d118d4e47d5a24f0f16faa85106858e` |
 | `check_model.py` | 8,427 | `C296319E32A95C24A691F7ACA8578FD3F3B6F017B63A4B6BEEECBD571449C3B9` |
 
 正式建模参数：

@@ -34,7 +34,8 @@ def _truthy(v) -> bool:
     return bool(v)
 
 
-def _legacy_polygon_instance(design, name: str, kind: str, already_radiused) -> dict:
+def _legacy_polygon_instance(design, name: str, kind: str, already_radiused,
+                             unit=None) -> dict:
     """改动前的实现，作为等价性对照。"""
     comp = design.components[name]
     ox = NL._um(design, comp.options.pos_x)
@@ -71,12 +72,15 @@ def _legacy_polygon_instance(design, name: str, kind: str, already_radiused) -> 
             "subtract": bool(row["subtract"]),
             "local_rings": local_rings,
         })
+    layer = ("Q" if "Q" in chip or "Flip" in chip
+             or kind in ("flip_unit", "qubit_moat") else "C")
     inst = {
         "name": name,
         "kind": kind,
         "chip": chip,
-        "layer": "Q" if "Q" in chip or "Flip" in chip
-        or kind in ("flip_unit", "qubit_moat") else "C",
+        "layer": layer,
+        "etch_group": (f"etch_{chip}_u{unit}"
+                       if layer == "Q" and unit is not None else f"etch_{chip}"),
         "z_um": NL._chip_z_um(design, chip),
         "pos_x_um": ox,
         "pos_y_um": oy,
@@ -156,6 +160,7 @@ def _legacy_resonator_instance(design, i: int) -> dict:
         "object_name": f"trace_u{i}_res",
         "chip": str(res.options.chip),
         "layer": "C",
+        "etch_group": f"etch_{res.options.chip}",
         "z_um": NL._chip_z_um(design, str(res.options.chip)),
         "pos_x_um": ox,
         "pos_y_um": oy,
@@ -234,6 +239,7 @@ def _legacy_pf_instance(design) -> dict:
         "object_name": "pf",
         "chip": str(pf.options.chip),
         "layer": "C",
+        "etch_group": f"etch_{pf.options.chip}",
         "z_um": NL._chip_z_um(design, str(pf.options.chip)),
         "pos_x_um": NL._opt_um(design, pf, "pos_x", 0.0) or 0.0,
         "pos_y_um": NL._opt_um(design, pf, "pos_y", 0.0) or 0.0,
@@ -257,13 +263,14 @@ def _legacy_pf_instance(design) -> dict:
 def _assert_kind_matches(name: str, kind: str, already_radiused):
     design = assembled_design()
     comp = design.components[name]
-    got = NL._polygon_instance(design, name, kind, already_radiused)
-    exp = _legacy_polygon_instance(design, name, kind, already_radiused)
+    got = to_instance(polygon_contribution(
+        design, comp, name, kind, already_radiused, unit=0))
+    exp = _legacy_polygon_instance(design, name, kind, already_radiused, unit=0)
     assert list(got) == list(exp), (name, list(got), list(exp))
     assert got == exp, f"{name}: 贡献层输出与旧实现不一致"
 
     contrib = polygon_contribution(
-        design, comp, name, kind, already_radiused)
+        design, comp, name, kind, already_radiused, unit=0)
     assert isinstance(contrib, InstanceContribution)
     assert contrib.parts and all(isinstance(p, Part) for p in contrib.parts)
     assert [p.row for p in contrib.parts] == [
@@ -367,12 +374,12 @@ def _exc_type(fn):
 
 def test_pf_contribution_matches_legacy_instance():
     design = assembled_design()
-    got = NL._pf_instance(design)
+    got = to_instance(pf_contribution(design, design.components["pf"], "pf"))
     exp = _legacy_pf_instance(design)
     assert list(got) == list(exp), (list(got), list(exp))
     assert got == exp
 
-    contrib = pf_contribution(design)
+    contrib = pf_contribution(design, design.components["pf"], "pf")
     assert isinstance(contrib, InstanceContribution)
     assert contrib.parts == []
     assert contrib.segments == got["segments"]
@@ -383,12 +390,14 @@ def test_pf_contribution_matches_legacy_instance():
 def test_resonator_contribution_matches_legacy_instance():
     design = assembled_design()
     for i in (0, 1):
-        got = NL._resonator_instance(design, i)
+        got = to_instance(resonator_contribution(
+            design, design.components[f"u{i}_res"], f"u{i}_res"))
         exp = _legacy_resonator_instance(design, i)
         assert list(got) == list(exp), (i, list(got), list(exp))
         assert got == exp
 
-        contrib = resonator_contribution(design, i)
+        contrib = resonator_contribution(
+            design, design.components[f"u{i}_res"], f"u{i}_res")
         assert isinstance(contrib, InstanceContribution)
         assert contrib.parts == []
         assert contrib.segments == got["segments"]
@@ -413,7 +422,7 @@ def test_segments_default_empty():
 
 def test_pf_missing_optional_fields_matches_legacy():
     design = _MultiDesign({"pf": _Component(_pf_options(), None)})
-    got = NL._pf_instance(design)
+    got = to_instance(pf_contribution(design, design.components["pf"], "pf"))
     exp = _legacy_pf_instance(design)
     assert list(got) == list(exp) and got == exp
     assert got["L2_um"] == got["L1_um"]
@@ -425,7 +434,8 @@ def test_pf_missing_optional_fields_matches_legacy():
 
 def test_resonator_missing_optional_fields_matches_legacy():
     design = _MultiDesign({"u0_res": _Component(_res_options(), None)})
-    got = NL._resonator_instance(design, 0)
+    got = to_instance(resonator_contribution(
+        design, design.components["u0_res"], "u0_res"))
     exp = _legacy_resonator_instance(design, 0)
     assert list(got) == list(exp) and got == exp
     assert got["fillet_um"] == NL._um(design, spec.TURN_FILLET)
@@ -442,7 +452,9 @@ def test_missing_required_field_raises_like_legacy():
     del pf_opts["L_bus"]
     pf_design = _MultiDesign({"pf": _Component(pf_opts, None)})
     assert _exc_type(lambda: _legacy_pf_instance(pf_design)) is AttributeError
-    assert _exc_type(lambda: pf_contribution(pf_design)) is AttributeError
+    assert _exc_type(
+        lambda: pf_contribution(
+            pf_design, pf_design.components["pf"], "pf")) is AttributeError
 
     res_opts = _res_options()
     del res_opts["coupling_length"]
@@ -450,7 +462,8 @@ def test_missing_required_field_raises_like_legacy():
     assert _exc_type(
         lambda: _legacy_resonator_instance(res_design, 0)) is AttributeError
     assert _exc_type(
-        lambda: resonator_contribution(res_design, 0)) is AttributeError
+        lambda: resonator_contribution(
+            res_design, res_design.components["u0_res"], "u0_res")) is AttributeError
 
 
 def test_non_polygon_row_matches_legacy():
@@ -464,7 +477,8 @@ def test_non_polygon_row_matches_legacy():
         {"pos_x": "0um", "pos_y": "0um", "chip": "T_chip"}, table)
     design = _Design(comp)
 
-    got = NL._polygon_instance(design, "poly_bad", "cbit", False)
+    got = to_instance(polygon_contribution(
+        design, comp, "poly_bad", "cbit", False))
     exp = _legacy_polygon_instance(design, "poly_bad", "cbit", False)
     assert got == exp
     parts = polygon_contribution(

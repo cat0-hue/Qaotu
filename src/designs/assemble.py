@@ -37,6 +37,15 @@ CBIT_OPTS = dict(r_pad="55um", gap="5um", feed_width="10um", chip=BASE_CHIP)
 _USE_SPEC = object()
 
 
+def _declare(comp, kind: str, unit: int | None) -> None:
+    """把组件在网表里的角色声明到 ``metadata``。
+
+    导出端只读这份声明，不按 ``u{i}_*`` 名字枚举。换组件类或改名后，
+    挂上同一份声明就能继续导出。
+    """
+    comp.metadata["qaotu"] = {"kind": kind, "unit": unit}
+
+
 def fit_chips(design, margin: str = "0.4mm", gap: str = "0.15mm",
               min_size: str = "2.0mm", square: bool = False) -> dict:
     """让每片芯片的尺寸/中心跟着内容走。
@@ -201,6 +210,7 @@ def build_array(n_units: int | None = None,
             base_opts = dict(res.options)
         else:
             res = MeanderHanger(design, name, options=dict(base_opts))
+        _declare(res, "meander_hanger", i)
 
         # 每单元独立的耦合段长度：必须在 _tune_resonator 之前设置
         if coupling_lengths[i] is not None:
@@ -259,6 +269,7 @@ def build_array(n_units: int | None = None,
         cbit, _th, _t = place_by_pin(
             design, Cbit, f"u{i}_cbit", res, "end", "feed", dict(CBIT_OPTS),
             offset=0.0, anchor_local=(0.0, -r_pad))
+        _declare(cbit, "cbit", i)
 
         # 中心线对齐：place_by_pin 用引脚 middle，金属末端用中心线，差 ~0.8 µm
         _tr = [g for _, rg in res.qgeometry_table("poly").iterrows()
@@ -291,15 +302,17 @@ def build_array(n_units: int | None = None,
             pos_x=f"{center[0]:.6f}mm", pos_y=f"{center[1]:.6f}mm",
             orientation=ang - 180.0 - 45.0 + float(flip_rotation),
             chip=FLIP_CHIP))
+        _declare(unit, "flip_unit", i)
 
         # ⑤ Moat 跟随 FlipUnit：半径 = JJ 枝节末端 + clearance（不再用耦合器外径）
         _moat_r = float(unit.jj_outer_radius) + float(
             design.parse_value(spec.MOAT_CLEARANCE))
-        QubitMoat(design, f"u{i}_moat", options=dict(
+        moat = QubitMoat(design, f"u{i}_moat", options=dict(
             radius=f"{_moat_r * 1000.0:.4f}um",
             chip=FLIP_CHIP,
             pos_x=unit.options.pos_x, pos_y=unit.options.pos_y,
             orientation=unit.options.orientation))
+        _declare(moat, "qubit_moat", i)
         print(f"[moat] u{i}: JJ 枝节 {float(unit.jj_outer_radius) * 1e3:.1f} µm "
               f"+ {float(design.parse_value(spec.MOAT_CLEARANCE)) * 1e3:.1f} µm "
               f"→ R={_moat_r * 1e3:.1f} µm")
@@ -427,7 +440,8 @@ def build_array(n_units: int | None = None,
     _gap_first = _half_bus - abs(_x_turn_first)
     _gap_last_now = _half_bus - abs(_x_turn_last)
 
-    PurcellFilter(design, "pf", options=_pfkw)
+    pf = PurcellFilter(design, "pf", options=_pfkw)
+    _declare(pf, "purcell_filter", None)
     print(f"[pf] L_bus={_lbus_final * 1e3:.1f} µm；"
           f"基准 u{_anchor_unit} 第一转弯 → 最近支节 "
           f"{_gap_anchor * 1e3:.1f} µm（{_anchor_source}）")
@@ -495,21 +509,25 @@ def build_swapped() -> DesignFlipChip:
 
     # ① PF：同一组件类，n_stubs 4 → 2（拓扑变化）
     old_pf = design.components["pf"]
+    pf_meta = dict(old_pf.metadata["qaotu"])
     pf_opts = {k: v for k, v in dict(old_pf.options).items()
                if k not in ("_default_connection_pads", "connection_pads")}
     pf_opts.update(SWAP_PF_OVERRIDES)
     design.delete_component("pf", force=True)
-    PurcellFilter(design, "pf", options=pf_opts)
+    new_pf = PurcellFilter(design, "pf", options=pf_opts)
+    new_pf.metadata["qaotu"] = pf_meta
 
     # ② u0 的 Moat：半径 + SWAP_MOAT_EXTRA，位置/朝向不变
     old_moat = design.components["u0_moat"]
+    moat_meta = dict(old_moat.metadata["qaotu"])
     moat_opts = {k: v for k, v in dict(old_moat.options).items()
                  if k not in ("_default_connection_pads", "connection_pads")}
     r_new = float(design.parse_value(moat_opts["radius"])) + float(
         design.parse_value(SWAP_MOAT_EXTRA))
     moat_opts["radius"] = f"{r_new * 1000.0:.4f}um"
     design.delete_component("u0_moat", force=True)
-    QubitMoat(design, "u0_moat", options=moat_opts)
+    new_moat = QubitMoat(design, "u0_moat", options=moat_opts)
+    new_moat.metadata["qaotu"] = moat_meta
     print(f"[swap] pf → n_stubs={SWAP_PF_OVERRIDES['n_stubs']}；"
           f"u0_moat → R={r_new * 1e3:.1f} µm")
 
@@ -518,15 +536,16 @@ def build_swapped() -> DesignFlipChip:
 
 
 def build_transmon_swap() -> DesignFlipChip:
-    """换比特结构：``u0_unit`` 换成上游 ``TransmonStar``（同名、同摆放）。
+    """换比特结构：``u0_unit`` 换成上游 ``TransmonStar``，改名 ``u0_star``。
 
-    同时放一个不同名的 ``u0_star``：现有导出端按 ``u{i}_unit`` 等名字枚举，
-    它会被静默忽略。这个夹具用来钉住“组件类可以换、名字枚举还是硬编码”的现状。
+    组件类与名字都变了；装配层用 ``metadata["qaotu"]`` 声明它仍是 unit 0
+    的 ``flip_unit``，导出端按声明收录，不再按 ``u{i}_unit`` 枚举。
     """
     from qiskit_metal.qlibrary.qubits.transmon_star import TransmonStar
 
     design = build_u10()
     old = design.components["u0_unit"]
+    unit = int(old.metadata["qaotu"]["unit"])
     placement = dict(pos_x=old.options.pos_x,
                      pos_y=old.options.pos_y,
                      orientation=old.options.orientation,
@@ -534,10 +553,9 @@ def build_transmon_swap() -> DesignFlipChip:
     design.delete_component("u0_unit", force=True)
     star_opts = dict(placement, num_points=4, arm_width="20um",
                      arm_length="120um", arm_gap="20um")
-    TransmonStar(design, "u0_unit", options=star_opts)
-    # 同名换类：导出端仍然认识；不同名的那份用于记录枚举缺口。
-    TransmonStar(design, "u0_star", options=dict(star_opts))
-    print("[swap] u0_unit → TransmonStar（同名）；另加 u0_star 记录枚举缺口")
+    star = TransmonStar(design, "u0_star", options=star_opts)
+    _declare(star, "flip_unit", unit)
+    print("[swap] u0_unit → u0_star（TransmonStar，声明 unit=0 的 flip_unit）")
 
     fit_chips(design)
     return design

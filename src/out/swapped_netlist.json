@@ -19,6 +19,7 @@
    "object_name": "pf",
    "chip": "C_chip",
    "layer": "C",
+   "etch_group": "etch_C_chip",
    "z_um": 0.0,
    "pos_x_um": 0.0,
    "pos_y_um": 0.0,
@@ -600,6 +601,7 @@
    "object_name": "trace_u0_res",
    "chip": "C_chip",
    "layer": "C",
+   "etch_group": "etch_C_chip",
    "z_um": 0.0,
    "pos_x_um": -11464.678,
    "pos_y_um": 0.0,
@@ -1417,6 +1419,7 @@
    "kind": "cbit",
    "chip": "C_chip",
    "layer": "C",
+   "etch_group": "etch_C_chip",
    "z_um": 0.0,
    "pos_x_um": -10809.678,
    "pos_y_um": -265.0,
@@ -9719,6 +9722,7 @@
    "kind": "flip_unit",
    "chip": "Q_chip",
    "layer": "Q",
+   "etch_group": "etch_Q_chip_u0",
    "z_um": 14.0,
    "pos_x_um": -10809.678,
    "pos_y_um": -265.0,
@@ -33327,6 +33331,7 @@
    "kind": "qubit_moat",
    "chip": "Q_chip",
    "layer": "Q",
+   "etch_group": "etch_Q_chip_u0",
    "z_um": 14.0,
    "pos_x_um": -10809.678,
    "pos_y_um": -265.0,
@@ -37453,6 +37458,7 @@
    "object_name": "trace_u1_res",
    "chip": "C_chip",
    "layer": "C",
+   "etch_group": "etch_C_chip",
    "z_um": 0.0,
    "pos_x_um": -9201.936,
    "pos_y_um": 0.0,
@@ -38270,6 +38276,7 @@
    "kind": "cbit",
    "chip": "C_chip",
    "layer": "C",
+   "etch_group": "etch_C_chip",
    "z_um": 0.0,
    "pos_x_um": -8546.936,
    "pos_y_um": -265.0,
@@ -46568,6 +46575,7 @@
    "kind": "flip_unit",
    "chip": "Q_chip",
    "layer": "Q",
+   "etch_group": "etch_Q_chip_u1",
    "z_um": 14.0,
    "pos_x_um": -8546.936,
    "pos_y_um": -265.0,
@@ -70176,6 +70184,7 @@
    "kind": "qubit_moat",
    "chip": "Q_chip",
    "layer": "Q",
+   "etch_group": "etch_Q_chip_u1",
    "z_um": 14.0,
    "pos_x_um": -8546.936,
    "pos_y_um": -265.0,
@@ -74302,6 +74311,7 @@
    "object_name": "trace_u2_res",
    "chip": "C_chip",
    "layer": "C",
+   "etch_group": "etch_C_chip",
    "z_um": 0.0,
    "pos_x_um": -6939.1939999999995,
    "pos_y_um": 0.0,
@@ -75119,6 +75129,7 @@
    "kind": "cbit",
    "chip": "C_chip",
    "layer": "C",
+   "etch_group": "etch_C_chip",
    "z_um": 0.0,
    "pos_x_um": -6284.194,
    "pos_y_um": -265.0,
@@ -83421,6 +83432,7 @@
    "kind": "flip_unit",
    "chip": "Q_chip",
    "layer": "Q",
+   "etch_group": "etch_Q_chip_u2",
    "z_um": 14.0,
    "pos_x_um": -6284.194,
    "pos_y_um": -265.0,
@@ -107029,6 +107041,7 @@
    "kind": "qubit_moat",
    "chip": "Q_chip",
    "layer": "Q",
+   "etch_group": "etch_Q_chip_u2",
    "z_um": 14.0,
    "pos_x_um": -6284.194,
    "pos_y_um": -265.0,
@@ -111155,6 +111168,7 @@
    "object_name": "trace_u3_res",
    "chip": "C_chip",
    "layer": "C",
+   "etch_group": "etch_C_chip",
    "z_um": 0.0,
    "pos_x_um": -4676.452,
    "pos_y_um": 0.0,
@@ -111972,6 +111986,7 @@
    "kind": "cbit",
    "chip": "C_chip",
    "layer": "C",
+   "etch_group": "etch_C_chip",
    "z_um": 0.0,
    "pos_x_um": -4021.452,
    "pos_y_um": -265.0,
@@ -120274,6 +120289,7 @@
    "kind": "flip_unit",
    "chip": "Q_chip",
    "layer": "Q",
+   "etch_group": "etch_Q_chip_u3",
    "z_um": 14.0,
    "pos_x_um": -4021.452,
    "pos_y_um": -265.0,
@@ -143882,6 +143898,7 @@
    "kind": "qubit_moat",
    "chip": "Q_chip",
    "layer": "Q",
+   "etch_group": "etch_Q_chip_u3",
    "z_um": 14.0,
    "pos_x_um": -4021.452,
    "pos_y_um": -265.0,
@@ -148008,6 +148025,7 @@
    "object_name": "trace_u4_res",
    "chip": "C_chip",
    "layer": "C",
+   "etch_group": "etch_C_chip",
    "z_um": 0.0,
    "pos_x_um": -2413.71,
    "pos_y_um": 0.0,
@@ -148825,6 +148843,7 @@
    "kind": "cbit",
    "chip": "C_chip",
    "layer": "C",
+   "etch_group": "etch_C_chip",
    "z_um": 0.0,
    "pos_x_um": -1758.71,
    "pos_y_um": -265.0,
@@ -157127,6 +157146,7 @@
    "kind": "flip_unit",
    "chip": "Q_chip",
    "layer": "Q",
+   "etch_group": "etch_Q_chip_u4",
    "z_um": 14.0,
    "pos_x_um": -1758.71,
    "pos_y_um": -265.0,
@@ -180735,6 +180755,7 @@
    "kind": "qubit_moat",
    "chip": "Q_chip",
    "layer": "Q",
+   "etch_group": "etch_Q_chip_u4",
    "z_um": 14.0,
    "pos_x_um": -1758.71,
    "pos_y_um": -265.0,
@@ -184861,6 +184882,7 @@
    "object_name": "trace_u5_res",
    "chip": "C_chip",
    "layer": "C",
+   "etch_group": "etch_C_chip",
    "z_um": 0.0,
    "pos_x_um": -150.968,
    "pos_y_um": 0.0,
@@ -185678,6 +185700,7 @@
    "kind": "cbit",
    "chip": "C_chip",
    "layer": "C",
+   "etch_group": "etch_C_chip",
    "z_um": 0.0,
    "pos_x_um": 504.03200000000004,
    "pos_y_um": -265.0,
@@ -193980,6 +194003,7 @@
    "kind": "flip_unit",
    "chip": "Q_chip",
    "layer": "Q",
+   "etch_group": "etch_Q_chip_u5",
    "z_um": 14.0,
    "pos_x_um": 504.03200000000004,
    "pos_y_um": -265.0,
@@ -217588,6 +217612,7 @@
    "kind": "qubit_moat",
    "chip": "Q_chip",
    "layer": "Q",
+   "etch_group": "etch_Q_chip_u5",
    "z_um": 14.0,
    "pos_x_um": 504.03200000000004,
    "pos_y_um": -265.0,
@@ -221714,6 +221739,7 @@
    "object_name": "trace_u6_res",
    "chip": "C_chip",
    "layer": "C",
+   "etch_group": "etch_C_chip",
    "z_um": 0.0,
    "pos_x_um": 2111.774,
    "pos_y_um": 0.0,
@@ -222531,6 +222557,7 @@
    "kind": "cbit",
    "chip": "C_chip",
    "layer": "C",
+   "etch_group": "etch_C_chip",
    "z_um": 0.0,
    "pos_x_um": 2766.774,
    "pos_y_um": -265.0,
@@ -230829,6 +230856,7 @@
    "kind": "flip_unit",
    "chip": "Q_chip",
    "layer": "Q",
+   "etch_group": "etch_Q_chip_u6",
    "z_um": 14.0,
    "pos_x_um": 2766.774,
    "pos_y_um": -265.0,
@@ -254437,6 +254465,7 @@
    "kind": "qubit_moat",
    "chip": "Q_chip",
    "layer": "Q",
+   "etch_group": "etch_Q_chip_u6",
    "z_um": 14.0,
    "pos_x_um": 2766.774,
    "pos_y_um": -265.0,
@@ -258563,6 +258592,7 @@
    "object_name": "trace_u7_res",
    "chip": "C_chip",
    "layer": "C",
+   "etch_group": "etch_C_chip",
    "z_um": 0.0,
    "pos_x_um": 4374.516,
    "pos_y_um": 0.0,
@@ -259380,6 +259410,7 @@
    "kind": "cbit",
    "chip": "C_chip",
    "layer": "C",
+   "etch_group": "etch_C_chip",
    "z_um": 0.0,
    "pos_x_um": 5029.5160000000005,
    "pos_y_um": -265.0,
@@ -267682,6 +267713,7 @@
    "kind": "flip_unit",
    "chip": "Q_chip",
    "layer": "Q",
+   "etch_group": "etch_Q_chip_u7",
    "z_um": 14.0,
    "pos_x_um": 5029.5160000000005,
    "pos_y_um": -265.0,
@@ -291290,6 +291322,7 @@
    "kind": "qubit_moat",
    "chip": "Q_chip",
    "layer": "Q",
+   "etch_group": "etch_Q_chip_u7",
    "z_um": 14.0,
    "pos_x_um": 5029.5160000000005,
    "pos_y_um": -265.0,
@@ -295416,6 +295449,7 @@
    "object_name": "trace_u8_res",
    "chip": "C_chip",
    "layer": "C",
+   "etch_group": "etch_C_chip",
    "z_um": 0.0,
    "pos_x_um": 6637.258,
    "pos_y_um": 0.0,
@@ -296233,6 +296267,7 @@
    "kind": "cbit",
    "chip": "C_chip",
    "layer": "C",
+   "etch_group": "etch_C_chip",
    "z_um": 0.0,
    "pos_x_um": 7292.258000000001,
    "pos_y_um": -265.0,
@@ -304535,6 +304570,7 @@
    "kind": "flip_unit",
    "chip": "Q_chip",
    "layer": "Q",
+   "etch_group": "etch_Q_chip_u8",
    "z_um": 14.0,
    "pos_x_um": 7292.258000000001,
    "pos_y_um": -265.0,
@@ -328143,6 +328179,7 @@
    "kind": "qubit_moat",
    "chip": "Q_chip",
    "layer": "Q",
+   "etch_group": "etch_Q_chip_u8",
    "z_um": 14.0,
    "pos_x_um": 7292.258000000001,
    "pos_y_um": -265.0,
@@ -332269,6 +332306,7 @@
    "object_name": "trace_u9_res",
    "chip": "C_chip",
    "layer": "C",
+   "etch_group": "etch_C_chip",
    "z_um": 0.0,
    "pos_x_um": 8900.0,
    "pos_y_um": 0.0,
@@ -333086,6 +333124,7 @@
    "kind": "cbit",
    "chip": "C_chip",
    "layer": "C",
+   "etch_group": "etch_C_chip",
    "z_um": 0.0,
    "pos_x_um": 9555.0,
    "pos_y_um": -265.0,
@@ -341384,6 +341423,7 @@
    "kind": "flip_unit",
    "chip": "Q_chip",
    "layer": "Q",
+   "etch_group": "etch_Q_chip_u9",
    "z_um": 14.0,
    "pos_x_um": 9555.0,
    "pos_y_um": -265.0,
@@ -364992,6 +365032,7 @@
    "kind": "qubit_moat",
    "chip": "Q_chip",
    "layer": "Q",
+   "etch_group": "etch_Q_chip_u9",
    "z_um": 14.0,
    "pos_x_um": 9555.0,
    "pos_y_um": -265.0,
@@ -372744,12 +372785,6 @@
  "merged_etches": [
   {
    "group": "etch_C_chip",
-   "key": [
-    "C_chip",
-    0.0,
-    "chip",
-    null
-   ],
    "chip": "C_chip",
    "z_um": 0.0,
    "merged_surfaces": [
@@ -393961,12 +393996,6 @@
   },
   {
    "group": "etch_Q_chip_u0",
-   "key": [
-    "Q_chip",
-    14.0,
-    "unit",
-    0
-   ],
    "chip": "Q_chip",
    "z_um": 14.0,
    "merged_surfaces": [
@@ -398145,12 +398174,6 @@
   },
   {
    "group": "etch_Q_chip_u1",
-   "key": [
-    "Q_chip",
-    14.0,
-    "unit",
-    1
-   ],
    "chip": "Q_chip",
    "z_um": 14.0,
    "merged_surfaces": [
@@ -402329,12 +402352,6 @@
   },
   {
    "group": "etch_Q_chip_u2",
-   "key": [
-    "Q_chip",
-    14.0,
-    "unit",
-    2
-   ],
    "chip": "Q_chip",
    "z_um": 14.0,
    "merged_surfaces": [
@@ -406513,12 +406530,6 @@
   },
   {
    "group": "etch_Q_chip_u3",
-   "key": [
-    "Q_chip",
-    14.0,
-    "unit",
-    3
-   ],
    "chip": "Q_chip",
    "z_um": 14.0,
    "merged_surfaces": [
@@ -410697,12 +410708,6 @@
   },
   {
    "group": "etch_Q_chip_u4",
-   "key": [
-    "Q_chip",
-    14.0,
-    "unit",
-    4
-   ],
    "chip": "Q_chip",
    "z_um": 14.0,
    "merged_surfaces": [
@@ -414881,12 +414886,6 @@
   },
   {
    "group": "etch_Q_chip_u5",
-   "key": [
-    "Q_chip",
-    14.0,
-    "unit",
-    5
-   ],
    "chip": "Q_chip",
    "z_um": 14.0,
    "merged_surfaces": [
@@ -419065,12 +419064,6 @@
   },
   {
    "group": "etch_Q_chip_u6",
-   "key": [
-    "Q_chip",
-    14.0,
-    "unit",
-    6
-   ],
    "chip": "Q_chip",
    "z_um": 14.0,
    "merged_surfaces": [
@@ -423249,12 +423242,6 @@
   },
   {
    "group": "etch_Q_chip_u7",
-   "key": [
-    "Q_chip",
-    14.0,
-    "unit",
-    7
-   ],
    "chip": "Q_chip",
    "z_um": 14.0,
    "merged_surfaces": [
@@ -427433,12 +427420,6 @@
   },
   {
    "group": "etch_Q_chip_u8",
-   "key": [
-    "Q_chip",
-    14.0,
-    "unit",
-    8
-   ],
    "chip": "Q_chip",
    "z_um": 14.0,
    "merged_surfaces": [
@@ -431617,12 +431598,6 @@
   },
   {
    "group": "etch_Q_chip_u9",
-   "key": [
-    "Q_chip",
-    14.0,
-    "unit",
-    9
-   ],
    "chip": "Q_chip",
    "z_um": 14.0,
    "merged_surfaces": [

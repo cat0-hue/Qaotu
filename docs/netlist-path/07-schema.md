@@ -33,9 +33,10 @@
 | 字段 | 含义 |
 |:--|:--|
 | `name` | 组件名，如 `pf`、`u0_res` |
-| `kind` | `purcell_filter` / `meander_hanger` / `cbit` / `flip_unit` / `qubit_moat` |
+| `kind` | 内置：`purcell_filter` / `meander_hanger` / `cbit` / `flip_unit` / `qubit_moat`；其他声明值走多边形通用路径 |
 | `chip` | `C_chip` / `Q_chip` |
 | `layer` | `C` / `Q` |
+| `etch_group` | 负片合并组名；Q 层按单元 `etch_<chip>_u<N>`，其余 `etch_<chip>` |
 | `z_um` | 该芯片的 z |
 | `pos_x_um`、`pos_y_um` | 实例原点（全局） |
 | `orientation_deg` | 绕 z 的角度 |
@@ -188,13 +189,13 @@
 
 | 渲染函数 | 读的字段 |
 |:--|:--|
-| `construct_sheets` | `instances[].kind/chip/z/pos/orientation`、`sheets`（PF/谐振器）、`local_contours`（多边形）、`hygiene` |
+| `construct_sheets` | `instances[].kind/chip/z/pos/orientation/etch_group`、`sheets`（PF/谐振器）、`local_contours`（多边形）、`hygiene` |
 | `feature_fillet_targets` | 顶层 `features`（class/owner/chip/xy） |
 | `netlist_ports` | `ports[].formula`、`instances` 的 PF 参数、`chips[].z_um` |
 | `netlist_bridge_items` | `bridges.sizes/seeds/pitch_um`、`chips[].z_um` |
 | `unite_steps` | `splice.merge_groups` |
 | `_render_boxes` | `chips[].z_um/substrate_um/ground_plan_um` |
-| `_netlist_eigen_setup` | `instances` 里 `*_res` 的数量 |
+| `_netlist_eigen_setup` | `meta.n_units`（旧网表无此字段时回退 1） |
 
 > 兼容性：新增字段不会破坏旧读取；但改名/删字段会同时破坏导出合同、
 > 渲染合同和至少 3 个测试。改字段前先看 [03-contract.md](03-contract.md)。

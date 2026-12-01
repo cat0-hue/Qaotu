@@ -1,13 +1,10 @@
 # -*- coding: utf-8 -*-
-"""换比特结构门禁：u0_unit 换成上游 ``TransmonStar``，导出/渲染不改。
+"""换比特结构门禁：u0_unit 换成上游 ``TransmonStar``，改名 ``u0_star``。
 
 这条比 ``test_swap_components`` 更进一步：换的是**外来组件类**（上游
-qiskit_metal），不是 Qaotu 自己的类。装配改了（``build_transmon_swap``），
-导出端与渲染端应当仍然工作。
-
-已知缺口（本测试显式钉住）：导出端按 ``u{i}_unit`` / ``u{i}_cbit`` /
-``u{i}_moat`` 名字枚举，不同名的 ``u0_star`` 会被静默忽略。等 P3/P4 把枚举
-改成按组件声明后，把最后一条用例翻过来。
+qiskit_metal），且组件名不再符合 ``u{i}_unit``。装配层用
+``metadata["qaotu"]`` 声明它仍是 unit 0 的 flip_unit，导出端按声明收录。
+导出与渲染都不按名字分支。
 
 用法（仓库根目录）::
 
@@ -44,42 +41,46 @@ def test_transmon_swap_passes_render_contract():
     assert plan["bridges"]["mode"] == "seed_duplicate_along_line"
 
 
-def test_u0_unit_is_now_a_star_and_still_exported():
+def test_u0_star_is_exported_by_declaration():
     data = _data()
     inst = {i["name"]: i for i in data["instances"]}
     assert len(data["instances"]) == 41
-    assert "u0_unit" in inst
-    unit = inst["u0_unit"]
-    # 导出端按名字给 kind；几何来自 TransmonStar 的 qgeometry。
+    assert "u0_star" in inst and "u0_unit" not in inst
+    unit = inst["u0_star"]
+    # kind 来自装配声明；几何来自 TransmonStar 的 qgeometry。
     assert unit["kind"] == "flip_unit"
+    assert unit["etch_group"] == "etch_Q_chip_u0"
     rows = [c["row"] for c in unit["local_contours"]]
     assert rows == ["star", "star_etch"], rows
     assert unit["chip"] == "Q_chip"
 
 
-def test_unnamed_component_is_silently_dropped_for_now():
-    """现状缺口：不同名的同款组件不会进网表，也没有合同错误。"""
+def test_differently_named_component_is_not_dropped():
+    """改名不足以让组件消失：声明在，网表就在，合同仍通过。"""
     data = _data()
-    names = {i["name"] for i in data["instances"]}
-    assert "u0_star" not in names
+    inst = {i["name"]: i for i in data["instances"]}
+    assert "u0_star" in inst
+    assert "u0_unit" not in inst
+    assert any(c["row"] == "star_etch"
+               for c in inst["u0_star"]["local_contours"])
     assert NL.check_netlist_contract(data) == []
 
 
 def test_flip_unit_special_paths_under_star():
     data = _data()
-    unit = {i["name"]: i for i in data["instances"]}["u0_unit"]
+    unit = {i["name"]: i for i in data["instances"]}["u0_star"]
     assert unit["layer"] == "Q"
     assert unit["z_um"] == data["chips"]["Q_chip"]["z_um"]
 
     # replica：星形与 FlipUnit 不同构，u0 自成一桶被跳过，组里只剩 u1..u9。
     members = [m for g in (data.get("replica_groups") or [])
                for m in g["members"]]
-    assert "u0_unit" not in members
+    assert "u0_star" not in members
     assert members and all(m.endswith("_unit") for m in members)
 
-    # unite：q_layer 不入组，任何 pair 都不含 u0_unit。
+    # unite：q_layer 不入组，任何 pair 都不含 u0_star。
     flat = {x for pair in BH.unite_steps(data) for x in pair}
-    assert "u0_unit" not in flat
+    assert "u0_star" not in flat
     groups = [g for g in (data.get("splice") or {}).get("merge_groups") or []]
     assert "u0_unit" not in {m for g in groups for m in (g.get("order") or [])}
 
@@ -99,6 +100,33 @@ def test_transmon_swap_clearance_and_offline_render():
     assert summary["n_sheets"] > 0
     assert summary["fillet_targets"] == {"ground_C_chip": 82}
     assert summary["n_bridge_seeds"] == 57
+
+
+def test_new_kind_component_uses_generic_polygon_path():
+    """未内置的 kind：只要组件声明了 ``metadata['qaotu']``，导出/渲染都不改。"""
+    from Qaotu.src.designs.assemble import build_sample
+    from Qaotu.src.exporters import export_ir
+    from Qaotu.src.qlibrary.qubit_moat import QubitMoat
+
+    design = build_sample()
+    probe = QubitMoat(design, "probe", options=dict(
+        radius="20um", chip="Q_chip", pos_x="1.2mm", pos_y="0.6mm",
+        orientation="0"))
+    # 装配层的声明是唯一入口；kind 不在导出端的任何清单里。
+    probe.metadata["qaotu"] = {"kind": "probe_probe", "unit": 0}
+
+    data = export_ir.export_netlist(design, bridges=False)
+    inst = {i["name"]: i for i in data["instances"]}
+    assert "probe" in inst, sorted(inst)
+    assert inst["probe"]["kind"] == "probe_probe"
+    assert inst["probe"]["local_contours"]
+    assert inst["probe"]["etch_group"] == "etch_Q_chip_u0"
+    assert NL.check_netlist_contract(data) == []
+    assert BH.check_netlist(data) == []
+    summary = BH.render_netlist(data)
+    assert summary["live"] is False
+    assert summary["failures"] == []
+    assert summary["n_sheets"] > 0
 
 
 if __name__ == "__main__":

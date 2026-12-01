@@ -2582,7 +2582,7 @@ def construct_sheets(netlist: dict):
         name = inst["name"]
         frame = _inst_frame(inst)
         base = dict(inst=name, chip=inst.get("chip"), z_um=float(inst.get("z_um", 0.0)),
-                    frame=frame)
+                    frame=frame, etch_group=inst.get("etch_group"))
         if inst.get("sheets"):
             # 图元配方由导出端声明：逐张照抄 name/member/subtract/segments，
             # 其余（inst/chip/z_um/frame）取自实例。渲染端不再按 kind 构造。
@@ -2664,7 +2664,8 @@ def merged_etch_plan(netlist: dict, raw_etch: bool = False):
             rings = _attach_ring_arcs(rings, surf)
             name = gid if len(surfaces) == 1 else f"{gid}_{k}"
             group_sheets.append({"name": name, "member": None, "chip": chip,
-                                 "z_um": z, "rings": rings, "subtract": True})
+                                 "z_um": z, "rings": rings, "subtract": True,
+                                 "etch_group": gid})
         if not ok:
             continue
         sheets.extend(group_sheets)
@@ -2890,7 +2891,11 @@ def _draw_ground(hfss, chip: str, info: dict) -> str:
 
 
 def _draw_sheet_list(hfss, sheets, metals, etches, name_of, failures):
-    """在当前 CS 里画一组 sheet；返回 [(sheet, 对象名或 None)]，顺序不变。"""
+    """在当前 CS 里画一组 sheet；返回 [(sheet, 对象名或 None)]，顺序不变。
+
+    负片进 ``etches`` 时记 ``(对象名, etch_group)``：``--keep-etch`` 的
+    合并粒度来自网表声明，不再解析对象名。
+    """
     drawn = []
     for sh in sheets:
         made = _draw_local_sheet(hfss, sh)
@@ -2898,7 +2903,11 @@ def _draw_sheet_list(hfss, sheets, metals, etches, name_of, failures):
             failures.append(f"construct {sh['name']}")
             drawn.append((sh, None))
             continue
-        (etches if sh["subtract"] else metals).setdefault(sh["chip"], []).append(made)
+        if sh["subtract"]:
+            etches.setdefault(sh["chip"], []).append(
+                (made, sh.get("etch_group") or f"etch_{sh['chip']}"))
+        else:
+            metals.setdefault(sh["chip"], []).append(made)
         if sh.get("member"):
             name_of[sh["member"]] = made
         drawn.append((sh, made))
@@ -3095,8 +3104,12 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                         missing.setdefault(m, []).append(idx)
                     continue
                 # 复制件不进 name_of：FlipUnit 不属于任何 merge 组，倒角也只在地面上。
-                (etches if sh["subtract"] else metals).setdefault(
-                    sh["chip"], []).extend(copies)
+                if sh["subtract"]:
+                    group = sh.get("etch_group") or f"etch_{sh['chip']}"
+                    etches.setdefault(sh["chip"], []).extend(
+                        (c, group) for c in copies)
+                else:
+                    metals.setdefault(sh["chip"], []).extend(copies)
                 replicated += len(copies)
             for m, idxs in missing.items():
                 inst = insts.get(m)
@@ -3129,7 +3142,8 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                 if not made:
                     failures.append(f"construct {sh['name']}")
                     continue
-                etches.setdefault(sh["chip"], []).append(made)
+                etches.setdefault(sh["chip"], []).append(
+                    (made, sh.get("etch_group") or str(sh["name"])))
         _PART_CS = "Global"
         n_arc_sheets = sum(
             1 for s in list(sheets) + list(merged_sheets)
@@ -3171,7 +3185,7 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
             t = time.perf_counter()
             if etches.get(chip) and not cfg.get("keep_etch"):
                 try:
-                    hfss.modeler.delete(etches[chip])
+                    hfss.modeler.delete([n for n, _ in etches[chip]])
                 except Exception as exc:                    # noqa: BLE001
                     failures.append(f"delete etches {chip}: {type(exc).__name__}")
             elif etches.get(chip):
@@ -3333,14 +3347,15 @@ def _render_boxes(hfss, netlist, with_substrate, with_airbox, failures, cfg=None
             failures.append(f"airbox: {type(exc).__name__}: {exc}")
 
 
-def _merge_kept_etches(hfss, chip, names, failures) -> list:
-    """--keep-etch：负片按旧 JSON 的粒度合并——C 片一张 etch_C_chip，Q 片每单元一张
-    etch_Q_chip_{i}（u{i}_unit / u{i}_moat 的负片）。返回合并后的对象名。"""
+def _merge_kept_etches(hfss, chip, items, failures) -> list:
+    """--keep-etch：按网表声明的 ``etch_group`` 合并负片。
+
+    ``items`` 是 ``(对象名, etch_group)``；C 片一张、Q 片每单元一张的粒度
+    由导出端声明，渲染端不再解析对象名。返回合并后的对象名。
+    """
     groups = {}
-    for n in names:
-        m = re.search(r"_u(\d+)_", f"_{n}_")
-        key = f"etch_{chip}" if chip == "C_chip" or not m else f"etch_{chip}_{int(m.group(1))}"
-        groups.setdefault(key, []).append(n)
+    for name, group in items:
+        groups.setdefault(group or f"etch_{chip}", []).append(name)
     out = []
     for key, members in sorted(groups.items()):
         obj = members[0]
@@ -3366,8 +3381,7 @@ def _netlist_eigen_setup(hfss, netlist, cfg, failures) -> bool:
     """Eigenmode Setup1（与旧路径 --solve 同参）：最低 6.5 GHz、模式数=比特数、99 passes、
     ΔF 1%、仅收敛实频。只建 setup，不 analyze。"""
     setup_initial_mesh(hfss)
-    n_units = sum(1 for i in netlist.get("instances") or []
-                  if str(i.get("name", "")).endswith("_res")) or 1
+    n_units = int((netlist.get("meta") or {}).get("n_units") or 1)
     try:
         for s_ in [s_ for s_ in list(getattr(hfss, "setups", []) or [])
                    if getattr(s_, "name", "") == "Setup1"]:

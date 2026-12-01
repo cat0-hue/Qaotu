@@ -1,5 +1,24 @@
 # 变更说明
 
+## 2026-12-01 P5 导出端只读装配声明
+
+- 装配层给每个组件写 `metadata["qaotu"] = {kind, unit}`（`_declare`）。
+  `export_netlist` 按声明枚举与分派，删掉 `u{i}_res/cbit/unit/moat` 名字
+  枚举和 `_v1_compat_etch_data` 的正则分组；没有声明的组件不进网表。
+- 实例新增 `etch_group`。Q 层按单元写成 `etch_<chip>_u<N>`，其余按芯片
+  写成 `etch_<chip>`。`merge_etches` 与渲染端 `--keep-etch` 都读这个字段，
+  不再解析对象名；`merged_etches` 组里没人消费的 `key` 字段删除。
+- `build_transmon_swap` 只放改名后的 `u0_star`（上游 `TransmonStar`），
+  仍声明为 unit 0 的 flip_unit。原来“不同名被静默忽略”的用例改成断言导出。
+- 新增未内置 kind 的验收。声明 `{kind: probe_probe, unit: 0}` 的组件走多边形
+  通用路径，导出合同与渲染计划都通过。
+- 等价性：去掉 `etch_group` 和 `key` 后，u10/sample/swapped 的新旧网表逐字段
+  相等，`construct_sheets` 与 `--dry-run` 摘要不变；transmon_swap 只有
+  `u0_unit` 改名 `u0_star`。
+- 源码守卫 `test_source_guards` 禁止导出端出现 `u{i}_*` 名字和正则解析，
+  并要求 `_merge_kept_etches` 读 `etch_group`。
+- 重新导出三个交付网表，更新 `VARIABLES.md` 哈希。
+
 ## 2026-11-30 支节金属尖端倒角
 
 - 新增特征类 `stub_tip_metal`：缝隙末端与中心导体之间构成的 90° 直角，
