@@ -28,6 +28,7 @@ aedt-live-*/
 
 # GUI 本地状态与核对报告（panel_state.json 仍受版本控制）
 src/out/panel_build_state.json
+src/out/panel_pf_params.json
 src/out/panel_undo.json
 src/out/*_report.txt
 

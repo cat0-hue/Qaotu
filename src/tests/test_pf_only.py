@@ -19,6 +19,7 @@ import sys
 from pathlib import Path
 
 import Qaotu.src.tests.arch_hooks as _ah
+from Qaotu.src import spec
 from Qaotu.src.exporters import netlist as NL
 from Qaotu.src.tests.arch_hooks import run_as_script
 
@@ -133,6 +134,22 @@ def test_check_and_dry_run_cli():
                        env=env, capture_output=True, text=True, errors="replace")
     assert r.returncode == 0, r.stdout + r.stderr
     assert "离线" in r.stdout, r.stdout + r.stderr
+
+
+def test_pf_opts_override_reaches_instance_fields():
+    """pf_opts 覆盖后，网表里 PF 实例的 n_stubs / L_bus / w_stub 确实变了。"""
+    from Qaotu.src.exporters import export_ir
+
+    opts = dict(spec.PF_OPTS, n_stubs=2, L_bus="4000um", w_stub="25um")
+    data = export_ir.export_pf_only_netlist(pf_opts=opts)
+    inst = data["instances"][0]
+    assert inst["kind"] == "purcell_filter"
+    assert inst["n_stubs"] == 2
+    assert inst["L_bus_um"] == 4000.0
+    assert inst["w_stub_um"] == 25.0
+    assert data["derived"]["L_bus_um"] == 4000.0
+    assert NL.check_netlist_contract(data) == []
+    assert BH.check_netlist(data) == []
 
 
 def test_existing_three_deliverables_match_git_main():

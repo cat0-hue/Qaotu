@@ -295,24 +295,116 @@ def test_preflight_cmds_order_and_flags():
     assert "合同" in check_title and "计划" in dry_title
 
 
-def test_sample_export_cmd_uses_design_flag():
-    out = Path("scratch") / "sample_netlist.json"
-    cmd = P.sample_export_cmd("sample", out)
-    assert "export" in cmd
-    assert cmd[cmd.index("--design") + 1] == "sample"
-    assert cmd[cmd.index("--out") + 1] == str(out)
-    assert P.SAMPLE_FILES["transmon"] == "transmon_swap_netlist.json"
+def test_sample_export_cmd_keeps_cli_designs():
+    for design in ("sample", "swapped", "transmon", "pf_only"):
+        out = Path("scratch") / f"{design}_netlist.json"
+        cmd = P.sample_export_cmd(design, out)
+        assert "export" in cmd
+        assert cmd[cmd.index("--design") + 1] == design
+        assert cmd[cmd.index("--out") + 1] == str(out)
 
 
-def test_sample_dropdown_includes_pf_only():
-    """页①样片下拉含“只建 PF”，导出走 --design pf_only。"""
-    assert "只建 PF" in P.SAMPLE_DESIGNS.values()
-    assert P.SAMPLE_DESIGNS["pf_only"] == "只建 PF"
-    assert P.SAMPLE_FILES["pf_only"] == "pf_only_netlist.json"
+def test_model_dropdown_only_array_and_pf():
+    """页①模型下拉只剩 阵列 / PF；固定样片入口不再暴露。"""
+    assert set(P.SAMPLE_DESIGNS) == {"array", "pf"}
+    assert P.SAMPLE_DESIGNS["array"] == "阵列"
+    assert P.SAMPLE_DESIGNS["pf"] == "PF"
+    assert P.SAMPLE_FILES["pf"] == "pf_only_netlist.json"
+
+
+def test_pf_params_defaults_come_from_spec():
+    from Qaotu.src import spec
+
+    pf = P.default_pf_params()
+    assert pf["n_stubs"] in (2, 4)
+    for key in P.PF_LENGTH_KEYS:
+        assert pf[key].endswith("um"), (key, pf[key])
+        assert P.pf_param_errors({key: pf[key]}) == [], key
+    assert P._um_from(pf["L_bus"]) == P._um_from(spec.PF_OPTS["L_bus"])
+    assert P._um_from(pf["w_stub"]) == P._um_from(spec.PF_OPTS["w_stub"])
+
+
+def test_pf_param_validation_and_normalization():
+    errors = P.pf_param_errors({"n_stubs": 3, "w_stub": "-1um", "d": "abc"})
+    assert len(errors) == 3, errors
+    assert any("n_stubs" in e for e in errors)
+    assert any("w_stub" in e for e in errors)
+    assert any("d" in e for e in errors)
+    assert P.pf_param_errors({"n_stubs": 2, "L_bus": "4000um"}) == []
+
+    pf = P.normalize_pf_params({"n_stubs": 2, "L_bus": "4mm",
+                                "w_stub": "25um"})
+    assert pf["n_stubs"] == 2
+    assert pf["L_bus"] == "4000um"
+    assert pf["w_stub"] == "25um"
+
+    bad = P.normalize_pf_params({"n_stubs": 7, "L_bus": "-3um"})
+    assert bad["n_stubs"] in (2, 4)
+    assert P._um_from(bad["L_bus"]) > 0
+
+
+def test_model_and_pf_params_persist_in_state():
+    with tempfile.TemporaryDirectory() as td:
+        saved_file = P.STATE_FILE
+        P.STATE_FILE = Path(td) / "panel_state.json"
+        try:
+            st = P._normalize(dict(P.BUILTIN_STATE, model="pf",
+                                   pf_params={"n_stubs": 2,
+                                              "L_bus": "4000um",
+                                              "w_stub": "25um"}))
+            P.save_state(st)
+            loaded = P.load_state()
+        finally:
+            P.STATE_FILE = saved_file
+    assert loaded["model"] == "pf"
+    assert loaded["pf_params"]["n_stubs"] == 2
+    assert P._um_from(loaded["pf_params"]["L_bus"]) == 4000
+    assert P._um_from(loaded["pf_params"]["w_stub"]) == 25
+
+
+def test_export_cmd_carries_pf_override():
+    st = P._normalize(_state(n_stubs=2, l_bus="4000um"))
+    out = Path("scratch") / "u3_netlist.json"
+    pf_json = Path("scratch") / "panel_pf_params.json"
+    cmd = P.export_cmd(st, False, out, pf_json)
+    assert cmd[cmd.index("--pf-json") + 1] == str(pf_json)
+    assert cmd[cmd.index("--n") + 1] == "2"
+    assert cmd[cmd.index("--lbus") + 1] == "4000um"
+    assert cmd[cmd.index("--units") + 1] == "3"
+    assert "--pf-json" not in P.export_cmd(st, False, out)
+
+
+def test_pf_export_cmd_uses_pf_only_and_override():
     out = Path("scratch") / "pf_only_netlist.json"
-    cmd = P.sample_export_cmd("pf_only", out)
+    pf_json = Path("scratch") / "panel_pf_params.json"
+    cmd = P.pf_export_cmd(out, pf_json)
     assert cmd[cmd.index("--design") + 1] == "pf_only"
+    assert cmd[cmd.index("--pf-json") + 1] == str(pf_json)
     assert cmd[cmd.index("--out") + 1] == str(out)
+    assert "--pf-json" not in P.pf_export_cmd(out)
+
+
+def test_apply_pf_params_syncs_array_n_and_lbus():
+    st = P._normalize(_state(n_stubs=4, l_bus="30000um"))
+    pf = P.normalize_pf_params({"n_stubs": 2, "L_bus": "4000um",
+                                "w_stub": "25um"})
+    new = P.apply_pf_params_to_array(st, pf)
+    assert new["pf_n_stubs"] == 2
+    assert new["pf_l_bus"] == "4000um"
+    assert new["pf_params"]["w_stub"] == "25um"
+    cmd = P.export_cmd(new, False, Path("scratch") / "u3_netlist.json",
+                       Path("scratch") / "panel_pf_params.json")
+    assert cmd[cmd.index("--n") + 1] == "2"
+    assert cmd[cmd.index("--lbus") + 1] == "4000um"
+
+
+def test_write_pf_override_roundtrip_and_failure():
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "panel_pf_params.json"
+        assert P.write_pf_override({"n_stubs": 2}, path) == str(path)
+        assert json.loads(path.read_text(encoding="utf-8"))["n_stubs"] == 2
+        bad = Path(td) / "missing_dir" / "panel_pf_params.json"
+        assert P.write_pf_override({"n_stubs": 2}, bad) is None
 
 
 # ------------------------------------------------------------------ 导出一致性

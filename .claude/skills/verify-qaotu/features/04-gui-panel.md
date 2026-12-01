@@ -5,11 +5,18 @@
 
 ## 子功能
 
-- 第 ① 页（需完整仓库）——参数、逐单元表、由仿真 f 算 `ΔL`、采用新腔长，
-  以及导出 / 导出后建模 / 写回 `spec.py`。写 `spec.py` 会先渲染并 `exec` 校验，
-  再备份后覆盖，这是唯一直接改参数源的 GUI 路径。
-  - “设计样片”下拉：u10 / sample / swapped / transmon，点“导出样片”前确认一次，
-    导出标准文件名后自动切到第 ② 页并选中。
+- 第 ① 页（需完整仓库）——顶部“模型”下拉选 阵列 / PF，切换下方参数区；选择写进
+  `panel_state.json`，重启沿用。阵列区仍是参数、逐单元表、由仿真 f 算 `ΔL`、
+  采用新腔长，以及导出 / 导出后建模 / 写回 `spec.py`。写 `spec.py` 会先渲染并
+  `exec` 校验，再备份后覆盖，这是唯一直接改参数源的 GUI 路径。
+  - “导出当前模型”：阵列走 `export`（带 `--pf-json`），PF 走
+    `export --design pf_only --pf-json`，成功后自动切到第 ② 页并选中。
+  - PF 区：`L_bus`/`L_ext`/`n_stubs`/`L1..L4`/`stub_offset`/`w`/`gap_bus`/
+    `w_stub`/`gap_stub`/`d`/`R`，默认取 `spec.PF_OPTS`；长度/宽度/半径必须为正，
+    `n_stubs` 只能 2/4。“导出 PF 网表”写 `out/pf_only_netlist.json`；
+    “应用到阵列”把 `n_stubs`/`L_bus` 同步进阵列字段，其余进 `state["pf_params"]`。
+  - 固定样片（sample / swapped / transmon）不再暴露在界面，CLI 与测试保留
+    `--design` 入口。
   - 每单元参数列支持批量填：统一值、含两端的等差、从剪贴板/Excel 粘贴；
     粘贴支持换行/逗号/制表符、`u3:` 指定位、`#` 注释和 `mm`/`um` 后缀，
     预览里错误行标红且禁用“应用”。目标频率列不开放批量填。
@@ -75,7 +82,9 @@ set PYTHONUTF8=1
 .venv\Scripts\python.exe -m Qaotu.src.cli.run export --design sample --out out\scratch\sample_netlist.json
 ```
 
-`--design` 取 u10 / sample / swapped / transmon；默认 u10，与不带该旗标逐字节一致。
+`--design` 取 u10 / sample / swapped / transmon / pf_only；默认 u10，与不带该旗标
+逐字节一致。`--pf-json <path>` 读一个 PF 选项字典，合并顺序为
+`spec.PF_OPTS` → `--pf-json` → 显式 `--n`/`--lbus`/`--l-stub`。
 `test_gui_panel.py` 用 importlib 加载 `panel.py` 的模块层纯函数，不建 Tk、
 不连 AEDT、不写受跟踪网表。
 
@@ -105,8 +114,8 @@ python panel.py --selftest
   恢复部分键（`target_freqs` 不恢复）。删掉文件或点“恢复 spec 默认”才回到
   `spec.py` 的值；依赖默认值的验证不要假设它不存在。
 - 新增落盘文件都已被 `.gitignore` 覆盖：`src/out/panel_build_state.json`、
-  `src/out/panel_undo.json`、`src/out/*_report.txt`。`panel_state.json` 仍受
-  版本控制，不要在验证里改写它。
+  `src/out/panel_undo.json`、`src/out/panel_pf_params.json`、
+  `src/out/*_report.txt`。`panel_state.json` 仍受版本控制，不要在验证里改写它。
 - report 写在网表旁边（`<网表名>_report.txt`），导出核对与建模核对追加到同一份。
 - 面板的多数真实动作就是功能 02/03/05 里的 CLI 命令；第 ① 页的“写入 spec.py”
   是例外，它没有 CLI 等价物。

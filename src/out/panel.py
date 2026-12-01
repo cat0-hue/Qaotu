@@ -15,8 +15,10 @@
 
 四个页签
 --------
-① 参数与导出 —— 填每颗的仿真 f，按 k 算 ΔL 和新腔长；采用新腔长后导出 JSON
-                （可选弹出保存对话框，覆盖或新建文件）。
+① 参数与导出 —— 顶部选“阵列”或“PF”，切换对应参数区。
+                阵列：填每颗的仿真 f，按 k 算 ΔL 和新腔长；采用新腔长后导
+                出 JSON（可选弹出保存对话框，覆盖或新建文件）。
+                PF：整套 PF 参数，可导出 PF 网表或应用到阵列。
                 需要完整仓库（spec.py + Qiskit Metal）；只拷 out/ 时自动禁用。
 ② AEDT 建模  —— 选 JSON（可每次弹出文件选择），勾选项（默认就是正式建模那串
                 参数），看实时日志。
@@ -64,21 +66,42 @@ STATE_FILE = HERE / "panel_state.json"
 BUILD_STATE_FILE = HERE / "panel_build_state.json"
 UNDO_FILE = HERE / "panel_undo.json"
 
-# 页①的设计样片；transmon 的交付文件名沿用现有 transmon_swap_netlist.json。
+# 页①的模型：阵列 / PF 两个参数区。sample / swapped / transmon 只在 CLI
+# 和测试里保留，界面不再暴露。
 SAMPLE_DESIGNS = {
-    "u10": "10 比特",
-    "sample": "单腔小样",
-    "swapped": "换组件",
-    "transmon": "换比特结构",
-    "pf_only": "只建 PF",
+    "array": "阵列",
+    "pf": "PF",
 }
 SAMPLE_FILES = {
-    "u10": "u10_netlist.json",
-    "sample": "sample_netlist.json",
-    "swapped": "swapped_netlist.json",
-    "transmon": "transmon_swap_netlist.json",
-    "pf_only": "pf_only_netlist.json",
+    "array": "u10_netlist.json",
+    "pf": "pf_only_netlist.json",
 }
+# 页①阵列/PF 导出共用的临时 PF 覆盖文件（不进 git）。
+PF_OVERRIDE_FILE = HERE / "panel_pf_params.json"
+PF_EXPORT_FILE = HERE / "pf_only_netlist.json"
+
+# PF 选项：字段名与 spec.PF_OPTS / 网表实例字段一致。
+PF_FIELDS = (
+    ("L_bus", "总线 L_bus"), ("L_ext", "总线外延 L_ext"),
+    ("n_stubs", "支节数 n_stubs"), ("stub_offset", "下排偏移 stub_offset"),
+    ("L1", "支节 L1"), ("L2", "支节 L2"),
+    ("L3", "支节 L3"), ("L4", "支节 L4"),
+    ("w", "总线宽 w"), ("gap_bus", "总线间隙 gap_bus"),
+    ("w_stub", "支节宽 w_stub"), ("gap_stub", "支节间隙 gap_stub"),
+    ("d", "支节末端 d"), ("R", "支节末端半径 R"),
+)
+PF_LENGTH_KEYS = tuple(key for key, _ in PF_FIELDS if key != "n_stubs")
+
+# spec.py 读不到时的兜底值（与当前 spec.PF_OPTS 一致）。
+BUILTIN_PF_OPTS = dict(
+    n_stubs=4,
+    L1="11280um", L2="11280um", L3="11280um", L4="11280um",
+    L_bus="30000um", L_ext="2000um",
+    d="100um", R="50um",
+    w="10um", w_stub="20um",
+    gap_bus="5um", gap_stub="3um",
+    stub_offset="4000um",
+)
 
 
 def _find_repo(start: Path) -> Path:
@@ -100,6 +123,8 @@ BUILTIN_STATE = dict(
     pitch_mm=1.6 * 2 ** 0.5,
     pf_n_stubs=4,
     pf_l_bus="30000um",
+    model="array",
+    pf_params=dict(BUILTIN_PF_OPTS),
     res_lengths_mm=[4.247899, 4.221098, 4.194633, 4.168499, 4.142687,
                     4.117194, 4.092012, 4.067137, 4.042562, 4.018282],
     coupling_um=[200.0] * 10,
@@ -318,6 +343,79 @@ def _even_freqs(n: int) -> list[float]:
     return [round(lo + i * step, 6) for i in range(n)]
 
 
+def spec_pf_opts() -> dict:
+    """spec.PF_OPTS；没有 spec 时用内置兜底值。"""
+    spec = _load_spec_module()
+    opts = getattr(spec, "PF_OPTS", None) if spec is not None else None
+    return dict(opts or BUILTIN_PF_OPTS)
+
+
+def normalize_pf_params(raw, defaults=None) -> dict:
+    """PF 参数归一化：正尺寸统一成 ``<n>um``，n_stubs 只留 2/4。
+
+    坏值或缺失的键退回 ``defaults``（默认 spec.PF_OPTS）。
+    """
+    raw = raw if isinstance(raw, dict) else {}
+    fallback = dict(BUILTIN_PF_OPTS)
+    fallback.update(defaults if defaults is not None else spec_pf_opts())
+    out = {}
+    try:
+        n_stubs = int(float(raw.get("n_stubs", fallback.get("n_stubs", 4))))
+    except Exception:                                   # noqa: BLE001
+        n_stubs = 4
+    out["n_stubs"] = 4 if n_stubs == 4 else 2
+    for key in PF_LENGTH_KEYS:
+        try:
+            um = _um_from(raw.get(key, fallback.get(key)))
+        except Exception:                               # noqa: BLE001
+            um = None
+        if um is None or not math.isfinite(um) or um <= 0:
+            try:
+                um = _um_from(fallback.get(key, BUILTIN_PF_OPTS[key]))
+            except Exception:                           # noqa: BLE001
+                um = _um_from(BUILTIN_PF_OPTS[key])
+        out[key] = f"{um:g}um"
+    return out
+
+
+def default_pf_params() -> dict:
+    """PF 面板默认值：spec.PF_OPTS 归一化后的副本。"""
+    return normalize_pf_params({})
+
+
+def pf_param_errors(raw) -> list[str]:
+    """校验 PF 面板的输入；返回中文错误列表（空 = 通过）。"""
+    raw = raw if isinstance(raw, dict) else {}
+    errors = []
+    if "n_stubs" in raw:
+        try:
+            n_stubs = int(float(raw["n_stubs"]))
+        except Exception:                               # noqa: BLE001
+            n_stubs = None
+        if n_stubs not in (2, 4):
+            errors.append(f"n_stubs 只能是 2 或 4（当前 {raw['n_stubs']!r}）")
+    for key in PF_LENGTH_KEYS:
+        if key not in raw:
+            continue
+        try:
+            um = _um_from(raw[key])
+        except Exception:                               # noqa: BLE001
+            um = None
+        if um is None or not math.isfinite(um) or um <= 0:
+            errors.append(f"{key} 必须是正的尺寸（如 4000um）")
+    return errors
+
+
+def apply_pf_params_to_array(st: dict, pf_params: dict) -> dict:
+    """把 PF 面板的 n_stubs / L_bus 同步到阵列页，其余参数进 pf_params。"""
+    pf = normalize_pf_params(pf_params)
+    new = dict(st)
+    new["pf_params"] = pf
+    new["pf_n_stubs"] = int(pf["n_stubs"])
+    new["pf_l_bus"] = pf["L_bus"]
+    return new
+
+
 def _state_from_spec() -> dict:
     spec = _load_spec_module()
     if spec is None:
@@ -329,6 +427,8 @@ def _state_from_spec() -> dict:
         pitch_mm=_mm_from(spec.PITCH),
         pf_n_stubs=int(spec.PF_N_STUBS),
         pf_l_bus=str(spec.PF_L_BUS),
+        model="array",
+        pf_params=spec_pf_opts(),
         res_lengths_mm=[_mm_from(v) for v in spec.RES_LENGTHS],
         coupling_um=[_um_from(v) for v in spec.COUPLING_LENGTHS],
         bridges=bool(spec.BRIDGES),
@@ -371,6 +471,8 @@ def _normalize(st: dict) -> dict:
     st["anchor_gap"] = str(st.get("anchor_gap", "") or "").strip()
     st["ask_export_path"] = bool(st.get("ask_export_path", True))
     st["ask_build_json"] = bool(st.get("ask_build_json", True))
+    st["model"] = "pf" if st.get("model") == "pf" else "array"
+    st["pf_params"] = normalize_pf_params(st.get("pf_params"))
 
     base = BUILTIN_STATE
     lengths = st.get("res_lengths_mm") or base["res_lengths_mm"]
@@ -407,6 +509,7 @@ def load_state() -> dict:
                      or STATE_FILE.stat().st_mtime > SPEC_PATH.stat().st_mtime)
             if newer and isinstance(saved, dict):
                 for key in ("units", "pitch_mm", "pf_n_stubs", "pf_l_bus",
+                            "model", "pf_params",
                             "res_lengths_mm", "coupling_um", "bridges",
                             "bridge_mode", "anchor_on", "anchor_unit",
                             "anchor_gap", "ask_export_path",
@@ -438,7 +541,8 @@ def export_name(st: dict, bridges: bool) -> Path:
     return HERE / f"u{st['units']}_netlist.json"
 
 
-def export_cmd(st: dict, bridges: bool, out_path: Path) -> list[str]:
+def export_cmd(st: dict, bridges: bool, out_path: Path,
+               pf_json: Path | str | None = None) -> list[str]:
     lengths = ",".join(f"{v:.6f}mm" for v in st["res_lengths_mm"])
     coupling = ",".join(f"{v:g}um" for v in st["coupling_um"])
     cmd = [
@@ -452,6 +556,8 @@ def export_cmd(st: dict, bridges: bool, out_path: Path) -> list[str]:
         "--bridge-mode", st.get("bridge_mode", "exact"),
         "--out", str(out_path),
     ]
+    if pf_json:
+        cmd += ["--pf-json", str(pf_json)]
     if st.get("anchor_on") and st.get("anchor_gap"):
         cmd += ["--anchor-unit", str(int(st.get("anchor_unit", 0))),
                 "--anchor-gap", str(st["anchor_gap"])]
@@ -463,9 +569,30 @@ def export_cmd(st: dict, bridges: bool, out_path: Path) -> list[str]:
 
 
 def sample_export_cmd(design: str, out_path: Path) -> list[str]:
-    """页①“导出样片”：固定样片走 CLI 的 --design，不读页面表格。"""
+    """固定样片走 CLI 的 --design（界面已不暴露，保留给测试和调试）。"""
     return [_python(), "-m", "Qaotu.src.cli.run", "export",
             "--design", design, "--out", str(out_path)]
+
+
+def pf_export_cmd(out_path: Path, pf_json: Path | str | None = None) -> list[str]:
+    """页①“导出 PF 网表”：只建 PF 的样片 + 当前 PF 参数覆盖。"""
+    cmd = [_python(), "-m", "Qaotu.src.cli.run", "export",
+           "--design", "pf_only", "--out", str(out_path)]
+    if pf_json:
+        cmd += ["--pf-json", str(pf_json)]
+    return cmd
+
+
+def write_pf_override(pf_params: dict,
+                      path: Path = PF_OVERRIDE_FILE) -> str | None:
+    """把 PF 参数写成导出端读的 JSON；失败返回 None，调用方降级。"""
+    try:
+        path.write_text(json.dumps(pf_params, ensure_ascii=False, indent=2),
+                        encoding="utf-8")
+        return str(path)
+    except Exception as exc:                            # noqa: BLE001
+        print(f"[panel] 写 PF 覆盖文件失败：{path}：{exc}")
+        return None
 
 
 def build_cmd(opts: dict) -> list[str]:
@@ -1618,20 +1745,26 @@ class PanelApp:
         self.consistency_label = ttk.Label(outer, text="", style="Hint.TLabel")
         self.consistency_label.pack(anchor="w", pady=(0, 6))
 
-        sample = ttk.LabelFrame(outer, text="设计样片", padding=6)
-        sample.pack(fill="x", pady=(0, 8))
-        ttk.Label(sample, text="样片").pack(side="left")
-        self.v_sample_design = tk.StringVar(value=SAMPLE_DESIGNS["u10"])
-        self.cmb_sample = ttk.Combobox(
-            sample, textvariable=self.v_sample_design, state="readonly",
-            width=14, values=list(SAMPLE_DESIGNS.values()))
-        self.cmb_sample.pack(side="left", padx=(4, 10))
-        ttk.Button(sample, text="导出样片",
-                   command=self.do_export_sample).pack(side="left")
-        ttk.Label(sample, text="导出标准文件名，自动切到 ② 页并选中",
+        model = ttk.LabelFrame(outer, text="模型", padding=6)
+        model.pack(fill="x", pady=(0, 8))
+        ttk.Label(model, text="模型").pack(side="left")
+        self.v_model = tk.StringVar(
+            value=SAMPLE_DESIGNS.get(self.state.get("model", "array"),
+                                     SAMPLE_DESIGNS["array"]))
+        self.cmb_model = ttk.Combobox(
+            model, textvariable=self.v_model, state="readonly",
+            width=10, values=list(SAMPLE_DESIGNS.values()))
+        self.cmb_model.pack(side="left", padx=(4, 10))
+        self.cmb_model.bind("<<ComboboxSelected>>", self._on_model_changed)
+        ttk.Button(model, text="导出当前模型",
+                   command=self.do_export_model).pack(side="left")
+        ttk.Label(model, text="阵列 / PF 切换下方参数区；选择会保存，下次启动沿用",
                   style="Hint.TLabel").pack(side="left", padx=(10, 0))
 
-        top = ttk.LabelFrame(outer, text="阵列", padding=8)
+        self.array_area = ttk.Frame(outer)
+        self.array_area.pack(fill="both", expand=True)
+
+        top = ttk.LabelFrame(self.array_area, text="阵列", padding=8)
         top.pack(fill="x")
 
         self.v_units = tk.StringVar(value=str(self.state["units"]))
@@ -1704,7 +1837,8 @@ class PanelApp:
             row=3, column=2, columnspan=5, sticky="w", pady=(6, 0))
         self._sync_anchor_widgets()
 
-        table = ttk.LabelFrame(outer, text="每单元参数（可直接改）", padding=8)
+        table = ttk.LabelFrame(self.array_area, text="每单元参数（可直接改）",
+                               padding=8)
         table.pack(fill="both", expand=True, pady=8)
 
         fillbar = ttk.Frame(table)
@@ -1737,11 +1871,12 @@ class PanelApp:
 
         self._rebuild_rows()
 
-        self.param_status = ttk.Label(outer, text="", style="Hint.TLabel")
+        self.param_status = ttk.Label(self.array_area, text="",
+                                      style="Hint.TLabel")
         self.param_status.pack(anchor="w")
         self._update_param_status()
 
-        buttons = ttk.Frame(outer)
+        buttons = ttk.Frame(self.array_area)
         buttons.pack(fill="x", pady=(6, 0))
         ttk.Button(buttons, text="恢复 spec 默认",
                    command=self.reset_params).pack(side="left", padx=2)
@@ -1761,6 +1896,138 @@ class PanelApp:
                      values=("无桥", "带桥"), state="readonly", width=6).pack(
             side="right", padx=(8, 2))
         ttk.Label(buttons, text="空气桥").pack(side="right", padx=(8, 2))
+
+        self.pf_area = ttk.LabelFrame(outer, text="PF", padding=8)
+        self._build_pf_area(self.pf_area)
+        self._show_model(self.state.get("model", "array"))
+
+    def _build_pf_area(self, area):
+        params = self.state.get("pf_params") or default_pf_params()
+        self.v_pf = {}
+        for i, (key, text) in enumerate(PF_FIELDS):
+            row, col = divmod(i, 2)
+            ttk.Label(area, text=text).grid(row=row, column=col * 2,
+                                            sticky="w", pady=2)
+            if key == "n_stubs":
+                var = tk.StringVar(value=str(params.get("n_stubs", 4)))
+                widget = ttk.Combobox(area, textvariable=var, values=("2", "4"),
+                                      state="readonly", width=12)
+            else:
+                var = tk.StringVar(value=str(params.get(key, "")))
+                widget = ttk.Entry(area, textvariable=var, width=16)
+            widget.grid(row=row, column=col * 2 + 1, sticky="w",
+                        padx=(4, 24), pady=2)
+            self.v_pf[key] = var
+
+        hint_row = (len(PF_FIELDS) + 1) // 2
+        ttk.Label(area,
+                  text=("尺寸可写 4000um / 4mm；长度/宽度/半径必须为正，"
+                        "n_stubs 只能 2 或 4。导出写到 out/pf_only_netlist.json。"),
+                  style="Hint.TLabel").grid(row=hint_row, column=0,
+                                            columnspan=4, sticky="w",
+                                            pady=(6, 4))
+
+        bar = ttk.Frame(area)
+        bar.grid(row=hint_row + 1, column=0, columnspan=4, sticky="w")
+        ttk.Button(bar, text="恢复 spec 默认",
+                   command=self.reset_pf_params).pack(side="left", padx=2)
+        ttk.Button(bar, text="导出 PF 网表",
+                   command=self.do_export_pf).pack(side="left", padx=2)
+        ttk.Button(bar, text="应用到阵列",
+                   command=self.apply_pf_to_array).pack(side="left", padx=2)
+
+        self.pf_status = ttk.Label(area, text="", style="Hint.TLabel")
+        self.pf_status.grid(row=hint_row + 2, column=0, columnspan=4,
+                            sticky="w")
+
+    def _current_model(self) -> str:
+        var = getattr(self, "v_model", None)
+        if var is None:
+            return self.state.get("model", "array")
+        return next((k for k, v in SAMPLE_DESIGNS.items()
+                     if v == var.get()), "array")
+
+    def _show_model(self, key: str):
+        if key == "pf":
+            self.array_area.pack_forget()
+            self.pf_area.pack(fill="both", expand=True)
+        else:
+            self.pf_area.pack_forget()
+            self.array_area.pack(fill="both", expand=True)
+
+    def _on_model_changed(self, _event=None):
+        self._collect_params(tolerant=True)
+        self._collect_pf_params(tolerant=True)
+        key = self._current_model()
+        self.state["model"] = key
+        self._show_model(key)
+        save_state(self.state)
+        self._refresh_cmd_preview()
+        self.status(f"当前模型：{SAMPLE_DESIGNS[key]}。")
+
+    def _collect_pf_params(self, tolerant=False) -> bool:
+        """把 PF 面板的值收回 state；tolerant=True 时坏值保留旧值。"""
+        if not getattr(self, "v_pf", None):
+            return True
+        raw = {key: var.get().strip() for key, var in self.v_pf.items()}
+        errors = pf_param_errors(raw)
+        if errors and not tolerant:
+            messagebox.showwarning("PF 参数有误", "\n".join(errors))
+            return False
+        merged = dict(self.state.get("pf_params") or {})
+        for key, value in raw.items():
+            if not pf_param_errors({key: value}):
+                merged[key] = value
+        self.state["pf_params"] = normalize_pf_params(merged)
+        return not errors
+
+    def _sync_pf_vars(self):
+        params = self.state.get("pf_params") or default_pf_params()
+        for key, var in getattr(self, "v_pf", {}).items():
+            var.set(str(params.get(key, "")))
+
+    def reset_pf_params(self):
+        self.state["pf_params"] = default_pf_params()
+        self._sync_pf_vars()
+        save_state(self.state)
+        self.status("PF 参数已恢复 spec 默认值。")
+
+    def apply_pf_to_array(self):
+        if not self._collect_pf_params():
+            return
+        self.state = apply_pf_params_to_array(
+            self.state, self.state["pf_params"])
+        self.v_nstubs.set(str(self.state["pf_n_stubs"]))
+        self.v_lbus.set(str(self.state["pf_l_bus"]))
+        self._collect_params(tolerant=True)
+        save_state(self.state)
+        self._refresh_cmd_preview()
+        self.status(f"PF 参数已应用到阵列：n_stubs={self.state['pf_n_stubs']}，"
+                    f"L_bus={self.state['pf_l_bus']}。")
+
+    def do_export_model(self):
+        if self._current_model() == "pf":
+            self.do_export_pf()
+        else:
+            self.do_export_choice()
+
+    def do_export_pf(self):
+        """页① PF：按当前参数导出 out/pf_only_netlist.json。"""
+        if not LOCAL:
+            return
+        if self.proc is not None:
+            messagebox.showwarning(
+                "正在运行", "当前还有任务没结束，等它完成再导出 PF 网表。")
+            return
+        if not self._collect_pf_params():
+            return
+        save_state(self.state)
+        pf_json = write_pf_override(self.state["pf_params"])
+        if pf_json is None:
+            self.log("[PF] 覆盖文件写入失败：本次导出使用 spec 默认 PF 参数。",
+                     "bad")
+        self._pending_select_json = PF_EXPORT_FILE
+        self.run(pf_export_cmd(PF_EXPORT_FILE, pf_json), "导出 PF 网表")
 
     def _on_wheel(self, event):
         if getattr(event, "num", None) == 4:
@@ -2337,6 +2604,7 @@ class PanelApp:
         return export_name(self.state, bridges)
 
     def do_export(self, bridges: bool):
+        self._collect_pf_params(tolerant=True)
         if not self._adopt_new_lengths():
             return
         save_state(self.state)
@@ -2347,22 +2615,12 @@ class PanelApp:
         self._last_export_bridges = bridges
         self._last_export_state = json.loads(json.dumps(self.state))
         self.v_json.set(str(out))
-        cmd = export_cmd(self.state, bridges, out)
+        pf_json = write_pf_override(self.state.get("pf_params") or {})
+        if pf_json is None:
+            self.log("[PF] 覆盖文件写入失败：本次阵列导出使用 spec 默认 PF 参数。",
+                     "bad")
+        cmd = export_cmd(self.state, bridges, out, pf_json)
         self.run(cmd, f"导出 {'带桥' if bridges else '无桥'} JSON")
-
-    def do_export_sample(self):
-        """页①设计样片：导出固定网表文件名，成功后切到②页选中。"""
-        label = self.v_sample_design.get()
-        key = next((k for k, v in SAMPLE_DESIGNS.items() if v == label), "u10")
-        out = HERE / SAMPLE_FILES[key]
-        exists = out.is_file()
-        question = (f"将导出「{label}」到\n{out}\n"
-                    + ("同名文件已存在，会被覆盖。\n" if exists else "")
-                    + "\n继续吗？")
-        if not messagebox.askyesno("导出样片", question):
-            return
-        self._pending_select_json = out
-        self.run(sample_export_cmd(key, out), f"导出样片：{label}")
 
     def do_export_and_build(self):
         """改完参数一步到位：导出 JSON → 直接进 AEDT 建模。"""
@@ -2370,6 +2628,7 @@ class PanelApp:
             messagebox.showwarning("正在运行",
                                    "当前还有任务没结束，等它完成再点“导出并建模”。")
             return
+        self._collect_pf_params(tolerant=True)
         if not self._adopt_new_lengths():
             return
         save_state(self.state)
@@ -2381,12 +2640,16 @@ class PanelApp:
         self._last_export_bridges = bridges
         self._last_export_state = json.loads(json.dumps(self.state))
         self.v_json.set(str(out))
+        pf_json = write_pf_override(self.state.get("pf_params") or {})
+        if pf_json is None:
+            self.log("[PF] 覆盖文件写入失败：本次阵列导出使用 spec 默认 PF 参数。",
+                     "bad")
         opts = self._build_opts()
         opts["json"] = str(out)
         opts["bridges"] = bridges
         self._build_vars["bridges"].set(bridges)
         self._pending = [
-            (export_cmd(self.state, bridges, out),
+            (export_cmd(self.state, bridges, out, pf_json),
              f"导出 {'带桥' if bridges else '无桥'} JSON"),
             (build_cmd(opts), "AEDT 建模"),
         ]
@@ -3711,7 +3974,7 @@ class PanelApp:
                 if self._pending:
                     self.root.after(120, self._start_next)
             else:
-                if self._last_title.startswith("导出样片"):
+                if self._last_title.startswith("导出"):
                     self._pending_select_json = None
                 if self._pending:
                     self.log("[链] 上一步失败，后续步骤已取消。", "bad")
@@ -3736,7 +3999,7 @@ class PanelApp:
             self._refresh_json_list()
         if title.startswith("扫参"):
             self._update_sweep_summary()
-        if title.startswith("导出样片"):
+        if title.startswith("导出") and self._pending_select_json is not None:
             self._select_pending_export()
         elif title.startswith("导出"):
             self._verify_export_block()
@@ -3764,8 +4027,13 @@ class PanelApp:
         except Exception:                               # noqa: BLE001
             pass
         if tab == 0 and LOCAL:
-            out = export_name(self.state, False)
-            self.cmd_var.set(self._quote_cmd(export_cmd(self.state, False, out)))
+            if self._current_model() == "pf":
+                self.cmd_var.set(self._quote_cmd(
+                    pf_export_cmd(PF_EXPORT_FILE, PF_OVERRIDE_FILE)))
+            else:
+                out = export_name(self.state, False)
+                self.cmd_var.set(self._quote_cmd(
+                    export_cmd(self.state, False, out, PF_OVERRIDE_FILE)))
         elif tab == 1:
             path = self._json_path()
             opts = self._build_opts()
@@ -3806,12 +4074,17 @@ class PanelApp:
 
     def status(self, text: str):
         bad = any(word in text for word in ("失败", "错误", "取消"))
-        self.log(text, "bad" if bad else "ok")
+        tag = "bad" if bad else "ok"
+        self.log(text, tag)
         if LOCAL:
-            try:
-                self.param_status.configure(text=text)
-            except Exception:                           # noqa: BLE001
-                pass
+            for label in (getattr(self, "param_status", None),
+                          getattr(self, "pf_status", None)):
+                if label is None:
+                    continue
+                try:
+                    label.configure(text=text)
+                except Exception:                       # noqa: BLE001
+                    pass
 
     def stop(self):
         self._pending = []
@@ -3980,6 +4253,49 @@ def selftest() -> int:
     assert cmd[cmd.index("--anchor-gap") + 1] == "4000um"
     assert cmd[cmd.index("--lengths") + 1] == "4.200000mm,4.100000mm,4.000000mm"
     assert "--no-anchor" in export_cmd(dict(st, anchor_on=False), False, out)
+
+    # 页①模型：阵列 / PF 两区，PF 参数归一化、校验、持久化与命令拼装。
+    assert set(SAMPLE_DESIGNS) == {"array", "pf"}, SAMPLE_DESIGNS
+    pf_defaults = default_pf_params()
+    assert pf_defaults["n_stubs"] in (2, 4), pf_defaults
+    assert all(pf_defaults[k].endswith("um") for k in PF_LENGTH_KEYS)
+    assert pf_param_errors(pf_defaults) == []
+    assert len(pf_param_errors({"n_stubs": 3, "w_stub": "-1um",
+                                "d": "abc"})) == 3
+    pf_override = normalize_pf_params({"n_stubs": 2, "L_bus": "4mm",
+                                       "w_stub": "25um"})
+    assert pf_override["n_stubs"] == 2
+    assert pf_override["L_bus"] == "4000um"
+    assert pf_override["w_stub"] == "25um"
+    st_pf = apply_pf_params_to_array(st, pf_override)
+    assert st_pf["pf_n_stubs"] == 2 and st_pf["pf_l_bus"] == "4000um"
+    pf_cmd = export_cmd(st_pf, False, out, PF_OVERRIDE_FILE)
+    assert pf_cmd[pf_cmd.index("--pf-json") + 1] == str(PF_OVERRIDE_FILE)
+    assert pf_cmd[pf_cmd.index("--n") + 1] == "2"
+    assert pf_cmd[pf_cmd.index("--lbus") + 1] == "4000um"
+    assert "--pf-json" not in export_cmd(st, False, out)
+    only_cmd = pf_export_cmd(PF_EXPORT_FILE, PF_OVERRIDE_FILE)
+    assert only_cmd[only_cmd.index("--design") + 1] == "pf_only"
+    assert only_cmd[only_cmd.index("--pf-json") + 1] == str(PF_OVERRIDE_FILE)
+    with tempfile.TemporaryDirectory() as td:
+        override_path = Path(td) / "panel_pf_params.json"
+        assert write_pf_override(pf_override, override_path) == str(override_path)
+        assert json.loads(override_path.read_text(
+            encoding="utf-8"))["n_stubs"] == 2
+        assert write_pf_override(pf_override,
+                                 Path(td) / "no_dir" / "x.json") is None
+        old_state_file = globals()["STATE_FILE"]
+        globals()["STATE_FILE"] = Path(td) / "panel_state.json"
+        try:
+            save_state(_normalize(dict(st, model="pf",
+                                       pf_params=pf_override)))
+            loaded = load_state()
+        finally:
+            globals()["STATE_FILE"] = old_state_file
+        assert loaded["model"] == "pf", loaded.get("model")
+        assert loaded["pf_params"]["n_stubs"] == 2, loaded["pf_params"]
+        assert loaded["pf_params"]["L_bus"] == "4000um"
+        assert loaded["pf_params"]["w_stub"] == "25um"
 
     bopts = dict(DEFAULT_BUILD, json=str(out))
     bcmd = build_cmd(bopts)

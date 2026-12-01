@@ -26,7 +26,8 @@ from ..toolbox_python.console import safe_console
 HERE = Path(__file__).resolve().parent
 OUT = HERE.parent / "out"
 
-# 页①“导出样片”：固定样片走各自 hook；u10 仍是原来的 spec 默认导出。
+# 固定样片走各自 hook；u10 仍是原来的 spec 默认导出。GUI 页①只暴露
+# 阵列 / PF，sample / swapped / transmon 保留给测试和调试。
 SAMPLE_DESIGN_FILES = {
     "sample": "sample_netlist.json",
     "swapped": "swapped_netlist.json",
@@ -105,6 +106,13 @@ def cmd_assemble(args) -> int:
 def cmd_export(args) -> int:
     from ..exporters import export_ir
     design = getattr(args, "design", "u10")
+    overrides = {}
+    if getattr(args, "pf_json", None):
+        try:
+            overrides = export_ir.load_pf_json(args.pf_json)
+        except ValueError as exc:
+            print(f"[参数] {exc}")
+            return 2
     if design != "u10":
         hooks = {
             "sample": export_ir.export_sample_netlist,
@@ -112,7 +120,11 @@ def cmd_export(args) -> int:
             "transmon": export_ir.export_transmon_swap_netlist,
             "pf_only": export_ir.export_pf_only_netlist,
         }
-        data = hooks[design](bridge_mode=args.bridge_mode)
+        kwargs = dict(bridge_mode=args.bridge_mode)
+        if design == "pf_only":
+            kwargs["pf_opts"] = export_ir.merge_pf_opts(
+                overrides, n=args.n, lbus=args.lbus, l_stub=args.l_stub)
+        data = hooks[design](**kwargs)
         out = (Path(args.out) if args.out
                else export_ir.HANDOFF_DIR / SAMPLE_DESIGN_FILES[design])
         export_ir._write_json(data, out)
@@ -123,9 +135,12 @@ def cmd_export(args) -> int:
         return 0
 
     argv = ["--units", str(args.units), "--pitch", args.pitch,
-            "--n", str(args.n), "--lbus", args.lbus,
-            "--l-stub", args.l_stub,
             "--bridge-mode", getattr(args, "bridge_mode", "exact")]
+    for flag, value in (("--n", args.n), ("--lbus", args.lbus),
+                        ("--l-stub", args.l_stub),
+                        ("--pf-json", getattr(args, "pf_json", None))):
+        if value is not None:
+            argv += [flag, str(value)]
     if args.out:
         argv += ["--out", args.out]
     if args.freq is not None:
@@ -211,12 +226,19 @@ def main(argv=None) -> int:
     p3 = sub.add_parser("export", help="③ 导出 JSON")
     p3.add_argument("--design", choices=("u10", "sample", "swapped",
                                          "transmon", "pf_only"), default="u10",
-                    help="u10=按 spec 默认；其余导出固定样片，忽略 --units 等")
+                    help="u10=按 spec 默认；其余导出固定样片，忽略 --units 等"
+                         "（GUI 只暴露阵列/PF，CLI 保留 sample/swapped/transmon）")
     p3.add_argument("--units", type=int, default=spec.UNITS)
     p3.add_argument("--pitch", default=spec.PITCH)
-    p3.add_argument("--n", type=int, default=spec.PF_OPTS["n_stubs"])
-    p3.add_argument("--lbus", default=spec.PF_OPTS["L_bus"])
-    p3.add_argument("--l-stub", default=spec.PF_OPTS["L1"])
+    p3.add_argument("--n", type=int, default=None,
+                    help="PF 支节数 2/4；缺省取 spec.PF_OPTS 或 --pf-json")
+    p3.add_argument("--lbus", default=None,
+                    help="PF 总线 L_bus；缺省取 spec.PF_OPTS 或 --pf-json")
+    p3.add_argument("--l-stub", default=None,
+                    help="四根支节统一长度；显式给出时覆盖 --pf-json")
+    p3.add_argument("--pf-json", default=None,
+                    help="PF 选项覆盖 JSON（键如 n_stubs/L_bus/w_stub），"
+                         "合并顺序：spec → --pf-json → 显式 --n/--lbus/--l-stub")
     p3.add_argument("--freq", type=float, default=None)
     p3.add_argument("--freqs", default=None)
     p3.add_argument("--coupling-lengths", default=None)

@@ -101,6 +101,34 @@ def _write_json(data: dict, path) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
+def load_pf_json(path) -> dict:
+    """读 ``--pf-json``：一个 PF 选项字典；读不了或不是对象时抛 ValueError。"""
+    path = Path(path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:                            # noqa: BLE001
+        raise ValueError(f"读取 --pf-json 失败：{path}：{exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"--pf-json 必须是 JSON 对象：{path}")
+    return data
+
+
+def merge_pf_opts(overrides: dict | None = None, *, n=None, lbus=None,
+                  l_stub=None) -> dict:
+    """PF 参数合并：``spec.PF_OPTS`` 为底 → ``overrides`` → 显式命令行参数。"""
+    opts = dict(spec.PF_OPTS)
+    if overrides:
+        opts.update(overrides)
+    if n is not None:
+        opts["n_stubs"] = n
+    if lbus is not None:
+        opts["L_bus"] = lbus
+    if l_stub is not None:
+        for key in ("L1", "L2", "L3", "L4"):
+            opts[key] = l_stub
+    return opts
+
+
 def export_u10_netlist(design=None, *, write: bool = False, **kwargs) -> dict:
     """10 比特复刻：assemble.build_u10() → 同一份 export_netlist。
 
@@ -143,15 +171,18 @@ def export_transmon_swap_netlist(design=None, *, write: bool = False,
 
 
 def export_pf_only_netlist(design=None, *, write: bool = False,
+                           pf_opts: dict | None = None,
                            **kwargs) -> dict:
     """只建 PF：assemble.build_pf_only() → 同一份 export_netlist。
 
     设计里只有一个 PurcellFilter 实例、芯片只留 C_chip，没有任何 unit。
-    默认不写盘，``write=True`` 时写 ``out/pf_only_netlist.json``。
+    ``pf_opts`` 是 PF 选项覆盖（``spec.PF_OPTS`` 为底合并）；默认不写盘，
+    ``write=True`` 时写 ``out/pf_only_netlist.json``。
     """
     from ..designs.assemble import build_pf_only
-    data = export_netlist(design if design is not None
-                          else build_pf_only(), **kwargs)
+    if design is None:
+        design = build_pf_only(pf_opts=pf_opts)
+    data = export_netlist(design, **kwargs)
     if write:
         _write_json(data, HANDOFF_DIR / "pf_only_netlist.json")
     return data
@@ -167,12 +198,14 @@ def main(argv=None) -> int:
     """导出 Qaotu 网表。旧路径的绝对坐标 JSON 已退役。"""
     safe_console()
     ap = argparse.ArgumentParser(description="导出 Qaotu 网表")
-    ap.add_argument("--n", type=int, default=spec.PF_OPTS["n_stubs"], help="支节根数 2/4")
+    ap.add_argument("--n", type=int, default=None, help="支节根数 2/4")
     ap.add_argument("--units", type=int, default=spec.UNITS, help="比特数（Q 盘圆心个数）")
     ap.add_argument("--pitch", default=spec.PITCH, help="相邻 Q 盘圆心距离")
-    ap.add_argument("--lbus", default=spec.PF_OPTS["L_bus"],
+    ap.add_argument("--lbus", default=None,
                     help="PF 上排支节接点之间的总线长度（显式值）")
-    ap.add_argument("--l-stub", default=spec.PF_OPTS["L1"])
+    ap.add_argument("--l-stub", default=None)
+    ap.add_argument("--pf-json", default=None,
+                    help="PF 选项覆盖 JSON；键如 n_stubs / L_bus / w_stub")
     ap.add_argument("--lengths", default=None,
                     help="每单元腔长，逗号分隔；缺省用 spec.RES_LENGTHS")
     ap.add_argument("--freq", type=float, default=None,
@@ -234,10 +267,15 @@ def main(argv=None) -> int:
         _anchor_kw = dict(anchor_unit=args.anchor_unit,
                           anchor_gap=args.anchor_gap)
 
-    pf_opts = dict(spec.PF_OPTS, n_stubs=args.n, L_bus=args.lbus)
-    if args.l_stub != spec.PF_OPTS["L1"]:
-        for _k in ("L1", "L2", "L3", "L4"):
-            pf_opts[_k] = args.l_stub
+    overrides = {}
+    if args.pf_json:
+        try:
+            overrides = load_pf_json(args.pf_json)
+        except ValueError as exc:
+            print(f"[参数] {exc}")
+            return 2
+    pf_opts = merge_pf_opts(overrides, n=args.n, lbus=args.lbus,
+                            l_stub=args.l_stub)
 
     design = build_array(args.units, unit_pitch=args.pitch, freqs=freqs,
                          coupling_lengths=cls, res_lengths=res_lengths,

@@ -1022,18 +1022,31 @@ def _resolve_bridges(spans: list[dict], keepouts: list[dict],
                 })
         else:
             raise ValueError(f"未知桥跨度类型 {kind!r}")
-    # 渲染端（不 import QM / lib）建桥要的尺寸：按首次使用的槽宽收紧 s
+    # 渲染端（不 import QM / lib）建桥要的尺寸：按首次使用的槽宽收紧 s。
+    # PF 参数可把槽宽改到工艺表盖不住的值（如 w_stub=25 + gap 3 → slot 31）；
+    # 这类段不声明桥并打印警告，而不是让整份网表导出失败。
     sizes = {}
+    dropped: dict[str, str] = {}
     for sd in seeds:
         k = sd["size_key"]
-        if k in sizes:
+        if k in sizes or k in dropped:
             continue
         if k not in size_slots:
             raise ValueError(f"桥尺寸槽 {k!r} 没有任何组件声明")
         w_, g_ = size_slots[k]
-        z = BR.size_of(k, w_, g_)
+        try:
+            z = BR.size_of(k, w_, g_)
+        except ValueError as exc:
+            dropped[k] = str(exc)
+            continue
         sizes[k] = {kk: float(z[kk]) for kk in ("a", "b", "c", "d", "s")}
         sizes[k]["h"] = float(BR.AB_H)
+    if dropped:
+        for k, why in dropped.items():
+            w_, g_ = size_slots[k]
+            print(f"[bridges] 槽宽 {w_ + 2 * g_:.1f} µm 没有标准桥，"
+                  f"该段不声明桥：{why}")
+        seeds = [sd for sd in seeds if sd["size_key"] not in dropped]
     return {
         "mode": "seed_duplicate_along_line",
         "layout_mode": bridge_mode,

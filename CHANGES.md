@@ -1,5 +1,23 @@
 # 变更说明
 
+## 2026-12-01 GUI 页①模型驱动：阵列 / PF 参数区 + `--pf-json`
+
+- 页①顶部“设计样片”改为“模型”下拉（阵列 / PF），下方只显示对应参数区；
+  选择存进 `panel_state.json`，重启沿用。阵列区功能不变。
+- PF 区新增 `L_bus`/`L_ext`/`n_stubs`/`L1..L4`/`stub_offset`/`w`/`gap_bus`/
+  `w_stub`/`gap_stub`/`d`/`R`，默认取 `spec.PF_OPTS`；正尺寸与 2/4 支节校验；
+  参数存 `state["pf_params"]`。按钮：恢复 spec 默认 / 导出 PF 网表 / 应用到阵列。
+- 阵列与 PF 导出都写 `out/panel_pf_params.json` 并带 `--pf-json`；写入失败时
+  降级为 spec 默认并在日志里说明。该文件已进 `.gitignore`。
+- `cli/run.py export` 与 `export_ir.main` 新增 `--pf-json`，合并顺序为
+  `spec.PF_OPTS` → `--pf-json` → 显式 `--n`/`--lbus`/`--l-stub`；
+  `export_pf_only_netlist(pf_opts=...)` 与 `build_pf_only(pf_opts=...)` 透传。
+- 固定样片入口从界面移除；CLI 与测试保留 `--design sample/swapped/transmon`。
+- 槽宽没有标准桥的段（如 `w_stub=25um` + `gap 3um`）不再让整份网表导出失败，
+  只跳过该段的桥声明并打印警告；默认参数导出不变。
+- `test_gui_panel` 覆盖模型下拉、`pf_params` 默认/校验/持久化、两类导出命令与
+  “应用到阵列”同步；`test_pf_only` 增加 `pf_opts` 覆盖回读。
+
 ## 2026-12-01 GUI 建模助手：求解设置、样片、核对与批量填
 
 - 页②新增求解设置：`--eigen-min-ghz` / `--eigen-modes` / `--eigen-passes` /
