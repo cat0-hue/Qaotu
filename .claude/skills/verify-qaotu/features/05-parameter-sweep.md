@@ -13,8 +13,9 @@
   与 `compare.csv`。
 - GUI 第 ④ 页——同样的三张表，带 CSV 导入和自动选值。
 
-包目录默认 `projects/Qaotu/src/out/sweep/`，名字
-`sweep_<stage>_<tag>_<YYYYMMDD_HHMMSS>`，`tag` 默认 `qaotu`。
+包目录默认 `projects/Qaotu/src/out/sweep/`。stage1 / stage2 / final 的名字是
+`sweep_<stage>_<tag>_<YYYYMMDD_HHMMSS>`，`tag` 默认 `qaotu`；bridge-ab 直接
+拿 tag 当包名，默认 `bridge_3bit`，所以是 `sweep_bridge_3bit_<时间戳>`。
 每次都带 `--no-anchor` 导出；每份网表是 `qaotu-netlist`，并注入
 `meta.sweep`（stage、bridge_state、扫过的值）。
 
@@ -55,13 +56,15 @@ set OUT=projects\Qaotu\src\out\_verify\scratch\sweep
   `--span`/`--step` 是数字（µm），带 `um` 后缀会被 argparse 拒绝。
 - final：`final/final.json` 与 `results_final.csv`，日志里有
   `网表 ... 实例 ... 桥 ...` 一行。
-- 每份网表 `format == "qaotu-netlist"`，`meta.sweep.stage` 是当前阶段。
+- 每份网表 `format == "qaotu-netlist"`；`meta.sweep.stage` 在 stage1/stage2/
+  final 是阶段名，bridge-ab 写 `bridge_ab`。
 
 ## 坑与注意
 
 - 扫参只生成文件和批处理，不求解；Qc/f 要等人填 CSV。
-- stage2/final 不必等上一阶段 CSV：`--chosen-couplings` / `--chosen-lengths`
-  可以完全离线驱动，GUI 也是这么做的。
+- stage2 不必等 stage1 CSV：给 `--chosen-couplings` 就能离线跑。final 不能只给
+  `--chosen-lengths`，必须同时给 `--chosen-lengths` 和 `--chosen-couplings`；
+  GUI 也是这么拼的。
 - 包目录带时间戳，重跑不会覆盖。
 - 默认 `out/sweep/` 相对 Qaotu（`projects/Qaotu/src/out/sweep`）；验证时用
   `--out` 放 `src/out/_verify/`，免得和旧运行混在一起。

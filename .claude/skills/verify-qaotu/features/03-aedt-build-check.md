@@ -5,8 +5,10 @@
 
 ## 子功能
 
-- `build_hfss.py --netlist X --check`：只校验网表合同（导出端 + 渲染端规则）。
-- `build_hfss.py --netlist X --dry-run`：打印渲染计划，不启动 AEDT。
+- `build_hfss.py --netlist X --check`：只跑渲染端 `check_netlist`；导出端合同
+  在导出时已跑过，这里不重复。
+- `build_hfss.py --netlist X --dry-run`：打印计划摘要（片数 / unite / 倒角 /
+  端口 / 桥），不启动 AEDT。
 - `build_hfss.py --check-api`：报告本地 pyaedt API 是否可用。
 - 真实建模：`--netlist X --fresh --keep-etch [--bridges] --substrate --airbox
   --ports --port-termination lumped_rlc --solve`。可加 `--raw-etch`、

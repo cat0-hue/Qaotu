@@ -10,9 +10,9 @@
   （腔长 / 耦合 / 等效 f / 目标 f）。它不打印 `BRIDGE_MODE`。
 - `assemble` 在内存里构建 `QDesign`，打印每单元的耦合长度和 Q 盘圆心 x。
 - `--pitch` / `--lengths` / `--coupling-lengths` 不改 `spec.py` 就能构建变体。
-  `--units N` 必须同时给 N 个长度**和** N 个耦合长度；只改 `--units`
-  （N=2..9）会因默认列表仍是 10 项而失败。只有 N=1（用 `--freq`）和
-  N=10（默认）能不带覆盖值跑。
+  `--units N` 必须同时给 N 个长度**和** N 个耦合长度；只改 `--units` 会因默认
+  列表仍是 10 项而失败。只有 N=10（默认）能不带覆盖值跑；N=1 用 `--freq` 时
+  也必须给一项 `--coupling-lengths`。
 
 ## 怎么到达（用户视角）
 
@@ -43,15 +43,15 @@ set PYTHONUTF8=1
 
 `assemble` 约 5 秒，`define` 约 1 秒。
 
-变体边界（当前真实行为，`run.py:76-82`）：只给 `--units 8` 会抛
+变体边界（当前真实行为，`run.py:78-91`）：只给 `--units 8` 会抛
 `ValueError: res_lengths 给了 10 个，但 n_units = 8`，退出 1。要用 8 单元必须
 同时给 8 个 `--lengths` 和 8 个 `--coupling-lengths`。
 
 ## 坑与注意
 
 - 必须从仓库根目录跑。`PYTHONPATH=projects;.` 才能导入 `Qaotu.src...`。
-- 不设 `PYTHONUTF8=1` 时，后面的 `export` 会因 `µ` 崩溃；`define`/`assemble`
-  碰巧能活，因为输出都能用 GBK 编码。
+- 不设 `PYTHONUTF8=1` 也不会崩：CLI 入口调用 `safe_console()` 兜底，GBK
+  终端里 `µ` 显示成 `?`；设 UTF-8 只是日志更好读。
 - `assemble` 只打印，不写文件；它证明 QDesign 能构建，不证明网表正确。
   要产物证明就接着跑 `export`。
 - `--freqs` 会覆盖 `--lengths`；频率计划只通过换算出的腔长影响几何。

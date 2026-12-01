@@ -16,13 +16,13 @@
   `--bridges` 决定是否建。
 - `--lengths`、`--coupling-lengths`、`--anchor-unit` + `--anchor-gap`、`--no-anchor`、
   `--pitch`、`--lbus`、`--bridge-mode`：与旧 CLI 相同。
-- 四个 hook：`export_u10_netlist`、`export_sample_netlist`、
-  `export_swapped_netlist`、`export_transmon_swap_netlist`（测试用，
-  `write=True` 才写盘）。
+- 五个 hook：`export_u10_netlist`、`export_sample_netlist`、
+  `export_swapped_netlist`、`export_transmon_swap_netlist`、
+  `export_pf_only_netlist`（`--design pf_only`；测试用，`write=True` 才写盘）。
 
 ## 怎么到达（用户视角）
 
-CLI，或 GUI 第 ① 页（“采用新腔长并建模” / “只导出新腔长网表”）。
+CLI，或 GUI 第 ① 页（“采用新腔长并建模” / “只导出新腔长 JSON”）。
 
 ## 用 CLI 驱动
 
@@ -38,14 +38,14 @@ mkdir "%RUN%"
 
 通过判据：
 
-- 导出退出 0，日志末尾 `网表 ... 7129 KB  实例 41  桥 571`。
+- 导出退出 0，日志末尾 `网表 ... 7130 KB  实例 41  桥 571`。
 - `--check` 打印 `netlist ok: 41 instances`。
 - `inspect_netlist` 打印 `格式: qaotu-netlist v1`、实例 41、段 58、连接 20、
   特征类 7 类（期望 82）、桥 57 种子 → 571、端口 2、`渲染合同: OK`、
   倒角目标 82、unite 25。
 - 注意口径：`inspect_netlist` 的“构造片: 140（金属 65 / 负片 75）”是
-  **不消费 `merged_etches` 的原始构造数**；渲染端 `--dry-run` 会按合并负片
-  丢 40 张，实际报 100 张。验收建模片数以 dry-run 为准。
+  **不消费 `merged_etches` 的原始构造数**；渲染端按合并负片丢掉 60 张原始
+  轮廓负片、加上 20 个合并面，净少 40，实际报 100 张。验收建模片数以 dry-run 为准。
 - 网表顶层 `format == "qaotu-netlist"`，`version == 1`。
 
 ## 坑与注意
