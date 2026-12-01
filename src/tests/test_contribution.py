@@ -11,6 +11,8 @@
 """
 from __future__ import annotations
 
+import math
+
 import pandas as pd
 from shapely.geometry import Point, Polygon
 
@@ -486,6 +488,84 @@ def test_non_polygon_row_matches_legacy():
     assert [p.row for p in parts] == ["pad", "bad"]
     assert parts[1].subtract is True and parts[1].rings == []
     assert got["neck_fillet_um"] is None and got["r_pad_um"] is None
+
+
+def _upstream_pair():
+    """上游换组件的两件几何：ReadoutResFC（C 片）与 TransmonCross（Q 片）。"""
+    from qiskit_metal.designs import DesignFlipChip
+    from qiskit_metal.qlibrary.qubits.transmon_cross import TransmonCross
+    from qiskit_metal.qlibrary.resonators.readoutres_fc import ReadoutResFC
+
+    design = DesignFlipChip({}, overwrite_enabled=True)
+    res = ReadoutResFC(design, "u0_res_up", options=dict(
+        chip="C_chip", pos_x="0mm", pos_y="0mm", orientation="0"))
+    qubit = TransmonCross(design, "u0_qubit_up", options=dict(
+        chip="Q_chip", pos_x="0mm", pos_y="0mm", orientation="0"))
+    return design, res, qubit
+
+
+def _metal_row(inst: dict, row: str) -> dict:
+    return next(c for c in inst["local_contours"]
+                if c["row"] == row and not c["subtract"])
+
+
+def test_imported_metal_ring_uses_free_arc_fit():
+    """导入件金属环写出弧段，过 free 门禁；同一环在 shared 下仍被拒。"""
+    design, res, _ = _upstream_pair()
+    inst = to_instance(polygon_contribution(
+        design, res, res.name, "readout_res_fc", False, unit=0))
+    lr = _metal_row(inst, "ro")["local_rings"][0]
+    segs = lr.get("arc_segments")
+    assert segs, "上游 ReadoutResFC 金属环没有写出弧段"
+    assert any(s["kind"] == "arc" for s in segs), "没有原生圆弧"
+    clean = NL._hygienic_metal_ring(lr["exterior"])
+    body = NL._ring_body(clean)
+    assert len(segs) >= 2 and len(segs) * 2 <= len(body), (
+        len(segs), len(body))
+    orig = Polygon(body)
+    recon = Polygon(NL._segments_to_points(segs))
+    assert orig.is_valid and recon.is_valid
+    area = abs(recon.area - orig.area) / orig.area
+    sym = orig.symmetric_difference(recon).area / orig.area
+    haus = orig.hausdorff_distance(recon)
+    assert area <= NL.ARC_GATE_AREA_REL, area
+    assert sym <= NL.ARC_GATE_SYM_REL_FREE, sym
+    assert haus <= NL.ARC_GATE_HAUS_UM, haus
+    # 这个环的对称差 1.3e-4 > 1e-4：旧 shared 门禁仍拒绝它。
+    assert NL._fit_ring_arcs(clean, NL.FIT_SHARED) is None
+
+
+def test_imported_cross_keeps_polyline():
+    """TransmonCross 是 12 点直角十字：没有可拟合的弧，保持点列不报错。"""
+    design, _, qubit = _upstream_pair()
+    inst = to_instance(polygon_contribution(
+        design, qubit, qubit.name, "transmon_cross", False, unit=0))
+    lr = _metal_row(inst, "cross")["local_rings"][0]
+    assert "arc_segments" not in lr
+    clean = NL._hygienic_metal_ring(lr["exterior"])
+    assert NL._fit_ring_arcs(clean, NL.FIT_FREE) is None
+    assert len(NL._ring_body(clean)) == 12
+
+
+def test_fit_policy_selection_and_override():
+    assert NL.fit_policy_for("cbit") is NL.FIT_SHARED
+    assert NL.fit_policy_for("readout_res_fc") is NL.FIT_FREE
+    assert NL.fit_policy_for("cbit", {"fit": "free"}) is NL.FIT_FREE
+    assert NL.fit_policy_for("readout_res_fc", {"fit": "shared"}) is NL.FIT_SHARED
+    assert _exc_type(
+        lambda: NL.fit_policy_for("cbit", {"fit": "loose"})) is ValueError
+
+
+def test_out_of_tolerance_ring_rejected_by_both_policies():
+    """锯齿环超差：free 与 shared 都拒绝，不会硬写弧。"""
+    ring = []
+    for k in range(360):
+        a = 2.0 * math.pi * k / 360.0
+        r = 100.0 + (0.5 if k % 2 else -0.5)
+        ring.append([r * math.cos(a), r * math.sin(a)])
+    ring.append(ring[0])
+    assert NL._fit_ring_arcs(ring, NL.FIT_FREE) is None
+    assert NL._fit_ring_arcs(ring, NL.FIT_SHARED) is None
 
 
 if __name__ == "__main__":
