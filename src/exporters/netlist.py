@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
@@ -130,19 +131,74 @@ def _rings_um(geom) -> list[list[list[float]]]:
 # 那样会把卫生已经消掉的伪针重新带回来（u2–u8 Cbit 焊盘实测差 0.249 µm）。
 #
 # 门禁（整环全过才写）：
-#   * 把弧按点的角度回采样，到点的最大偏差 <= ARC_GATE_DEV_UM；
-#   * 整环面积变化、重建多边形与原多边形的对称差面积都 <= ARC_GATE_AREA_REL；
-#   * Hausdorff 距离 <= ARC_GATE_HAUS_UM；
+#   * 把弧按点的角度回采样，到点的最大偏差 <= policy.dev_um；
+#   * 整环面积变化 <= policy.area_rel、重建多边形与原多边形的对称差面积
+#     <= policy.sym_rel；
+#   * Hausdorff 距离 <= policy.haus_um；
 #   * 段数至少减半（ARC_MIN_REDUCTION）。
 # 任何一段失败，整环不写；渲染端没有 `arc_segments` 时走原密折线。
+#
+# 策略（FitPolicy）：
+#   * shared：内置 kind 与共享边界的合并面。对称差上限 1e-4，合并面再加
+#     段数上限 8（见 MERGED_ARC_MAX_SEGMENTS），保持与相邻切片共边严格重合。
+#   * free：导入组件（kind 不在 BUILTIN_FIT_KINDS）。门禁为最大点偏差 /
+#     Hausdorff <= 0.05 µm、面积 <= 1e-4、对称差 <= 5e-4，不限段数。
+#     上游 ReadoutResFC 金属环实测对称差 1.3e-4，需要这一档。
+# 直线与圆弧仍走同一条贪心路径，策略只改门禁，不改算法。
 # =====================================================================
 
 ARC_FIT_TOL_UM = 0.005        # 内部拟合接受阈值；比 0.05 门禁更严，给面积留余量
 ARC_GATE_DEV_UM = 0.05
 ARC_GATE_AREA_REL = 1e-4      # 0.01%
+ARC_GATE_SYM_REL_FREE = 5e-4  # 导入件允许的对称差上限
 ARC_GATE_HAUS_UM = 0.05
 ARC_MIN_REDUCTION = 2.0       # 至少减半，否则不写（Cbit 焊盘约 2.07x）
 ARC_RECON_STEP_UM = 0.02
+
+
+@dataclass(frozen=True)
+class FitPolicy:
+    """弧拟合门禁；``merged_max_segments`` 仅合并面使用，None 表示不限。"""
+
+    name: str
+    dev_um: float
+    area_rel: float
+    sym_rel: float
+    haus_um: float
+    min_reduction: float
+    merged_max_segments: int | None
+
+
+# 只给“近圆”合并面写弧：段数超过这个值的合并面通常与相邻切片共边，
+# 弧的微小偏差会让边界不再严格重合，--keep-etch 的 etch 合组 Unite 会失败。
+# C 片的合并面与 cut_uN_res 共边 31.6 µm，Q 片的近圆面不与他物相接。
+MERGED_ARC_MAX_SEGMENTS = 8
+
+FIT_SHARED = FitPolicy(
+    name="shared", dev_um=ARC_GATE_DEV_UM, area_rel=ARC_GATE_AREA_REL,
+    sym_rel=ARC_GATE_AREA_REL, haus_um=ARC_GATE_HAUS_UM,
+    min_reduction=ARC_MIN_REDUCTION,
+    merged_max_segments=MERGED_ARC_MAX_SEGMENTS)
+FIT_FREE = FitPolicy(
+    name="free", dev_um=ARC_GATE_DEV_UM, area_rel=ARC_GATE_AREA_REL,
+    sym_rel=ARC_GATE_SYM_REL_FREE, haus_um=ARC_GATE_HAUS_UM,
+    min_reduction=ARC_MIN_REDUCTION, merged_max_segments=None)
+
+#: Qaotu 原生 kind：走 shared。导入组件的 kind 由装配层声明，走 free。
+BUILTIN_FIT_KINDS = frozenset(
+    {"meander_hanger", "cbit", "flip_unit", "qubit_moat", "purcell_filter"})
+
+
+def fit_policy_for(kind: str, meta: dict | None = None) -> FitPolicy:
+    """按 kind 选策略；``metadata["qaotu"]["fit"]`` 可显式覆盖。"""
+    override = (meta or {}).get("fit")
+    if override is not None:
+        if override == "free":
+            return FIT_FREE
+        if override == "shared":
+            return FIT_SHARED
+        raise ValueError(f"metadata['qaotu'].fit 须为 free/shared，实际 {override!r}")
+    return FIT_SHARED if kind in BUILTIN_FIT_KINDS else FIT_FREE
 
 
 def _solve3(mat, rhs):
@@ -370,10 +426,10 @@ def _segments_to_points(segs, step_um=ARC_RECON_STEP_UM):
     return out
 
 
-def _arc_ring_passes(body, segs, maxdev):
-    if maxdev > ARC_GATE_DEV_UM:
+def _arc_ring_passes(body, segs, maxdev, policy=FIT_SHARED):
+    if maxdev > policy.dev_um:
         return False
-    if len(segs) * ARC_MIN_REDUCTION > len(body):
+    if len(segs) * policy.min_reduction > len(body):
         return False
     orig = Polygon(body)
     recon = Polygon(_segments_to_points(segs))
@@ -381,9 +437,9 @@ def _arc_ring_passes(body, segs, maxdev):
         return False
     area_rel = abs(recon.area - orig.area) / orig.area
     sym_rel = orig.symmetric_difference(recon).area / orig.area
-    if area_rel > ARC_GATE_AREA_REL or sym_rel > ARC_GATE_AREA_REL:
+    if area_rel > policy.area_rel or sym_rel > policy.sym_rel:
         return False
-    return orig.hausdorff_distance(recon) <= ARC_GATE_HAUS_UM
+    return orig.hausdorff_distance(recon) <= policy.haus_um
 
 
 def _hygienic_metal_ring(ring):
@@ -395,7 +451,7 @@ def _hygienic_metal_ring(ring):
         return None
 
 
-def _fit_ring_arcs(ring):
+def _fit_ring_arcs(ring, policy=FIT_SHARED):
     """整环弧拟合（在卫生后的点列上）；任一段或门禁失败返回 None。"""
     body = _ring_body(ring)
     fitted = _fit_ring_segments(body)
@@ -405,40 +461,38 @@ def _fit_ring_arcs(ring):
     # 渲染端靠 close_surface 补最后一段直线；至少留一条直线才能安全收口。
     if not any(seg["kind"] == "line" for seg in segs):
         return None
-    if not _arc_ring_passes(body, segs, maxdev):
+    if not _arc_ring_passes(body, segs, maxdev, policy):
         return None
     return segs
 
 
-# 只给“近圆”合并面写弧：段数超过这个值的合并面通常与相邻切片共边，
-# 弧的微小偏差会让边界不再严格重合，--keep-etch 的 etch 合组 Unite 会失败。
-# C 片的合并面与 cut_uN_res 共边 31.6 µm，Q 片的近圆面不与他物相接。
-MERGED_ARC_MAX_SEGMENTS = 8
-
-
-def _fit_small_ring(ring):
-    """拟合后段数足够少的环才返回弧段，否则 None（保留折线）。"""
-    segs = _fit_ring_arcs(ring)
-    if not segs or len(segs) > MERGED_ARC_MAX_SEGMENTS:
+def _fit_small_ring(ring, policy=FIT_SHARED):
+    """合并面拟合；shared 追加段数上限，free 不限段数（保留折线即 None）。"""
+    segs = _fit_ring_arcs(ring, policy)
+    if not segs:
+        return None
+    if policy.merged_max_segments is not None \
+            and len(segs) > policy.merged_max_segments:
         return None
     return segs
 
 
-def _fit_surface_arcs(surfaces):
-    """给合并面的外环/孔拟合弧段；整环失败或段数过多不写，点列不动。
+def _fit_surface_arcs(surfaces, policy=FIT_SHARED):
+    """给合并面的外环/孔拟合弧段；整环失败或门禁不写，点列不动。
 
     与 ``local_rings`` 同 schema：``arc_segments`` 对应外环，``hole_arc_segments``
-    与 ``holes`` 逐项对齐，没有弧的孔为 None。只接受近圆面（段数
+    与 ``holes`` 逐项对齐，没有弧的孔为 None。shared 策略只接受近圆面（段数
     ≤ MERGED_ARC_MAX_SEGMENTS）：多段合并面与相邻切片共边，弧偏差会破坏
-    严格重合，导致 --keep-etch 的 etch 合组 Unite 失败。
+    严格重合，导致 --keep-etch 的 etch 合组 Unite 失败。free 用于导入组件的
+    合并面，不限段数。
     """
     for surf in surfaces:
-        extr = _fit_small_ring(surf.get("exterior") or [])
+        extr = _fit_small_ring(surf.get("exterior") or [], policy)
         if extr:
             surf["arc_segments"] = extr
         holes = surf.get("holes") or []
         if holes:
-            hole_arcs = [_fit_small_ring(h) for h in holes]
+            hole_arcs = [_fit_small_ring(h, policy) for h in holes]
             if any(hole_arcs):
                 surf["hole_arc_segments"] = hole_arcs
     return surfaces
@@ -710,12 +764,53 @@ def _geometry_rings(geom) -> list[dict]:
     return out
 
 
+#: free 合并面与段式负片的共边判据：边界交叠长度 > 1e-3 µm 即视为共边。
+COEDGE_MIN_UM = 1e-3
+
+
+def _raw_sheet_polys(instances):
+    """组内实例的 subtract 段式负片（世界坐标多边形），用于共边检查。"""
+    polys = []
+    for inst in instances:
+        ang, ox, oy = cpw._inst_frame(inst)
+        for sh in inst.get("sheets") or []:
+            if not sh.get("subtract"):
+                continue
+            try:
+                ring = cpw.segments_to_ring(sh["segments"])
+                pts = cpw.transform_points(
+                    [tuple(p) for p in ring], ang, ox, oy)
+                poly = Polygon(pts)
+            except Exception:                               # noqa: BLE001
+                continue
+            if poly.is_valid and not poly.is_empty:
+                polys.append(poly)
+    return polys
+
+
+def _shares_boundary(merged, instances):
+    """合并面与组内段式负片有正长度边界交叠 = 共边（free 须退回 shared）。"""
+    raws = _raw_sheet_polys(instances)
+    if not raws:
+        return False
+    try:
+        edge = merged.boundary.intersection(unary_union(raws).boundary)
+        return edge.length > COEDGE_MIN_UM
+    except Exception:                                       # noqa: BLE001
+        # 判定不了就按共边处理，宁可放弃弧也不破坏严格重合。
+        return True
+
+
 def merge_etches(instances: list[dict], hygiene: dict | None = None) -> list[dict]:
     """把 local_contours 的 subtract 负片按组做精确 Shapely union。
 
     只合并已离散的 ``local_rings``；renderer 的 segment 原生弧负片不在
     这里，保持 raw。任一环非法/union 失败 → 该组 ``status="fallback"``、
     ``merged_surfaces=[]``，渲染端整组回退原始路径。
+
+    组内只要有一个实例的 kind 不在 ``BUILTIN_FIT_KINDS``，该组合并面走
+    free 拟合；若 free 面与组内段式负片共边，退回 shared（保住
+    ``--keep-etch`` 的 Unite 严格重合）。
     """
     hyg = hygiene or {}
     thr = float(hyg.get("threshold_um", spec.HYGIENE_COLLAPSE_UM))
@@ -737,9 +832,13 @@ def merge_etches(instances: list[dict], hygiene: dict | None = None) -> list[dic
                 "group": group, "chip": chip, "z_um": z,
                 "polys": [], "provenance": [], "raw_parts": [],
                 "raw_points": 0, "raw_n": 0, "error": None,
+                "free_fit": False, "members": [],
             }
         elif b["chip"] != chip or abs(b["z_um"] - z) > 1e-9:
             raise ValueError(f"{group}: 同组实例的 chip/z 不一致（{b['chip']} vs {chip}）")
+        b["members"].append(inst)
+        if inst.get("kind") not in BUILTIN_FIT_KINDS:
+            b["free_fit"] = True
         # segment 原生弧负片的名字由实例 ``sheets`` 声明，不再按 kind 拼。
         b["raw_parts"].extend(
             str(sh["name"]) for sh in inst.get("sheets") or []
@@ -785,7 +884,12 @@ def merge_etches(instances: list[dict], hygiene: dict | None = None) -> list[dic
                 status = "fallback"
                 b["error"] = f"{type(exc).__name__}: {exc}"
             else:
-                merged = _fit_surface_arcs(_geometry_rings(union))
+                policy = FIT_FREE if b["free_fit"] else FIT_SHARED
+                if policy is FIT_FREE and _shares_boundary(union, b["members"]):
+                    # 弧偏差会破坏与段式负片的严格重合，宁可放弃弧。
+                    print(f"[merge] {b['group']}: free 合并面与段式负片共边，退回 shared")
+                    policy = FIT_SHARED
+                merged = _fit_surface_arcs(_geometry_rings(union), policy)
                 if not merged:
                     status = "fallback"
                 merged_points = sum(

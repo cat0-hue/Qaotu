@@ -87,6 +87,9 @@ def polygon_contribution(design, comp, name: str, kind: str,
     oy = nl._um(design, comp.options.pos_y)
     ang = nl._orient_deg(comp)
     chip = str(comp.options.chip)
+    # 内置 kind 走 shared（严格共边门禁），导入组件走 free；metadata 可覆盖。
+    policy = nl.fit_policy_for(
+        kind, (getattr(comp, "metadata", None) or {}).get("qaotu"))
     parts = []
     for _, row in comp.qgeometry_table("poly").iterrows():
         is_metal = not bool(row["subtract"])
@@ -101,14 +104,16 @@ def polygon_contribution(design, comp, name: str, kind: str,
                 # 只给金属轮廓写弧段；负片与合并负片走原路径。
                 # 在卫生后的点列上拟合，渲染端实际建的就是这份几何。
                 ext_clean = nl._hygienic_metal_ring(lr["exterior"])
-                ext_arcs = nl._fit_ring_arcs(ext_clean) if ext_clean else None
+                ext_arcs = (nl._fit_ring_arcs(ext_clean, policy)
+                            if ext_clean else None)
                 if ext_arcs:
                     lr["arc_segments"] = ext_arcs
                 if lr["holes"]:
                     hole_arcs = []
                     for h in lr["holes"]:
                         hclean = nl._hygienic_metal_ring(h)
-                        hole_arcs.append(nl._fit_ring_arcs(hclean) if hclean else None)
+                        hole_arcs.append(nl._fit_ring_arcs(hclean, policy)
+                                         if hclean else None)
                     if any(hole_arcs):
                         # 与 holes 逐项对齐；没有弧的孔为 None，渲染端回落点列。
                         lr["hole_arc_segments"] = hole_arcs

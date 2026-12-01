@@ -15,6 +15,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from shapely.geometry import Point, Polygon
 from shapely.ops import unary_union
 
 from Qaotu.src.exporters import netlist as NL
+from Qaotu.src.exporters.contribution import polygon_contribution, to_instance
 from Qaotu.src.tests.arch_hooks import cached_export
 
 QSIM8 = Path(__file__).resolve().parents[1]
@@ -343,6 +345,101 @@ def test_semantic_goldens_unchanged_if_present():
                            .encode("utf-8")).hexdigest()
         assert h == before["hashes"]["semantic_sha256"], (
             f"{name} 语义哈希变了；除 merged_etches 与弧提示外的网表内容不应变化")
+
+
+def _hygiene() -> dict:
+    return {"threshold_um": NL.spec.HYGIENE_COLLAPSE_UM,
+            "keep_min_edge_um": NL.spec.HYGIENE_KEEP_EDGE_UM}
+
+
+def _drop_zero_area_rows(comp) -> None:
+    """删上游组件 make() 留下的零面积退化行（与 build_upstream_swap 同规则）。"""
+    table = comp.design.qgeometry.tables["poly"]
+    mask = table["component"] == comp.id
+    drop = [idx for idx in table.index[mask]
+            if not float(table.at[idx, "geometry"].area)]
+    if drop:
+        table.drop(drop, inplace=True)
+
+
+def _upstream_instances() -> list[dict]:
+    """导入组件的两个实例：ReadoutResFC（C 片）+ TransmonCross（Q 片）。"""
+    from qiskit_metal.designs import DesignFlipChip
+    from qiskit_metal.qlibrary.qubits.transmon_cross import TransmonCross
+    from qiskit_metal.qlibrary.resonators.readoutres_fc import ReadoutResFC
+
+    design = DesignFlipChip({}, overwrite_enabled=True)
+    res = ReadoutResFC(design, "u0_res_up", options=dict(
+        chip="C_chip", pos_x="0mm", pos_y="0mm", orientation="0"))
+    qubit = TransmonCross(design, "u0_qubit_up", options=dict(
+        chip="Q_chip", pos_x="0mm", pos_y="0mm", orientation="0"))
+    _drop_zero_area_rows(res)
+    _drop_zero_area_rows(qubit)
+    return [
+        to_instance(polygon_contribution(
+            design, res, res.name, "readout_res_fc", False, unit=0)),
+        to_instance(polygon_contribution(
+            design, qubit, qubit.name, "transmon_cross", False, unit=0)),
+    ]
+
+
+def test_upstream_merged_surface_uses_free_fit():
+    """导入组件所在合并组走 free：103 段（16 弧）过自由门禁，不被 ≤8 挡。"""
+    groups = NL.merge_etches(_upstream_instances(), _hygiene())
+    c = next(g for g in groups if g["group"] == "etch_C_chip")
+    assert c["status"] == "ok" and len(c["merged_surfaces"]) == 1, c["error"]
+    surf = c["merged_surfaces"][0]
+    segs = surf.get("arc_segments")
+    assert segs, "上游 C 片合并面没有写出弧段"
+    assert any(s["kind"] == "arc" for s in segs), "合并面没有原生圆弧"
+    body = NL._ring_body(surf["exterior"])
+    assert len(segs) >= 2 and len(segs) * 2 <= len(body), (len(segs), len(body))
+    assert len(segs) > NL.MERGED_ARC_MAX_SEGMENTS, "仍受 shared 段数上限约束"
+    orig = Polygon([tuple(map(float, p)) for p in surf["exterior"]])
+    recon = Polygon(NL._segments_to_points(segs))
+    assert orig.is_valid and recon.is_valid
+    area = abs(recon.area - orig.area) / orig.area
+    sym = orig.symmetric_difference(recon).area / orig.area
+    haus = orig.hausdorff_distance(recon)
+    assert area <= NL.ARC_GATE_AREA_REL, area
+    assert sym <= NL.ARC_GATE_SYM_REL_FREE, sym
+    assert haus <= NL.ARC_GATE_HAUS_UM, haus
+    q = next(g for g in groups if g["group"] == "etch_Q_chip_u0")
+    assert q["status"] == "ok" and q["merged_surfaces"]
+    qsurf = q["merged_surfaces"][0]
+    assert len(NL._ring_body(qsurf["exterior"])) == 12
+    assert "arc_segments" not in qsurf, "直角十字没有可减半的拟合"
+
+
+def test_free_merged_surface_falls_back_on_coedge():
+    """free 合并面若与段式负片共边，退回 shared（不写弧）。"""
+    instances = _upstream_instances()
+    groups = NL.merge_etches(copy.deepcopy(instances), _hygiene())
+    surf = next(g for g in groups if g["group"] == "etch_C_chip")["merged_surfaces"][0]
+    body = NL._ring_body(surf["exterior"])
+    p0, p1 = max(
+        ((a, b) for a, b in zip(body, body[1:] + body[:1])),
+        key=lambda e: (e[1][0] - e[0][0]) ** 2 + (e[1][1] - e[0][1]) ** 2)
+    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+    n = math.hypot(dx, dy)
+    nx, ny = -dy / n, dx / n
+    q0 = [p0[0] + nx, p0[1] + ny]
+    q1 = [p1[0] + nx, p1[1] + ny]
+
+    def line(a, b):
+        return {"type": "line", "p0": [float(a[0]), float(a[1])],
+                "p1": [float(b[0]), float(b[1])]}
+
+    # 沿外环最长的直边贴一块 1 µm 宽的负片，边界与合并面严格共边。
+    instances[0]["sheets"] = [{
+        "name": "fake_gap", "subtract": True,
+        "segments": [line(p0, p1), line(p1, q1), line(q1, q0), line(q0, p0)],
+    }]
+    groups = NL.merge_etches(instances, _hygiene())
+    c = next(g for g in groups if g["group"] == "etch_C_chip")
+    assert c["status"] == "ok", c["error"]
+    assert "arc_segments" not in c["merged_surfaces"][0], (
+        "共边合并面仍写了 free 弧段")
 
 
 if __name__ == "__main__":
