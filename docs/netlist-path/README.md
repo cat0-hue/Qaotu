@@ -22,7 +22,7 @@ spec.py ─► designs/assemble.py ─► export_netlist() ─► 网表 JSON �
 | 1 | 装配：按 `spec.py` 摆好 10 个单元 | [`assemble.build_u10`](../../src/designs/assemble.py#L460) | 内存里的 `DesignFlipChip` | [01-assemble.md](01-assemble.md) |
 | 2 | 导出：把设计压成干净网表 | [`exporters/netlist.export_netlist`](../../src/exporters/netlist.py#L686) | `out/u10_netlist.json` | [02-export.md](02-export.md) |
 | 3 | 合同：导出即自检，渲染再自检 | [`check_netlist_contract`](../../src/exporters/netlist.py#L780)、[`check_netlist`](../../src/out/build_hfss.py#L295) | 空列表 = 通过 | [03-contract.md](03-contract.md) |
-| 4 | 计划/构造：不连 AEDT 算出要建什么 | [`plan_netlist`](../../src/out/build_hfss.py#L488)、[`construct_sheets`](../../src/out/build_hfss.py#L2672) | 140 张片、25 步 unite、74 个倒角目标 | [04-render-plan.md](04-render-plan.md) |
+| 4 | 计划/构造：不连 AEDT 算出要建什么 | [`plan_netlist`](../../src/out/build_hfss.py#L488)、[`construct_sheets`](../../src/out/build_hfss.py#L2672) | 100 张片、25 步 unite、82 个倒角目标（原始 140 片） | [04-render-plan.md](04-render-plan.md) |
 | 5 | 渲染：按计划在 AEDT 里建、并、倒、赋边界、建桥、求解设置 | [`render_netlist`](../../src/out/build_hfss.py#L2942) | 58 / 1771 个对象 | [05-render.md](05-render.md) |
 
 ## 当前实测数字（`out/u10_netlist.json`）
@@ -33,9 +33,9 @@ spec.py ─► designs/assemble.py ─► export_netlist() ─► 网表 JSON �
 | 构造段 | 58（bus 3 + 合成 bus 1 + stub 4 + 谐振器 50） |
 | 连接 | 20（每单元：`res.end→cbit.feed`、`res.coupling→pf.bus`） |
 | 桥种子 / 桥座 | 57 / **571** |
-| 构造片 | 140（金属 65 + 负片 75） |
+| 构造片 | 100（金属 65 + 合并负片 20 + 段式负片 15；原始口径 140） |
 | unite 步 | 25（PF 5 + 谐振器短接端 10 + Cbit 焊盘 10，见下注） |
-| 倒角目标 | **74** = 5N + 6n（N=10, n=4；含 PF A/B 8 个） |
+| 倒角目标 | **82** = 5N + 8n（N=10, n=4；含 PF A/B 8 个与支节金属尖端 8 个） |
 | 端口 | 2（`Port_pf_p1` / `Port_pf_p2`，50 Ω） |
 | 地平面 | C `[-30401.4602, -595, 30401.4602, 313]`；Q `[-14800, -595, 14800, 313]` |
 
@@ -43,8 +43,8 @@ spec.py ─► designs/assemble.py ─► export_netlist() ─► 网表 JSON �
 > `pf_metal` 4 支节 → 总线、总线 → 地（5 步），`res_short_ground` 10 步，
 > `cbit_pad_ground` 10 步，合计 25；Q 层 `unite_with=None` 不出步骤。
 
-单腔样片 `sample_netlist.json`：5 实例、19 片、17 个倒角目标（2 支节）、
-158 座桥。换组件样片 `swapped_netlist.json`：41 实例、136 片、
+单腔样片 `sample_netlist.json`：5 实例、15 片（原始 19）、17 个倒角目标（2 支节）、
+158 座桥。换组件样片 `swapped_netlist.json`：41 实例、96 片（原始 136）、
 62 个倒角目标、459 座桥。
 
 ## 五条铁律
@@ -97,8 +97,9 @@ set PYTHONPATH=..;../..
 | [06-tests.md](06-tests.md) | 门禁、联机验收、预期数字、怎么加测试 |
 | [07-schema.md](07-schema.md) | 网表字段速查（含真实片段） |
 | [08-commands.md](08-commands.md) | 命令、环境、排错签名 |
-| [09-retire-old-path.md](09-retire-old-path.md) | 退役旧路径的切割计划（提议，未执行） |
-| [10-render-performance.md](10-render-performance.md) | 渲染耗时的实测账与优化计划（提议，未执行） |
+| [09-retire-old-path.md](09-retire-old-path.md) | 退役旧路径的切割计划（已执行，2026-11-27） |
+| [10-render-performance.md](10-render-performance.md) | 渲染耗时的实测账与优化计划（后续分阶段执行，结果见 11） |
+| [11-refactor-report.md](11-refactor-report.md) | 网表重构全过程：起点、阶段、失败、验证与结果 |
 | [inspect_netlist.py](inspect_netlist.py) | 离线检查器 |
 | [manifest.tsv](manifest.tsv) | 文件清单：层、角色、行数、是否生成 |
 
