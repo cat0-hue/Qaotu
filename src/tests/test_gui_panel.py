@@ -237,7 +237,21 @@ def test_normalize_build_snapshot_tolerates_legacy_and_bad_types():
     assert opts["substrate"] is False
     assert opts["aedt_version"] == "2023"
     assert opts["machine"] == ""
+    assert opts["nonmodel"] is False              # 旧快照没有该键
     assert "arc" not in opts and "fillet_um" not in opts
+    assert P._normalize_build_snapshot({"nonmodel": "yes"})["nonmodel"] is True
+    assert P._normalize_build_snapshot({"nonmodel": 0})["nonmodel"] is False
+
+
+def test_build_state_persists_nonmodel():
+    """nonmodel 写进建模选项快照；旧快照缺键时按 False。"""
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "panel_build_state.json"
+        P.save_build_state(path, dict(P.DEFAULT_BUILD, nonmodel=True))
+        assert P.load_build_state(path)["nonmodel"] is True
+        path.write_text(json.dumps({"options": {"keep_etch": True}}),
+                        encoding="utf-8")
+        assert P.load_build_state(path)["nonmodel"] is False
 
 
 def test_build_presets_are_distinct_and_apply():
@@ -279,6 +293,11 @@ def test_build_cmd_new_flags_and_no_dead_flags():
     assert "--no-fillet" in P.build_cmd(dict(P.DEFAULT_BUILD, json="x",
                                              no_fillet=True))
     assert "--no-fillet" not in P.build_cmd(dict(P.DEFAULT_BUILD, json="x"))
+
+    # 负片 non-model 默认关闭，只有勾选才发 --gap-nonmodel。
+    assert "--gap-nonmodel" not in P.build_cmd(dict(P.DEFAULT_BUILD, json="x"))
+    assert "--gap-nonmodel" in P.build_cmd(
+        dict(P.DEFAULT_BUILD, json="x", nonmodel=True))
 
 
 def test_preflight_cmds_order_and_flags():

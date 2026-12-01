@@ -10,7 +10,8 @@
 - `build_hfss.py --check-api`：报告本地 pyaedt API 是否可用。
 - 真实建模：`--netlist X --fresh --keep-etch [--bridges] --substrate --airbox
   --ports --port-termination lumped_rlc --solve`。可加 `--raw-etch`、
-  `--no-fillet`、`--fillet-batch N`、`--no-unite-batch`、`--verify-booleans`。
+  `--no-fillet`、`--fillet-batch N`、`--no-unite-batch`、`--verify-booleans`、
+  `--gap-nonmodel`。
 - `check_model.py`：对 AEDT 里已打开的模型做只读清点。
 - GUI 第 ② 页（建模）与第 ③ 页（API 检查 / 模型清点）。
 
@@ -50,6 +51,8 @@ set PYTHONUTF8=1
 - `--arc` / `--fillet-after-unite` / `--fillet-um` 仍被接受但不再使用；倒角固定
   在 unite 后按网表 `features` 做，`--no-fillet` 关闭。
 - 内网之外无法证明 AEDT 模型正确。`--check` 证明合同，`--dry-run` 证明计划。
+- 负片默认保持 model sheet 并赋 10 µm 长度网格；`--gap-nonmodel` 才设为
+  non-model，可能丢网格。内网建模后看日志确认 `[网格] ...（model sheet）`。
 - 倒角验收是 **82/82**（66 基础 + 8 PF A/B + 8 支节金属尖端）；非目标真角
   170 个。看 AEDT 日志的 `[fillet] ... -> OK/FAILED`。
 - 建模完桌面会释放；跑 `check_model.py` 前先重新打开建好的 `.aedt`。对象数

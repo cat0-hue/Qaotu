@@ -354,6 +354,21 @@ def test_color_flag_reaches_the_renderer():
     assert BH._COLOR_ON is True
 
 
+def test_gap_nonmodel_help_documents_opt_in():
+    """--gap-nonmodel 默认关闭；help 说明开启后可能丢网格。"""
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            BH.main(["--help"])
+    except SystemExit as exc:
+        assert exc.code == 0
+    else:
+        raise AssertionError("--help 应抛 SystemExit(0)")
+    text = out.getvalue()
+    assert "--gap-nonmodel" in text
+    assert "默认关闭" in text and "可能丢网格" in text
+
+
 # ---------------- 3) add_sheet 孔失败 ----------------
 
 def test_add_sheet_drops_the_sheet_when_a_hole_fails():

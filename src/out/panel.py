@@ -152,6 +152,7 @@ DEFAULT_BUILD = dict(
     fresh=True,
     no_fillet=False,
     keep_etch=True,
+    nonmodel=False,
     substrate=True,
     airbox=True,
     ports=True,
@@ -604,6 +605,8 @@ def build_cmd(opts: dict) -> list[str]:
         cmd.append("--no-fillet")
     if opts.get("keep_etch"):
         cmd.append("--keep-etch")
+    if opts.get("nonmodel"):
+        cmd.append("--gap-nonmodel")
     if opts.get("bridges"):
         cmd.append("--bridges")
     if opts.get("substrate"):
@@ -2924,6 +2927,7 @@ class PanelApp:
         self.v_port = tk.StringVar(value=str(DEFAULT_BUILD["port"]))
         self.v_pdir = tk.StringVar(value=DEFAULT_BUILD["project_dir"])
         self.v_reuse = tk.BooleanVar(value=False)
+        self.v_nonmodel = tk.BooleanVar(value=False)
         for col, (label, var, width) in enumerate((
                 ("AEDT 版本", self.v_aedt, 10),
                 ("远端 IP（本机留空）", self.v_machine, 16),
@@ -2938,6 +2942,10 @@ class PanelApp:
                         variable=self.v_reuse,
                         command=self._on_build_option_changed).grid(
             row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        ttk.Checkbutton(adv, text="负片 non-model（可能丢网格）",
+                        variable=self.v_nonmodel,
+                        command=self._on_build_option_changed).grid(
+            row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
         buttons = ttk.Frame(outer)
         buttons.pack(fill="x", pady=(10, 0))
@@ -2964,6 +2972,7 @@ class PanelApp:
             opts["port"] = DEFAULT_BUILD["port"]
         opts["project_dir"] = self.v_pdir.get().strip()
         opts["reuse_project"] = bool(self.v_reuse.get())
+        opts["nonmodel"] = bool(self.v_nonmodel.get())
         if overrides:
             opts.update(overrides)
         return opts
@@ -3012,6 +3021,7 @@ class PanelApp:
         self.v_pdir.set(str(opts.get("project_dir",
                                      DEFAULT_BUILD["project_dir"])))
         self.v_reuse.set(bool(opts.get("reuse_project", False)))
+        self.v_nonmodel.set(bool(opts.get("nonmodel", False)))
         self.v_preset.set(self._detect_preset(opts))
 
     @staticmethod
@@ -4367,7 +4377,11 @@ def selftest() -> int:
         {"no_fillet": "yes", "fillet_after": False, "port": "bad",
          "arc": True, "fillet_um": "1.5"})
     assert snap["no_fillet"] is True and snap["port"] == DEFAULT_BUILD["port"]
+    assert snap["nonmodel"] is False
     assert "arc" not in snap and "fillet_um" not in snap
+    assert "--gap-nonmodel" not in build_cmd(dict(DEFAULT_BUILD, json="x.json"))
+    assert "--gap-nonmodel" in build_cmd(
+        dict(DEFAULT_BUILD, json="x.json", nonmodel=True))
     fast = apply_build_preset("快速冒烟")
     assert fast["solve"] is False and fast["bridges"] is False
     assert apply_build_preset("只建金属+地")["substrate"] is False

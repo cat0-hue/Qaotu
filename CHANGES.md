@@ -1,5 +1,17 @@
 # 变更说明
 
+## 2026-12-01 负片默认不再设 non-model
+
+- `build_hfss.py` 默认把 `--keep-etch` 留下的负片保持为 model sheet，并赋 10 µm
+  长度网格（`etch_model_and_mesh`）。只有 `--gap-nonmodel` 才把负片设为 non-model
+  （`etch_nonmodel_and_mesh`，可能丢网格）；`cfg["nonmodel"]` 默认 False。
+- `--gap-nonmodel` 以前只在 argparse 里、从未写进 cfg；现在 `cfg["nonmodel"]`
+  统一决定两条路径。
+- 页②“高级（一般不用改）”新增“负片 non-model（可能丢网格）”，默认关闭，
+  写进 `panel_build_state.json`；旧快照缺键按 False。
+- 默认模型的 82/82 倒角、571 桥、58/1771 对象数不变。内网建模后确认负片仍是
+  model sheet，且日志里有 `[网格] ...（model sheet）`。
+
 ## 2026-12-01 GUI 页①模型驱动：阵列 / PF 参数区 + `--pf-json`
 
 - 页①顶部“设计样片”改为“模型”下拉（阵列 / PF），下方只显示对应参数区；

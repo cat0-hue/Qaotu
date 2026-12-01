@@ -101,6 +101,7 @@ CONFIG = {
     "verify_booleans": False,
     "fillet_probe": False,
     "color": True,
+    "nonmodel": False,
 }
 
 AIR_PAD_UM = 1500.0
@@ -613,8 +614,9 @@ def _object_attributes(name=None, material=None, flags=""):
     """只负责创建时的显示属性和介质默认值，不把 Sheet 的 PEC 边界伪装成材料。"""
     name = name or "pyaedt_sheet"
     _rgb, _tr = _color_for(name)
-    # 注意：参考实现**不把负片设成 non-model**（注释：non-model 可能丢网格），
-    # 所以这里 flags 保持默认空值，负片仍作为 model sheet + 10 µm 长度网格。
+    # 负片默认保持 model sheet + 10 µm 长度网格（etch_model_and_mesh）；
+    # 只有 --gap-nonmodel 时才设 non-model（etch_nonmodel_and_mesh）。
+    # 所以这里 flags 保持默认空值。
     m = (material or "").strip()
     if not m or m.lower() == "vacuum":
         if name.startswith(("Base_Silicon", "Flip_Silicon")):
@@ -1969,12 +1971,31 @@ def raw_length_op(hfss, name, objects, max_length="10um"):
     return name
 
 
+def etch_model_and_mesh(hfss, names, mesh="10um"):
+    """负片保持 model sheet，并赋 10 µm 长度网格（默认路径）。
+
+    pyaedt 的 ``assign_length_mesh`` 要求对象是 model sheet。负片默认就是
+    model，这里显式回写一次，再逐个赋网格。
+    """
+    done = []
+    for n in names:
+        try:
+            hfss.modeler[n].is_model = True
+            hfss.mesh.assign_length_mesh([n], inside_selection=False,
+                                         maximum_length=mesh,
+                                         name=f"Gap_Mesh_{n}")
+            print(f"[网格] {n}：Length Based {mesh}（model sheet）")
+            done.append(n)
+        except Exception as exc:                        # noqa: BLE001
+            print(f"[网格] {n} 失败 {type(exc).__name__}: {exc}")
+    return done
+
+
 def etch_nonmodel_and_mesh(hfss, names, mesh="10um"):
-    """负片设 non-model + 10 µm 长度网格（照参考实现 L1143-1152 的做法）。
+    """负片设 non-model + 10 µm 长度网格（只有 ``--gap-nonmodel`` 走这里）。
 
     关键：pyaedt 的属性是 **``is_model = False``**（不是 ``is_non_model = True``，
-    后者对 sheet 不生效）。参考实现的第一选择就是 non-model + 原始 AssignLengthOp，
-    失败才退回 model + assign_length_mesh。
+    后者对 sheet 不生效）。原始 AssignLengthOp 失败时退回 model sheet。
     """
     done, failed = [], []
     for n in names:
@@ -2007,15 +2028,7 @@ def etch_nonmodel_and_mesh(hfss, names, mesh="10um"):
                     pass
         except Exception as exc:                        # noqa: BLE001
             print(f"[网格] 原始 AssignLengthOp 失败 {type(exc).__name__}: {exc}，改回 model")
-            for n in done:
-                try:
-                    hfss.modeler[n].is_model = True
-                    hfss.mesh.assign_length_mesh([n], inside_selection=False,
-                                                 maximum_length=mesh,
-                                                 name=f"Gap_Mesh_{n}")
-                    print(f"[网格] {n}：Length Based {mesh}（model sheet）")
-                except Exception as exc2:               # noqa: BLE001
-                    print(f"[网格] {n} 失败 {type(exc2).__name__}: {exc2}")
+            etch_model_and_mesh(hfss, done, mesh)
     if failed:
         print(f"[etch] 未能设为 non-model: {failed}")
     return done
@@ -3318,13 +3331,19 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
             _render_boxes(hfss, netlist, with_substrate, with_airbox, failures, cfg)
         _perf_record(timings, "boxes", time.perf_counter() - t,
                      substrate=with_substrate, airbox=with_airbox)
-        # ---- 负片 non-model + 网格（几何全部建完后，与旧路径同序） ----
+        # ---- 负片网格（几何全部建完后，与旧路径同序） ----
+        # 默认 model sheet + 10 µm 网格；只有 cfg["nonmodel"]（--gap-nonmodel）
+        # 才设 non-model，可能丢网格。
         t = time.perf_counter()
         if etch_keep:
             _alive = set(_all_object_names(hfss))
             _ets = [n for n in etch_keep if n in _alive]
             if _ets:
-                etch_nonmodel_and_mesh(hfss, _ets, f"{cfg.get('etch_mesh_um', 10.0):.0f}um")
+                _mesh = f"{cfg.get('etch_mesh_um', 10.0):.0f}um"
+                if cfg.get("nonmodel"):
+                    etch_nonmodel_and_mesh(hfss, _ets, _mesh)
+                else:
+                    etch_model_and_mesh(hfss, _ets, _mesh)
         _perf_record(timings, "etch_mesh", time.perf_counter() - t, kept=len(etch_keep))
         # ---- 求解设置：Eigenmode Setup1（只建 setup，不 analyze） ----
         t = time.perf_counter()
@@ -3602,7 +3621,7 @@ def main(argv=None) -> int:
     ap.add_argument("--audit-boundaries", action="store_true",
                     help="打印 AEDT 里真实存在的边界（较慢，默认关）")
     ap.add_argument("--gap-nonmodel", action="store_true",
-                    help="把负片设为 non-model（参考实现默认不做：可能丢网格）")
+                    help="默认关闭；开启后负片设为 non-model，可能丢网格")
     ap.add_argument("--keep-etch", action="store_true",
                     help="相减后保留负片 sheet（默认删除）")
     ap.add_argument("--raw-etch", action="store_true",
@@ -3682,6 +3701,7 @@ def _main_netlist(args) -> int:
                machine=args.machine, port=args.port, color=args.color,
                port_termination=args.port_termination, port_ohm=args.port_ohm,
                keep_etch=args.keep_etch, raw_etch=args.raw_etch,
+               nonmodel=bool(args.gap_nonmodel),
                close_desktop=args.close_desktop,
                non_graphical=bool(args.non_graphical), connect=True, release=False,
                reuse_project=bool(args.reuse_project), solve=bool(args.solve), eigen_min_ghz=args.eigen_min_ghz,
