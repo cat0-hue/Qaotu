@@ -70,12 +70,14 @@ SAMPLE_DESIGNS = {
     "sample": "单腔小样",
     "swapped": "换组件",
     "transmon": "换比特结构",
+    "pf_only": "只建 PF",
 }
 SAMPLE_FILES = {
     "u10": "u10_netlist.json",
     "sample": "sample_netlist.json",
     "swapped": "swapped_netlist.json",
     "transmon": "transmon_swap_netlist.json",
+    "pf_only": "pf_only_netlist.json",
 }
 
 

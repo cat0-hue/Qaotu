@@ -1,0 +1,1925 @@
+{
+ "format": "qaotu-netlist",
+ "version": 1,
+ "meta": {
+  "format": "qaotu-netlist",
+  "version": 1,
+  "n_units": 0,
+  "N": 0,
+  "units": "um"
+ },
+ "units": {
+  "length": "um"
+ },
+ "variables": {},
+ "instances": [
+  {
+   "name": "pf",
+   "kind": "purcell_filter",
+   "object_name": "pf",
+   "chip": "C_chip",
+   "layer": "C",
+   "etch_group": "etch_C_chip",
+   "z_um": 0.0,
+   "pos_x_um": 0.0,
+   "pos_y_um": 0.0,
+   "orientation_deg": 0.0,
+   "L_bus_um": 30000.0,
+   "L_ext_um": 4200.0,
+   "w_um": 10.0,
+   "gap_bus_um": 5.0,
+   "w_stub_um": 20.0,
+   "gap_stub_um": 3.0,
+   "d_um": 100.0,
+   "R_um": 50.0,
+   "n_stubs": 4,
+   "stub_offset_um": 4000.0,
+   "L1_um": 11280.0,
+   "L2_um": 11280.0,
+   "L3_um": 11280.0,
+   "L4_um": 11280.0,
+   "already_radiused": [
+    "pf_stub_R"
+   ],
+   "segments": [
+    {
+     "id": "feed_L",
+     "kind": "straight",
+     "role": "bus",
+     "x0_um": -19200.0,
+     "x1_um": -15000.0,
+     "y_um": 0.0,
+     "width_um": 10.0,
+     "gap_um": 5.0,
+     "already_radiused": false
+    },
+    {
+     "id": "feed_M",
+     "kind": "straight",
+     "role": "bus",
+     "x0_um": -15000.0,
+     "x1_um": 15000.0,
+     "y_um": 0.0,
+     "width_um": 10.0,
+     "gap_um": 5.0,
+     "already_radiused": false
+    },
+    {
+     "id": "feed_R",
+     "kind": "straight",
+     "role": "bus",
+     "x0_um": 15000.0,
+     "x1_um": 19200.0,
+     "y_um": 0.0,
+     "width_um": 10.0,
+     "gap_um": 5.0,
+     "already_radiused": false
+    },
+    {
+     "id": "stub1",
+     "kind": "stub",
+     "role": "stub",
+     "xj_um": -15000.0,
+     "length_um": 11280.0,
+     "side": -1,
+     "sy": 1,
+     "d_um": 100.0,
+     "R_um": 50.0,
+     "width_um": 20.0,
+     "gap_um": 3.0,
+     "butt_join": "bus_edge",
+     "already_radiused": [
+      "pf_stub_R"
+     ]
+    },
+    {
+     "id": "stub2",
+     "kind": "stub",
+     "role": "stub",
+     "xj_um": 15000.0,
+     "length_um": 11280.0,
+     "side": 1,
+     "sy": 1,
+     "d_um": 100.0,
+     "R_um": 50.0,
+     "width_um": 20.0,
+     "gap_um": 3.0,
+     "butt_join": "bus_edge",
+     "already_radiused": [
+      "pf_stub_R"
+     ]
+    },
+    {
+     "id": "stub3",
+     "kind": "stub",
+     "role": "stub",
+     "xj_um": -19000.0,
+     "length_um": 11280.0,
+     "side": -1,
+     "sy": -1,
+     "d_um": 100.0,
+     "R_um": 50.0,
+     "width_um": 20.0,
+     "gap_um": 3.0,
+     "butt_join": "bus_edge",
+     "already_radiused": [
+      "pf_stub_R"
+     ]
+    },
+    {
+     "id": "stub4",
+     "kind": "stub",
+     "role": "stub",
+     "xj_um": 19000.0,
+     "length_um": 11280.0,
+     "side": 1,
+     "sy": -1,
+     "d_um": 100.0,
+     "R_um": 50.0,
+     "width_um": 20.0,
+     "gap_um": 3.0,
+     "butt_join": "bus_edge",
+     "already_radiused": [
+      "pf_stub_R"
+     ]
+    }
+   ],
+   "sheets": [
+    {
+     "name": "bus_pf",
+     "member": "bus",
+     "subtract": false,
+     "segments": [
+      {
+       "type": "line",
+       "p0": [
+        -19200.0,
+        -5.0
+       ],
+       "p1": [
+        19200.0,
+        -5.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        19200.0,
+        -5.0
+       ],
+       "p1": [
+        19200.0,
+        5.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        19200.0,
+        5.0
+       ],
+       "p1": [
+        -19200.0,
+        5.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        -19200.0,
+        5.0
+       ],
+       "p1": [
+        -19200.0,
+        -5.0
+       ]
+      }
+     ]
+    },
+    {
+     "name": "gap_bus_pf",
+     "member": null,
+     "subtract": true,
+     "segments": [
+      {
+       "type": "line",
+       "p0": [
+        -19205.0,
+        -10.0
+       ],
+       "p1": [
+        19205.0,
+        -10.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        19205.0,
+        -10.0
+       ],
+       "p1": [
+        19205.0,
+        10.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        19205.0,
+        10.0
+       ],
+       "p1": [
+        -19205.0,
+        10.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        -19205.0,
+        10.0
+       ],
+       "p1": [
+        -19205.0,
+        -10.0
+       ]
+      }
+     ]
+    },
+    {
+     "name": "stub1_pf",
+     "member": "stub1",
+     "subtract": false,
+     "segments": [
+      {
+       "type": "line",
+       "p0": [
+        -15010.0,
+        5.0
+       ],
+       "p1": [
+        -15010.0,
+        50.0
+       ]
+      },
+      {
+       "type": "arc",
+       "c": [
+        -15050.0,
+        50.0
+       ],
+       "r": 40.0,
+       "a0": 0.0,
+       "a1": 1.5707963267948966,
+       "ccw": true
+      },
+      {
+       "type": "line",
+       "p0": [
+        -15050.0,
+        90.0
+       ],
+       "p1": [
+        -26201.460183660256,
+        90.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        -26201.460183660256,
+        90.0
+       ],
+       "p1": [
+        -26201.460183660256,
+        110.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        -26201.460183660256,
+        110.0
+       ],
+       "p1": [
+        -15050.0,
+        110.0
+       ]
+      },
+      {
+       "type": "arc",
+       "c": [
+        -15050.0,
+        50.0
+       ],
+       "r": 60.0,
+       "a0": 1.5707963267948966,
+       "a1": 0.0,
+       "ccw": false
+      },
+      {
+       "type": "line",
+       "p0": [
+        -14990.0,
+        50.0
+       ],
+       "p1": [
+        -14990.0,
+        5.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        -14990.0,
+        5.0
+       ],
+       "p1": [
+        -15010.0,
+        5.0
+       ]
+      }
+     ]
+    },
+    {
+     "name": "gap_stub1_pf",
+     "member": null,
+     "subtract": true,
+     "segments": [
+      {
+       "type": "line",
+       "p0": [
+        -15013.0,
+        0.0
+       ],
+       "p1": [
+        -15013.0,
+        50.0
+       ]
+      },
+      {
+       "type": "arc",
+       "c": [
+        -15050.0,
+        50.0
+       ],
+       "r": 37.0,
+       "a0": 0.0,
+       "a1": 1.5707963267948966,
+       "ccw": true
+      },
+      {
+       "type": "line",
+       "p0": [
+        -15050.0,
+        87.0
+       ],
+       "p1": [
+        -26201.460183660256,
+        87.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        -26201.460183660256,
+        87.0
+       ],
+       "p1": [
+        -26201.460183660256,
+        113.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        -26201.460183660256,
+        113.0
+       ],
+       "p1": [
+        -15050.0,
+        113.0
+       ]
+      },
+      {
+       "type": "arc",
+       "c": [
+        -15050.0,
+        50.0
+       ],
+       "r": 63.0,
+       "a0": 1.5707963267948966,
+       "a1": 0.0,
+       "ccw": false
+      },
+      {
+       "type": "line",
+       "p0": [
+        -14987.0,
+        50.0
+       ],
+       "p1": [
+        -14987.0,
+        0.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        -14987.0,
+        0.0
+       ],
+       "p1": [
+        -15013.0,
+        0.0
+       ]
+      }
+     ]
+    },
+    {
+     "name": "stub2_pf",
+     "member": "stub2",
+     "subtract": false,
+     "segments": [
+      {
+       "type": "line",
+       "p0": [
+        15010.0,
+        5.0
+       ],
+       "p1": [
+        15010.0,
+        50.0
+       ]
+      },
+      {
+       "type": "arc",
+       "c": [
+        15050.0,
+        50.0
+       ],
+       "r": 40.0,
+       "a0": 3.141592653589793,
+       "a1": 1.5707963267948966,
+       "ccw": false
+      },
+      {
+       "type": "line",
+       "p0": [
+        15050.0,
+        90.0
+       ],
+       "p1": [
+        26201.460183660256,
+        90.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        26201.460183660256,
+        90.0
+       ],
+       "p1": [
+        26201.460183660256,
+        110.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        26201.460183660256,
+        110.0
+       ],
+       "p1": [
+        15050.0,
+        110.0
+       ]
+      },
+      {
+       "type": "arc",
+       "c": [
+        15050.0,
+        50.0
+       ],
+       "r": 60.0,
+       "a0": 1.5707963267948966,
+       "a1": 3.141592653589793,
+       "ccw": true
+      },
+      {
+       "type": "line",
+       "p0": [
+        14990.0,
+        50.0
+       ],
+       "p1": [
+        14990.0,
+        5.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        14990.0,
+        5.0
+       ],
+       "p1": [
+        15010.0,
+        5.0
+       ]
+      }
+     ]
+    },
+    {
+     "name": "gap_stub2_pf",
+     "member": null,
+     "subtract": true,
+     "segments": [
+      {
+       "type": "line",
+       "p0": [
+        15013.0,
+        0.0
+       ],
+       "p1": [
+        15013.0,
+        50.0
+       ]
+      },
+      {
+       "type": "arc",
+       "c": [
+        15050.0,
+        50.0
+       ],
+       "r": 37.0,
+       "a0": 3.141592653589793,
+       "a1": 1.5707963267948966,
+       "ccw": false
+      },
+      {
+       "type": "line",
+       "p0": [
+        15050.0,
+        87.0
+       ],
+       "p1": [
+        26201.460183660256,
+        87.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        26201.460183660256,
+        87.0
+       ],
+       "p1": [
+        26201.460183660256,
+        113.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        26201.460183660256,
+        113.0
+       ],
+       "p1": [
+        15050.0,
+        113.0
+       ]
+      },
+      {
+       "type": "arc",
+       "c": [
+        15050.0,
+        50.0
+       ],
+       "r": 63.0,
+       "a0": 1.5707963267948966,
+       "a1": 3.141592653589793,
+       "ccw": true
+      },
+      {
+       "type": "line",
+       "p0": [
+        14987.0,
+        50.0
+       ],
+       "p1": [
+        14987.0,
+        0.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        14987.0,
+        0.0
+       ],
+       "p1": [
+        15013.0,
+        0.0
+       ]
+      }
+     ]
+    },
+    {
+     "name": "stub3_pf",
+     "member": "stub3",
+     "subtract": false,
+     "segments": [
+      {
+       "type": "line",
+       "p0": [
+        -19010.0,
+        -5.0
+       ],
+       "p1": [
+        -19010.0,
+        -50.0
+       ]
+      },
+      {
+       "type": "arc",
+       "c": [
+        -19050.0,
+        -50.0
+       ],
+       "r": 40.0,
+       "a0": 0.0,
+       "a1": -1.5707963267948966,
+       "ccw": false
+      },
+      {
+       "type": "line",
+       "p0": [
+        -19050.0,
+        -90.0
+       ],
+       "p1": [
+        -30201.460183660256,
+        -90.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        -30201.460183660256,
+        -90.0
+       ],
+       "p1": [
+        -30201.460183660256,
+        -110.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        -30201.460183660256,
+        -110.0
+       ],
+       "p1": [
+        -19050.0,
+        -110.0
+       ]
+      },
+      {
+       "type": "arc",
+       "c": [
+        -19050.0,
+        -50.0
+       ],
+       "r": 60.0,
+       "a0": -1.5707963267948966,
+       "a1": 0.0,
+       "ccw": true
+      },
+      {
+       "type": "line",
+       "p0": [
+        -18990.0,
+        -50.0
+       ],
+       "p1": [
+        -18990.0,
+        -5.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        -18990.0,
+        -5.0
+       ],
+       "p1": [
+        -19010.0,
+        -5.0
+       ]
+      }
+     ]
+    },
+    {
+     "name": "gap_stub3_pf",
+     "member": null,
+     "subtract": true,
+     "segments": [
+      {
+       "type": "line",
+       "p0": [
+        -19013.0,
+        0.0
+       ],
+       "p1": [
+        -19013.0,
+        -50.0
+       ]
+      },
+      {
+       "type": "arc",
+       "c": [
+        -19050.0,
+        -50.0
+       ],
+       "r": 37.0,
+       "a0": 0.0,
+       "a1": -1.5707963267948966,
+       "ccw": false
+      },
+      {
+       "type": "line",
+       "p0": [
+        -19050.0,
+        -87.0
+       ],
+       "p1": [
+        -30201.460183660256,
+        -87.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        -30201.460183660256,
+        -87.0
+       ],
+       "p1": [
+        -30201.460183660256,
+        -113.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        -30201.460183660256,
+        -113.0
+       ],
+       "p1": [
+        -19050.0,
+        -113.0
+       ]
+      },
+      {
+       "type": "arc",
+       "c": [
+        -19050.0,
+        -50.0
+       ],
+       "r": 63.0,
+       "a0": -1.5707963267948966,
+       "a1": 0.0,
+       "ccw": true
+      },
+      {
+       "type": "line",
+       "p0": [
+        -18987.0,
+        -50.0
+       ],
+       "p1": [
+        -18987.0,
+        0.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        -18987.0,
+        0.0
+       ],
+       "p1": [
+        -19013.0,
+        0.0
+       ]
+      }
+     ]
+    },
+    {
+     "name": "stub4_pf",
+     "member": "stub4",
+     "subtract": false,
+     "segments": [
+      {
+       "type": "line",
+       "p0": [
+        19010.0,
+        -5.0
+       ],
+       "p1": [
+        19010.0,
+        -50.0
+       ]
+      },
+      {
+       "type": "arc",
+       "c": [
+        19050.0,
+        -50.0
+       ],
+       "r": 40.0,
+       "a0": -3.141592653589793,
+       "a1": -1.5707963267948966,
+       "ccw": true
+      },
+      {
+       "type": "line",
+       "p0": [
+        19050.0,
+        -90.0
+       ],
+       "p1": [
+        30201.460183660256,
+        -90.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        30201.460183660256,
+        -90.0
+       ],
+       "p1": [
+        30201.460183660256,
+        -110.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        30201.460183660256,
+        -110.0
+       ],
+       "p1": [
+        19050.0,
+        -110.0
+       ]
+      },
+      {
+       "type": "arc",
+       "c": [
+        19050.0,
+        -50.0
+       ],
+       "r": 60.0,
+       "a0": -1.5707963267948966,
+       "a1": -3.141592653589793,
+       "ccw": false
+      },
+      {
+       "type": "line",
+       "p0": [
+        18990.0,
+        -50.0
+       ],
+       "p1": [
+        18990.0,
+        -5.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        18990.0,
+        -5.0
+       ],
+       "p1": [
+        19010.0,
+        -5.0
+       ]
+      }
+     ]
+    },
+    {
+     "name": "gap_stub4_pf",
+     "member": null,
+     "subtract": true,
+     "segments": [
+      {
+       "type": "line",
+       "p0": [
+        19013.0,
+        0.0
+       ],
+       "p1": [
+        19013.0,
+        -50.0
+       ]
+      },
+      {
+       "type": "arc",
+       "c": [
+        19050.0,
+        -50.0
+       ],
+       "r": 37.0,
+       "a0": -3.141592653589793,
+       "a1": -1.5707963267948966,
+       "ccw": true
+      },
+      {
+       "type": "line",
+       "p0": [
+        19050.0,
+        -87.0
+       ],
+       "p1": [
+        30201.460183660256,
+        -87.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        30201.460183660256,
+        -87.0
+       ],
+       "p1": [
+        30201.460183660256,
+        -113.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        30201.460183660256,
+        -113.0
+       ],
+       "p1": [
+        19050.0,
+        -113.0
+       ]
+      },
+      {
+       "type": "arc",
+       "c": [
+        19050.0,
+        -50.0
+       ],
+       "r": 63.0,
+       "a0": -1.5707963267948966,
+       "a1": -3.141592653589793,
+       "ccw": false
+      },
+      {
+       "type": "line",
+       "p0": [
+        18987.0,
+        -50.0
+       ],
+       "p1": [
+        18987.0,
+        0.0
+       ]
+      },
+      {
+       "type": "line",
+       "p0": [
+        18987.0,
+        0.0
+       ],
+       "p1": [
+        19013.0,
+        0.0
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ ],
+ "segments": [
+  {
+   "id": "feed_L",
+   "kind": "straight",
+   "role": "bus",
+   "x0_um": -19200.0,
+   "x1_um": -15000.0,
+   "y_um": 0.0,
+   "width_um": 10.0,
+   "gap_um": 5.0,
+   "already_radiused": false,
+   "name": "feed_L",
+   "instance": "pf"
+  },
+  {
+   "id": "feed_M",
+   "kind": "straight",
+   "role": "bus",
+   "x0_um": -15000.0,
+   "x1_um": 15000.0,
+   "y_um": 0.0,
+   "width_um": 10.0,
+   "gap_um": 5.0,
+   "already_radiused": false,
+   "name": "feed_M",
+   "instance": "pf"
+  },
+  {
+   "id": "feed_R",
+   "kind": "straight",
+   "role": "bus",
+   "x0_um": 15000.0,
+   "x1_um": 19200.0,
+   "y_um": 0.0,
+   "width_um": 10.0,
+   "gap_um": 5.0,
+   "already_radiused": false,
+   "name": "feed_R",
+   "instance": "pf"
+  },
+  {
+   "id": "stub1",
+   "kind": "stub",
+   "role": "stub",
+   "xj_um": -15000.0,
+   "length_um": 11280.0,
+   "side": -1,
+   "sy": 1,
+   "d_um": 100.0,
+   "R_um": 50.0,
+   "width_um": 20.0,
+   "gap_um": 3.0,
+   "butt_join": "bus_edge",
+   "already_radiused": [
+    "pf_stub_R"
+   ],
+   "name": "stub1",
+   "instance": "pf"
+  },
+  {
+   "id": "stub2",
+   "kind": "stub",
+   "role": "stub",
+   "xj_um": 15000.0,
+   "length_um": 11280.0,
+   "side": 1,
+   "sy": 1,
+   "d_um": 100.0,
+   "R_um": 50.0,
+   "width_um": 20.0,
+   "gap_um": 3.0,
+   "butt_join": "bus_edge",
+   "already_radiused": [
+    "pf_stub_R"
+   ],
+   "name": "stub2",
+   "instance": "pf"
+  },
+  {
+   "id": "stub3",
+   "kind": "stub",
+   "role": "stub",
+   "xj_um": -19000.0,
+   "length_um": 11280.0,
+   "side": -1,
+   "sy": -1,
+   "d_um": 100.0,
+   "R_um": 50.0,
+   "width_um": 20.0,
+   "gap_um": 3.0,
+   "butt_join": "bus_edge",
+   "already_radiused": [
+    "pf_stub_R"
+   ],
+   "name": "stub3",
+   "instance": "pf"
+  },
+  {
+   "id": "stub4",
+   "kind": "stub",
+   "role": "stub",
+   "xj_um": 19000.0,
+   "length_um": 11280.0,
+   "side": 1,
+   "sy": -1,
+   "d_um": 100.0,
+   "R_um": 50.0,
+   "width_um": 20.0,
+   "gap_um": 3.0,
+   "butt_join": "bus_edge",
+   "already_radiused": [
+    "pf_stub_R"
+   ],
+   "name": "stub4",
+   "instance": "pf"
+  },
+  {
+   "id": "bus",
+   "name": "bus",
+   "role": "bus",
+   "parts": [
+    "feed_L",
+    "feed_M",
+    "feed_R"
+   ]
+  }
+ ],
+ "connections": [],
+ "splice": {
+  "merge_groups": [
+   {
+    "name": "pf_metal",
+    "description": "stub → bus → ground",
+    "pairwise_unite": true,
+    "members": [
+     "stub1",
+     "stub2",
+     "stub3",
+     "stub4",
+     "bus",
+     "ground_C_chip"
+    ],
+    "order": [
+     "stub1",
+     "stub2",
+     "stub3",
+     "stub4",
+     "bus",
+     "ground_C_chip"
+    ]
+   },
+   {
+    "name": "q_layer",
+    "unite_with": null,
+    "note": "Q 层金属不与地 unite"
+   }
+  ],
+  "merge_order": [
+   "stub1",
+   "stub2",
+   "stub3",
+   "stub4",
+   "bus",
+   "ground_C_chip"
+  ],
+  "pairwise_unite": true,
+  "notes": "渲染端先减负片，再按 members 两两 unite（支节→总线→地）",
+  "keepouts": [],
+  "seed_cs": [
+   {
+    "segment": "feed_L",
+    "seed": {
+     "s0_um": -19100.0,
+     "y_um": 0.0
+    },
+    "n": 21,
+    "pitch": 200.0
+   },
+   {
+    "segment": "feed_M",
+    "seed": {
+     "s0_um": -14900.0,
+     "y_um": 0.0
+    },
+    "n": 150,
+    "pitch": 200.0
+   },
+   {
+    "segment": "feed_R",
+    "seed": {
+     "s0_um": 15100.0,
+     "y_um": 0.0
+    },
+    "n": 21,
+    "pitch": 200.0
+   },
+   {
+    "segment": "stub1",
+    "seed": {
+     "s0_um": -26125.730092,
+     "y_um": 100.0
+    },
+    "n": 56,
+    "pitch": 200.0
+   },
+   {
+    "segment": "stub2",
+    "seed": {
+     "s0_um": 15125.730092,
+     "y_um": 100.0
+    },
+    "n": 56,
+    "pitch": 200.0
+   },
+   {
+    "segment": "stub3",
+    "seed": {
+     "s0_um": -30125.730092,
+     "y_um": -100.0
+    },
+    "n": 56,
+    "pitch": 200.0
+   },
+   {
+    "segment": "stub4",
+    "seed": {
+     "s0_um": 19125.730092,
+     "y_um": -100.0
+    },
+    "n": 56,
+    "pitch": 200.0
+   }
+  ],
+  "fillet": {
+   "radius_um": 1.5,
+   "after": "unite",
+   "method": "feature_class",
+   "classes": [
+    {
+     "class": "res_shorted_end_ground",
+     "radius_um": 1.5,
+     "after": "unite_ground",
+     "per": "unit",
+     "count_per": 2
+    },
+    {
+     "class": "cbit_gap_CD",
+     "radius_um": 1.5,
+     "after": "unite_ground",
+     "per": "unit",
+     "count_per": 2
+    },
+    {
+     "class": "tip_23deg",
+     "radius_um": 1.5,
+     "after": "unite_ground",
+     "per": "unit",
+     "count_per": 1
+    },
+    {
+     "class": "stub_tip_ground",
+     "radius_um": 1.5,
+     "after": "unite_ground",
+     "per": "stub",
+     "count_per": 2
+    },
+    {
+     "class": "stub_tip_metal",
+     "radius_um": 1.5,
+     "after": "unite_ground",
+     "per": "stub",
+     "count_per": 2
+    },
+    {
+     "class": "stub_base_gap_CD",
+     "radius_um": 1.5,
+     "after": "unite_ground",
+     "per": "stub",
+     "count_per": 2
+    },
+    {
+     "class": "pf_metal_AB",
+     "radius_um": 1.5,
+     "after": "unite_ground",
+     "per": "stub",
+     "count_per": 2,
+     "method": "aedt_feature_edge"
+    }
+   ],
+   "pending": [],
+   "exclude": [
+    "already_radiused",
+    "turn_fillet_25um",
+    "cbit_neck_AB",
+    "pf_stub_R"
+   ]
+  },
+  "fillet_features": [
+   {
+    "class": "res_shorted_end_ground",
+    "radius_um": 1.5,
+    "after": "unite_ground",
+    "per": "unit",
+    "count_per": 2
+   },
+   {
+    "class": "cbit_gap_CD",
+    "radius_um": 1.5,
+    "after": "unite_ground",
+    "per": "unit",
+    "count_per": 2
+   },
+   {
+    "class": "tip_23deg",
+    "radius_um": 1.5,
+    "after": "unite_ground",
+    "per": "unit",
+    "count_per": 1
+   },
+   {
+    "class": "stub_tip_ground",
+    "radius_um": 1.5,
+    "after": "unite_ground",
+    "per": "stub",
+    "count_per": 2
+   },
+   {
+    "class": "stub_tip_metal",
+    "radius_um": 1.5,
+    "after": "unite_ground",
+    "per": "stub",
+    "count_per": 2
+   },
+   {
+    "class": "stub_base_gap_CD",
+    "radius_um": 1.5,
+    "after": "unite_ground",
+    "per": "stub",
+    "count_per": 2
+   },
+   {
+    "class": "pf_metal_AB",
+    "radius_um": 1.5,
+    "after": "unite_ground",
+    "per": "stub",
+    "count_per": 2,
+    "method": "aedt_feature_edge"
+   }
+  ],
+  "fillet_feature_classes": [
+   {
+    "class": "res_shorted_end_ground",
+    "radius_um": 1.5,
+    "after": "unite_ground",
+    "per": "unit",
+    "count_per": 2
+   },
+   {
+    "class": "cbit_gap_CD",
+    "radius_um": 1.5,
+    "after": "unite_ground",
+    "per": "unit",
+    "count_per": 2
+   },
+   {
+    "class": "tip_23deg",
+    "radius_um": 1.5,
+    "after": "unite_ground",
+    "per": "unit",
+    "count_per": 1
+   },
+   {
+    "class": "stub_tip_ground",
+    "radius_um": 1.5,
+    "after": "unite_ground",
+    "per": "stub",
+    "count_per": 2
+   },
+   {
+    "class": "stub_tip_metal",
+    "radius_um": 1.5,
+    "after": "unite_ground",
+    "per": "stub",
+    "count_per": 2
+   },
+   {
+    "class": "stub_base_gap_CD",
+    "radius_um": 1.5,
+    "after": "unite_ground",
+    "per": "stub",
+    "count_per": 2
+   },
+   {
+    "class": "pf_metal_AB",
+    "radius_um": 1.5,
+    "after": "unite_ground",
+    "per": "stub",
+    "count_per": 2,
+    "method": "aedt_feature_edge"
+   }
+  ],
+  "already_radiused": [
+   "turn_fillet_25um",
+   "cbit_neck_AB",
+   "pf_stub_R"
+  ],
+  "chip_extents": {
+   "margin_mm": 0.4,
+   "flip_covers_base_gap_mm": 0.15,
+   "min_size_mm": 2.0,
+   "top_inset_from_lbus": true,
+   "note": "计划数字；外形由渲染执行"
+  },
+  "n_stubs": 4,
+  "n_units": 0
+ },
+ "features": [
+  {
+   "class": "stub_tip_ground",
+   "owner": "stub1",
+   "chip": "C_chip",
+   "xy": [
+    -26201.460184,
+    87.0
+   ]
+  },
+  {
+   "class": "stub_tip_ground",
+   "owner": "stub1",
+   "chip": "C_chip",
+   "xy": [
+    -26201.460184,
+    113.0
+   ]
+  },
+  {
+   "class": "stub_tip_metal",
+   "owner": "stub1",
+   "chip": "C_chip",
+   "xy": [
+    -26201.460184,
+    90.0
+   ]
+  },
+  {
+   "class": "stub_tip_metal",
+   "owner": "stub1",
+   "chip": "C_chip",
+   "xy": [
+    -26201.460184,
+    110.0
+   ]
+  },
+  {
+   "class": "pf_metal_AB",
+   "owner": "stub1",
+   "chip": "C_chip",
+   "xy": [
+    -15010.0,
+    5.0
+   ]
+  },
+  {
+   "class": "pf_metal_AB",
+   "owner": "stub1",
+   "chip": "C_chip",
+   "xy": [
+    -14990.0,
+    5.0
+   ]
+  },
+  {
+   "class": "stub_base_gap_CD",
+   "owner": "stub1",
+   "chip": "C_chip",
+   "xy": [
+    -15013.0,
+    10.0
+   ]
+  },
+  {
+   "class": "stub_base_gap_CD",
+   "owner": "stub1",
+   "chip": "C_chip",
+   "xy": [
+    -14987.0,
+    10.0
+   ]
+  },
+  {
+   "class": "stub_tip_ground",
+   "owner": "stub2",
+   "chip": "C_chip",
+   "xy": [
+    26201.460184,
+    87.0
+   ]
+  },
+  {
+   "class": "stub_tip_ground",
+   "owner": "stub2",
+   "chip": "C_chip",
+   "xy": [
+    26201.460184,
+    113.0
+   ]
+  },
+  {
+   "class": "stub_tip_metal",
+   "owner": "stub2",
+   "chip": "C_chip",
+   "xy": [
+    26201.460184,
+    90.0
+   ]
+  },
+  {
+   "class": "stub_tip_metal",
+   "owner": "stub2",
+   "chip": "C_chip",
+   "xy": [
+    26201.460184,
+    110.0
+   ]
+  },
+  {
+   "class": "pf_metal_AB",
+   "owner": "stub2",
+   "chip": "C_chip",
+   "xy": [
+    14990.0,
+    5.0
+   ]
+  },
+  {
+   "class": "pf_metal_AB",
+   "owner": "stub2",
+   "chip": "C_chip",
+   "xy": [
+    15010.0,
+    5.0
+   ]
+  },
+  {
+   "class": "stub_base_gap_CD",
+   "owner": "stub2",
+   "chip": "C_chip",
+   "xy": [
+    14987.0,
+    10.0
+   ]
+  },
+  {
+   "class": "stub_base_gap_CD",
+   "owner": "stub2",
+   "chip": "C_chip",
+   "xy": [
+    15013.0,
+    10.0
+   ]
+  },
+  {
+   "class": "stub_tip_ground",
+   "owner": "stub3",
+   "chip": "C_chip",
+   "xy": [
+    -30201.460184,
+    -87.0
+   ]
+  },
+  {
+   "class": "stub_tip_ground",
+   "owner": "stub3",
+   "chip": "C_chip",
+   "xy": [
+    -30201.460184,
+    -113.0
+   ]
+  },
+  {
+   "class": "stub_tip_metal",
+   "owner": "stub3",
+   "chip": "C_chip",
+   "xy": [
+    -30201.460184,
+    -90.0
+   ]
+  },
+  {
+   "class": "stub_tip_metal",
+   "owner": "stub3",
+   "chip": "C_chip",
+   "xy": [
+    -30201.460184,
+    -110.0
+   ]
+  },
+  {
+   "class": "pf_metal_AB",
+   "owner": "stub3",
+   "chip": "C_chip",
+   "xy": [
+    -19010.0,
+    -5.0
+   ]
+  },
+  {
+   "class": "pf_metal_AB",
+   "owner": "stub3",
+   "chip": "C_chip",
+   "xy": [
+    -18990.0,
+    -5.0
+   ]
+  },
+  {
+   "class": "stub_base_gap_CD",
+   "owner": "stub3",
+   "chip": "C_chip",
+   "xy": [
+    -19013.0,
+    -10.0
+   ]
+  },
+  {
+   "class": "stub_base_gap_CD",
+   "owner": "stub3",
+   "chip": "C_chip",
+   "xy": [
+    -18987.0,
+    -10.0
+   ]
+  },
+  {
+   "class": "stub_tip_ground",
+   "owner": "stub4",
+   "chip": "C_chip",
+   "xy": [
+    30201.460184,
+    -87.0
+   ]
+  },
+  {
+   "class": "stub_tip_ground",
+   "owner": "stub4",
+   "chip": "C_chip",
+   "xy": [
+    30201.460184,
+    -113.0
+   ]
+  },
+  {
+   "class": "stub_tip_metal",
+   "owner": "stub4",
+   "chip": "C_chip",
+   "xy": [
+    30201.460184,
+    -90.0
+   ]
+  },
+  {
+   "class": "stub_tip_metal",
+   "owner": "stub4",
+   "chip": "C_chip",
+   "xy": [
+    30201.460184,
+    -110.0
+   ]
+  },
+  {
+   "class": "pf_metal_AB",
+   "owner": "stub4",
+   "chip": "C_chip",
+   "xy": [
+    18990.0,
+    -5.0
+   ]
+  },
+  {
+   "class": "pf_metal_AB",
+   "owner": "stub4",
+   "chip": "C_chip",
+   "xy": [
+    19010.0,
+    -5.0
+   ]
+  },
+  {
+   "class": "stub_base_gap_CD",
+   "owner": "stub4",
+   "chip": "C_chip",
+   "xy": [
+    18987.0,
+    -10.0
+   ]
+  },
+  {
+   "class": "stub_base_gap_CD",
+   "owner": "stub4",
+   "chip": "C_chip",
+   "xy": [
+    19013.0,
+    -10.0
+   ]
+  }
+ ],
+ "bridges": {
+  "mode": "seed_duplicate_along_line",
+  "layout_mode": "exact",
+  "pitch_um": 200.0,
+  "sizes": {
+   "24": {
+    "a": 23.0,
+    "b": 62.0,
+    "c": 15.0,
+    "d": 15.0,
+    "s": 24.0,
+    "h": 2.47
+   },
+   "36": {
+    "a": 33.0,
+    "b": 92.0,
+    "c": 25.0,
+    "d": 24.0,
+    "s": 34.0,
+    "h": 2.47
+   }
+  },
+  "seeds": [
+   {
+    "segment": "feed_L",
+    "group": "feed_L",
+    "interval": [
+     -19200.0,
+     -15000.0
+    ],
+    "end_clear_um": 0.0,
+    "pitch": 200.0,
+    "n": 21,
+    "seed": {
+     "s0_um": -19100.0,
+     "y_um": 0.0
+    },
+    "size_key": "24",
+    "orientation": "x",
+    "grid": "segment_fixed_pitch"
+   },
+   {
+    "segment": "feed_M",
+    "group": "feed_M",
+    "interval": [
+     -15000.0,
+     15000.0
+    ],
+    "end_clear_um": 0.0,
+    "pitch": 200.0,
+    "n": 150,
+    "seed": {
+     "s0_um": -14900.0,
+     "y_um": 0.0
+    },
+    "size_key": "24",
+    "orientation": "x",
+    "grid": "segment_fixed_pitch"
+   },
+   {
+    "segment": "feed_R",
+    "group": "feed_R",
+    "interval": [
+     15000.0,
+     19200.0
+    ],
+    "end_clear_um": 0.0,
+    "pitch": 200.0,
+    "n": 21,
+    "seed": {
+     "s0_um": 15100.0,
+     "y_um": 0.0
+    },
+    "size_key": "24",
+    "orientation": "x",
+    "grid": "segment_fixed_pitch"
+   },
+   {
+    "segment": "stub1",
+    "interval": [
+     -26201.460184,
+     -15050.0
+    ],
+    "end_clear_um": 0.0,
+    "pitch": 200.0,
+    "n": 56,
+    "seed": {
+     "s0_um": -26125.730092,
+     "y_um": 100.0
+    },
+    "size_key": "36",
+    "orientation": "x",
+    "group": "stub1",
+    "side": -1
+   },
+   {
+    "segment": "stub2",
+    "interval": [
+     15050.0,
+     26201.460184
+    ],
+    "end_clear_um": 0.0,
+    "pitch": 200.0,
+    "n": 56,
+    "seed": {
+     "s0_um": 15125.730092,
+     "y_um": 100.0
+    },
+    "size_key": "36",
+    "orientation": "x",
+    "group": "stub2",
+    "side": 1
+   },
+   {
+    "segment": "stub3",
+    "interval": [
+     -30201.460184,
+     -19050.0
+    ],
+    "end_clear_um": 0.0,
+    "pitch": 200.0,
+    "n": 56,
+    "seed": {
+     "s0_um": -30125.730092,
+     "y_um": -100.0
+    },
+    "size_key": "36",
+    "orientation": "x",
+    "group": "stub3",
+    "side": -1
+   },
+   {
+    "segment": "stub4",
+    "interval": [
+     19050.0,
+     30201.460184
+    ],
+    "end_clear_um": 0.0,
+    "pitch": 200.0,
+    "n": 56,
+    "seed": {
+     "s0_um": 19125.730092,
+     "y_um": -100.0
+    },
+    "size_key": "36",
+    "orientation": "x",
+    "group": "stub4",
+    "side": 1
+   }
+  ],
+  "keepouts": []
+ },
+ "ports": [
+  {
+   "name": "Port_pf_p1",
+   "attach": "pf.p1",
+   "chip": "C_chip",
+   "z0_ohm": 50.0,
+   "formula": {
+    "x_end_um": -19200.0,
+    "y_um": 0.0,
+    "width_um": 10.0,
+    "gap_um": 5.0,
+    "orientation": -1
+   }
+  },
+  {
+   "name": "Port_pf_p2",
+   "attach": "pf.p2",
+   "chip": "C_chip",
+   "z0_ohm": 50.0,
+   "formula": {
+    "x_end_um": 19200.0,
+    "y_um": 0.0,
+    "width_um": 10.0,
+    "gap_um": 5.0,
+    "orientation": 1
+   }
+  }
+ ],
+ "chips": {
+  "C_chip": {
+   "z_um": 0.0,
+   "substrate_um": 500.0,
+   "ground_plan_um": [
+    -30401.4602,
+    -313.0,
+    30401.4602,
+    313.0
+   ]
+  }
+ },
+ "hygiene": {
+  "method": "preboolean_collapse",
+  "threshold_um": 0.1,
+  "keep_min_edge_um": 3.0,
+  "when": "pre_boolean"
+ },
+ "replica_groups": [],
+ "derived": {
+  "n_units": 0,
+  "L_ext_um": 4200.0,
+  "L_bus_um": 30000.0,
+  "pitch_um": 2262.7419999999997
+ },
+ "merged_etches": []
+}

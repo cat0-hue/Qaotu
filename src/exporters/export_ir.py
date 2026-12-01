@@ -142,6 +142,21 @@ def export_transmon_swap_netlist(design=None, *, write: bool = False,
     return data
 
 
+def export_pf_only_netlist(design=None, *, write: bool = False,
+                           **kwargs) -> dict:
+    """只建 PF：assemble.build_pf_only() → 同一份 export_netlist。
+
+    设计里只有一个 PurcellFilter 实例、芯片只留 C_chip，没有任何 unit。
+    默认不写盘，``write=True`` 时写 ``out/pf_only_netlist.json``。
+    """
+    from ..designs.assemble import build_pf_only
+    data = export_netlist(design if design is not None
+                          else build_pf_only(), **kwargs)
+    if write:
+        _write_json(data, HANDOFF_DIR / "pf_only_netlist.json")
+    return data
+
+
 def minimum_clearance_um(netlist: dict, stage: str = "after_hygiene") -> float:
     """从网表几何算最小间隙（µm）。实现见 toolbox_metal/clearance.py。"""
     from ..toolbox_metal.clearance import minimum_clearance_um as _mc

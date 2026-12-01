@@ -590,3 +590,41 @@ def build_transmon_swap() -> DesignFlipChip:
 
     fit_chips(design)
     return design
+
+
+def build_pf_only() -> DesignFlipChip:
+    """只建 PurcellFilter：一个 PF 实例，芯片只留 C_chip。
+
+    ``DesignFlipChip`` 默认带 C_chip / Q_chip 两片；这份设计没有 Q 层内容，
+    直接把 Q_chip 从 ``design.chips`` 删掉。导出端随后只看到 C_chip 的地，
+    渲染端也只建 C_chip 的地面。PF 参数取自 ``spec.PF_OPTS``（与
+    ``build_u10`` 的 PF 同一套值），4 支节时同样把 L_ext 放大到能盖住
+    下排支节，保证下排两根不会被落在总线外。
+    """
+    design = DesignFlipChip({}, overwrite_enabled=True)
+    design.chips[BASE_CHIP]["size"]["size_z"] = f"-{SUBSTRATE_THICKNESS}"
+    # Q_chip 没有几何；留着会让导出端的“每芯片都要有包围盒”检查报错。
+    design.chips.pop(FLIP_CHIP, None)
+
+    pf_opts = dict(spec.PF_OPTS)
+    # 与 build_array 相同：4 支节时下排接点在 ±(L_bus/2 + stub_offset)，
+    # L_ext 必须伸到那里，否则下排两根支节落在总线外面（金属悬空）。
+    if int(pf_opts.get("n_stubs", 2)) == 4:
+        _off = float(design.parse_value(pf_opts.get("stub_offset", "200um")))
+        _need = _off + float(design.parse_value(spec.PF_BUS_EXT_MARGIN))
+        _cur = float(design.parse_value(pf_opts.get("L_ext", "2000um")))
+        if _cur < _need - 1e-9:
+            print(f"[pf-only] L_ext={_cur * 1e3:.1f} µm 盖不住下排支节 "
+                  f"(stub_offset={_off * 1e3:.1f} µm)，放大到 {_need * 1e3:.1f} µm")
+            pf_opts["L_ext"] = f"{_need * 1e3:.1f}um"
+    pf_opts.setdefault("chip", BASE_CHIP)
+    pf_opts.setdefault("pos_x", "0um")
+    pf_opts.setdefault("pos_y", "0um")
+
+    pf = PurcellFilter(design, "pf", options=pf_opts)
+    _declare(pf, "purcell_filter", None)
+    _declare_ports(pf, design, spec.PORT_PINS)
+    fit_chips(design)
+    print(f"[pf-only] PurcellFilter，n_stubs={pf_opts.get('n_stubs')}，"
+          f"L_bus={pf_opts.get('L_bus')}，L_ext={pf_opts.get('L_ext')}；仅 C_chip")
+    return design

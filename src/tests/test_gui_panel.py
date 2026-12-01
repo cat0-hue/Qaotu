@@ -304,6 +304,17 @@ def test_sample_export_cmd_uses_design_flag():
     assert P.SAMPLE_FILES["transmon"] == "transmon_swap_netlist.json"
 
 
+def test_sample_dropdown_includes_pf_only():
+    """页①样片下拉含“只建 PF”，导出走 --design pf_only。"""
+    assert "只建 PF" in P.SAMPLE_DESIGNS.values()
+    assert P.SAMPLE_DESIGNS["pf_only"] == "只建 PF"
+    assert P.SAMPLE_FILES["pf_only"] == "pf_only_netlist.json"
+    out = Path("scratch") / "pf_only_netlist.json"
+    cmd = P.sample_export_cmd("pf_only", out)
+    assert cmd[cmd.index("--design") + 1] == "pf_only"
+    assert cmd[cmd.index("--out") + 1] == str(out)
+
+
 # ------------------------------------------------------------------ 导出一致性
 def _freq_of(lengths=(4.2, 4.1, 4.0), targets=(7.0, 7.2, 7.4)):
     table = {round(float(l), 3): float(f) for l, f in zip(lengths, targets)}

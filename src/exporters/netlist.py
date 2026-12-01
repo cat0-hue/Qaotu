@@ -624,7 +624,9 @@ def _declared_components(design):
     返回 ``(pf_name, pf_comp, pf_meta, units, loose)``：``units`` 是
     ``[{"unit": i, "kinds": {kind: (name, comp, meta)}}]``，按 unit 升序；
     ``loose`` 是没有单元归属的 ``(name, comp, kind, meta)``，按声明顺序。
-    没有声明的组件不导出；声明冲突或缺少 PF/谐振器时报错。
+    没有声明的组件不导出；声明冲突或缺少 PF 时报错。单元不再强制要求
+    ``meander_hanger``，只要至少声明了一个组件；只剩 PF 的设计（无任何
+    unit）也允许，此时 ``units`` 为空列表。
     """
     declared = []
     seen = set()
@@ -661,11 +663,10 @@ def _declared_components(design):
     units = []
     for unit in sorted(by_unit):
         kinds = by_unit[unit]
-        if "meander_hanger" not in kinds:
-            raise ValueError(f"u{unit}: 缺 meander_hanger 声明（谐振器）")
+        if not kinds:
+            raise ValueError(f"u{unit}: 没有声明任何组件")
         units.append({"unit": unit, "kinds": kinds})
-    if not units:
-        raise ValueError("设计里没有任何 unit 声明")
+    # 只剩 PF 的设计没有任何 unit；units 为空由上层按 0 单元处理。
     return pf_name, pf_comp, pf_meta, units, loose
 
 
@@ -814,16 +815,19 @@ _merge_etches_impl = merge_etches
 def _connections(units: list[dict], pf_name: str) -> list[dict]:
     out = []
     for u in units:
-        res = u["kinds"]["meander_hanger"][0]
+        res = u["kinds"].get("meander_hanger")
+        if res is None:
+            # 没有 MeanderHanger 的单元没有 coupling/end 语义，跳过该单元。
+            continue
         cbit = u["kinds"].get("cbit")
         if cbit is not None:
             out.append({
-                "from": f"{res}.end",
+                "from": f"{res[0]}.end",
                 "to": f"{cbit[0]}.feed",
                 "rule": "centerline_align",
             })
         out.append({
-            "from": f"{res}.coupling",
+            "from": f"{res[0]}.coupling",
             "to": f"{pf_name}.bus",
             "rule": "coupled_not_united",
             "gap_from": "bus",
@@ -834,7 +838,8 @@ def _connections(units: list[dict], pf_name: str) -> list[dict]:
 def _splice(units: list[dict], pf: dict,
             keepouts=None, seed_cs=None) -> dict:
     n_units = len(units)
-    res_names = [u["kinds"]["meander_hanger"][0] for u in units]
+    res_names = [u["kinds"]["meander_hanger"][0] for u in units
+                 if "meander_hanger" in u["kinds"]]
     cbit_names = [u["kinds"]["cbit"][0] for u in units if "cbit" in u["kinds"]]
     stub_ids = [s["id"] for s in pf["segments"] if s["role"] == "stub"]
     bus_ids = [s["id"] for s in pf["segments"] if s["role"] == "bus"]
@@ -860,35 +865,40 @@ def _splice(units: list[dict], pf: dict,
          "method": "aedt_feature_edge"},
     ]
     pending = []
+    merge_groups = [
+        {
+            "name": "pf_metal",
+            "description": "stub → bus → ground",
+            "pairwise_unite": True,
+            "members": members,
+            "order": members,
+        },
+    ]
+    # 没有 MeanderHanger / Cbit 的设计（如只建 PF）不生成空成员组，
+    # 免得渲染端拿到只有 ground_C_chip 的组。
+    if res_names:
+        merge_groups.append({
+            "name": "res_short_ground",
+            "description": "谐振器耦合段近端与地共边（短路端）→ 与地 unite",
+            "pairwise_unite": True,
+            "members": res_names + ["ground_C_chip"],
+            "order": res_names + ["ground_C_chip"],
+        })
+    if cbit_names:
+        merge_groups.append({
+            "name": "cbit_pad_ground",
+            "description": "Cbit 焊盘经颈部接谐振器末端（与旧 JSON unite_with=ground_C_chip 一致）→ 与地 unite",
+            "pairwise_unite": True,
+            "members": [f"{n}.pad" for n in cbit_names] + ["ground_C_chip"],
+            "order": [f"{n}.pad" for n in cbit_names] + ["ground_C_chip"],
+        })
+    merge_groups.append({
+        "name": "q_layer",
+        "unite_with": None,
+        "note": "Q 层金属不与地 unite",
+    })
     return {
-        "merge_groups": [
-            {
-                "name": "pf_metal",
-                "description": "stub → bus → ground",
-                "pairwise_unite": True,
-                "members": members,
-                "order": members,
-            },
-            {
-                "name": "res_short_ground",
-                "description": "谐振器耦合段近端与地共边（短路端）→ 与地 unite",
-                "pairwise_unite": True,
-                "members": res_names + ["ground_C_chip"],
-                "order": res_names + ["ground_C_chip"],
-            },
-            {
-                "name": "cbit_pad_ground",
-                "description": "Cbit 焊盘经颈部接谐振器末端（与旧 JSON unite_with=ground_C_chip 一致）→ 与地 unite",
-                "pairwise_unite": True,
-                "members": [f"{n}.pad" for n in cbit_names] + ["ground_C_chip"],
-                "order": [f"{n}.pad" for n in cbit_names] + ["ground_C_chip"],
-            },
-            {
-                "name": "q_layer",
-                "unite_with": None,
-                "note": "Q 层金属不与地 unite",
-            },
-        ],
+        "merge_groups": merge_groups,
         "merge_order": members,
         "pairwise_unite": True,
         "notes": "渲染端先减负片，再按 members 两两 unite（支节→总线→地）",
@@ -1489,7 +1499,13 @@ def check_netlist_contract(data: dict) -> list[str]:
         bad.append("拼接声明必须与段写在同一份文件")
     if "instances" not in data or not data["instances"]:
         bad.append("缺段与实例")
-    if "connections" not in data or not data["connections"]:
+    if "connections" not in data:
+        bad.append("缺连接")
+    elif not data["connections"] and any(
+            i.get("kind") == "meander_hanger"
+            for i in data.get("instances") or []):
+        # 没有谐振器的设计（如只建 PF）没有谐振器–总线连接可写；只有出现
+        # MeanderHanger 时，空连接才说明导出漏了东西。
         bad.append("缺连接")
     if "bridges" not in data:
         bad.append("缺种子桥")

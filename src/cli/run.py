@@ -31,6 +31,7 @@ SAMPLE_DESIGN_FILES = {
     "sample": "sample_netlist.json",
     "swapped": "swapped_netlist.json",
     "transmon": "transmon_swap_netlist.json",
+    "pf_only": "pf_only_netlist.json",
 }
 
 
@@ -109,6 +110,7 @@ def cmd_export(args) -> int:
             "sample": export_ir.export_sample_netlist,
             "swapped": export_ir.export_swapped_netlist,
             "transmon": export_ir.export_transmon_swap_netlist,
+            "pf_only": export_ir.export_pf_only_netlist,
         }
         data = hooks[design](bridge_mode=args.bridge_mode)
         out = (Path(args.out) if args.out
@@ -208,7 +210,7 @@ def main(argv=None) -> int:
 
     p3 = sub.add_parser("export", help="③ 导出 JSON")
     p3.add_argument("--design", choices=("u10", "sample", "swapped",
-                                         "transmon"), default="u10",
+                                         "transmon", "pf_only"), default="u10",
                     help="u10=按 spec 默认；其余导出固定样片，忽略 --units 等")
     p3.add_argument("--units", type=int, default=spec.UNITS)
     p3.add_argument("--pitch", default=spec.PITCH)
