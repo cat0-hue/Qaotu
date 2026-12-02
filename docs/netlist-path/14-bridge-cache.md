@@ -1,6 +1,6 @@
 # 14 · 桥布局缓存
 
-> 状态：已实现，分支 `bridge-cache`，提交 `b92f7d1`；未合并 main。
+> 状态：已实现并合并 main（`b92f7d1`，合并提交 `2c9ffbc`）。
 > 缓存不改布桥规则，也不改几何。
 > 当前布桥见 [12-bridge-strategy.md](12-bridge-strategy.md)。
 > 区间计划见 [13-bridge-range-plan.md](13-bridge-range-plan.md)。

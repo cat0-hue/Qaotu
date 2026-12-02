@@ -1,7 +1,8 @@
 # 13 · 区间桥计划（设计与实施计划）
 
-> 状态：v1 已实现，分支 `bridge-range-plan`，提交 `966e38a`；未合并。
-> v1 只支持平移轴（臂长不变）。固定腔长 stage1 需要 plan bundle v2。
+> 状态：v1 已合并 main（`966e38a`，合并提交 `e48dbb8`）；v2 在
+> `bridge-range-plan` 上进行。v1 只支持平移轴（臂长不变）。固定腔长 stage1
+> 需要 plan bundle v2。
 > 基线 `be26ebe`，缓存 `b92f7d1`。现状布桥见 [12-bridge-strategy.md](12-bridge-strategy.md)，
 > 缓存见 [14-bridge-cache.md](14-bridge-cache.md)。
 > 目标：一套桥座覆盖一个扫参区间，桥层不再随参数跳，为原生 AEDT 扫参做离散层。

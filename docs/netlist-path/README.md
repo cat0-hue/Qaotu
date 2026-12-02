@@ -111,9 +111,9 @@ set PYTHONPATH=..;../..
 - 步骤 1（干净网表 + 构造计划）与步骤 2（`render_netlist` 联机建模）
   已完成；**步骤 3 尚未开始**。见 [CHANGES.md](../../CHANGES.md)。
 - 布桥现状见 [12-bridge-strategy.md](12-bridge-strategy.md)。布局缓存
-  [14-bridge-cache.md](14-bridge-cache.md) 已实现，分支 `bridge-cache`，未合并；
-  区间计划 [13-bridge-range-plan.md](13-bridge-range-plan.md) 下一阶段，和缓存并行，
-  代码在 `b92f7d1` 之后 rebase。
+  [14-bridge-cache.md](14-bridge-cache.md) 已合并 main；区间计划
+  [13-bridge-range-plan.md](13-bridge-range-plan.md) v1 已合并，v2 在
+  `bridge-range-plan` 上进行。
 - 联机结果记录于 2026-11-24（AEDT 2023 R1、PyAEDT 0.26.3）：
   无桥 58 个对象、有桥 1771 个对象、571 座桥板、74/74 倒角、
   Eigenmode Setup1、50 Ω RLC 端口；**未跑求解**。
