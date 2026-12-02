@@ -132,10 +132,23 @@ def cmd_export(args) -> int:
                 return 2
             kwargs["plan_anchor"] = args.plan_anchor
             kwargs["plan_edge_um"] = args.bridge_edge_um
+        plan_from = None
+        if getattr(args, "plan_from", None):
+            try:
+                plan_from = export_ir.load_plan_netlist(args.plan_from)
+            except ValueError as exc:
+                print(f"[参数] {exc}")
+                return 2
+            for key in ("plan_range", "plan_anchor", "plan_edge_um"):
+                kwargs.pop(key, None)
         if design == "pf_only":
             kwargs["pf_opts"] = export_ir.merge_pf_opts(
                 overrides, n=args.n, lbus=args.lbus, l_stub=args.l_stub)
         data = hooks[design](**kwargs)
+        if plan_from is not None:
+            export_ir.merge_plan_bundle(data, plan_from)
+            print(f"[plan] 复用锚点 {args.plan_from} 指纹 "
+                  f"{(data['bridges'].get('plan') or {}).get('fingerprint', '')}")
         out = (Path(args.out) if args.out
                else export_ir.HANDOFF_DIR / SAMPLE_DESIGN_FILES[design])
         export_ir._write_json(data, out)
@@ -177,6 +190,8 @@ def cmd_export(args) -> int:
                  "--bridge-edge-um", str(args.bridge_edge_um)]
         if args.plan_anchor is not None:
             argv += ["--plan-anchor", str(args.plan_anchor)]
+    if getattr(args, "plan_from", None):
+        argv += ["--plan-from", args.plan_from]
     return export_ir.main(argv)
 
 
@@ -281,6 +296,8 @@ def main(argv=None) -> int:
                     help="区间计划的桥板到禁区净距 µm，默认 12")
     p3.add_argument("--plan-anchor", type=float, default=None,
                     help="区间计划的锚点 L_c µm；缺省取 spec.COUPLING_LENGTHS")
+    p3.add_argument("--plan-from", default=None,
+                    help="复用锚点网表的区间桥计划（bridges.seeds/sizes/plan）")
     p3.add_argument("--out", default=None,
                     help="缺省 out/u<units>_netlist.json")
 

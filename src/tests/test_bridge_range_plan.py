@@ -4,10 +4,12 @@
 覆盖：
 
 * ``bridge_plan`` 纯几何：总线贴边、T 结切割、臂端丢座、指纹稳定；
-* 导出集成：同一区间、同一锚点在 190/200/240 三次导出的 ``bridges.seeds``
-  与 ``plan.fingerprint`` 相同（平移轴要求臂长不变，测试按此构造）；
+* 平移轴集成：同一区间、同一锚点在 190/200/240 三次导出的 ``bridges.seeds``
+  与 ``plan.fingerprint`` 相同（构造时保持臂长不变）；
+* plan bundle v2：固定总长 190/200/240（臂长差 Δcl/4）复用锚点 200 的
+  ``bridges.seeds``/``sizes``/``plan``，保留各自当前 ``keepouts``；
 * 默认导出 ``u10_netlist.json`` 与交付逐字节一致（sha256 3456…）；
-* ``build_hfss.check_plan``：区间端点通过，手改一座桥失败，无 plan 返回空表。
+* ``build_hfss.check_plan``：区间两端通过，手改一座桥失败，无 plan 返回空表。
 
 用法（Qaotu 仓库根目录）::
 
@@ -197,6 +199,64 @@ def test_plan_identical_across_range():
     assert seats == {"bus": 189, "stub": 224, "arm": 170,
                      "dropped": 0, "total": 583}, seats
     assert data[200.0]["bridges"]["plan"]["arm_margin_um"] >= 12.0
+
+
+# ---------------------------------------------------------------- 固定总长 v2
+def _fixed_design_for(cl: float):
+    """固定总长：只改 L_c，臂长随 Δcl/4 变（stage1 的真实几何）。"""
+    from Qaotu.src.designs.assemble import build_array
+    return build_array(
+        spec.UNITS, spec.PITCH, res_lengths=spec.RES_LENGTHS,
+        coupling_lengths=[f"{cl}um"] * spec.UNITS,
+        bus_width=spec.BUS_WIDTH, bus_gap=spec.BUS_GAP,
+        pf_opts=dict(spec.PF_OPTS),
+        res_length_shorten=spec.RES_LENGTH_SHORTEN,
+        res_end_extension=spec.RES_END_EXTENSION)
+
+
+def _fixed_exports():
+    """(锚点 bundle 复用后的网表, 各取值当前禁区的普通网表)。"""
+    if "fixed" not in _STATE:
+        from Qaotu.src.exporters import export_ir
+        _CACHE.mkdir(parents=True, exist_ok=True)
+        anchor = export_ir.export_netlist(
+            _fixed_design_for(200.0), plan_range=(190.0, 240.0),
+            plan_edge_um=12, plan_anchor=200.0,
+            use_cache=True, cache_dir=str(_CACHE))
+        data, plain = {}, {}
+        for cl in (190.0, 200.0, 240.0):
+            plain[cl] = export_ir.export_netlist(
+                _fixed_design_for(cl), use_cache=True, cache_dir=str(_CACHE))
+            data[cl] = export_ir.merge_plan_bundle(
+                copy.deepcopy(plain[cl]), anchor)
+        _STATE["fixed"] = (data, plain)
+    return _STATE["fixed"]
+
+
+def test_fixed_total_reuses_anchor_bundle():
+    data, plain = _fixed_exports()
+    blobs = {cl: json.dumps(d["bridges"]["seeds"], sort_keys=True)
+             for cl, d in data.items()}
+    assert len(set(blobs.values())) == 1, "固定总长 190/200/240 的 bridges.seeds 不同"
+    fps = {cl: d["bridges"]["plan"]["fingerprint"] for cl, d in data.items()}
+    assert len(set(fps.values())) == 1, f"固定总长指纹不一致：{fps}"
+    assert fps[200.0] == "sha256:9932bedd2f16afed4ae47c94fefa4768a0e346e8cbfdbd045b64853996c5aedd"
+
+    seats = data[200.0]["bridges"]["plan"]["seats"]
+    assert seats == {"bus": 189, "stub": 224, "arm": 170,
+                     "dropped": 0, "total": 583}, seats
+    assert seats["arm"] == 170
+
+    # 当前取值的禁区必须保留（锚点 bundle 只换座位，不换禁区）。
+    for cl in (190.0, 200.0, 240.0):
+        assert data[cl]["bridges"]["keepouts"] == plain[cl]["bridges"]["keepouts"]
+        assert data[cl]["splice"]["keepouts"] == plain[cl]["splice"]["keepouts"]
+
+    from Qaotu.src.tests import arch_hooks
+    bh = arch_hooks.load_build_hfss()
+    for cl in (190.0, 240.0):
+        errs = bh.check_plan(data[cl])
+        assert errs == [], f"固定总长 {cl} 检查未通过：{errs[:4]}"
 
 
 def test_default_export_unchanged():
