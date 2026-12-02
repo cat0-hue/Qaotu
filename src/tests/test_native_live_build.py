@@ -9,6 +9,8 @@
 * ``--native-build`` 用在没有 ``native_sweep`` 的网表上报错；
 * ``--dry-run --native-build`` 输出原生图元/变量/桥份数；
 * raw ChangeProperty 写变量（常数带 ``um``）；
+* 实例 CS 先查 ``GetChildNames``：缺失才创建，已存在只复用，不在缺失名字上
+  调用 SetWCS；
 * 假 AEDT：配方图元 unite 成 member 名、cut 进 subtract 工具、桥按配方
   DuplicateAlongLine；unite 失败立即中止。
 
@@ -148,12 +150,20 @@ class _FakeOeditor:
     def GetMatchedObjectName(self, pattern):
         return [n for n in self.modeler.objects if fnmatch.fnmatch(n, pattern)]
 
+    def GetChildNames(self, child_type):
+        if child_type == "CoordinateSystems":
+            return sorted(self.modeler.coordinate_systems)
+        return []
+
 
 class _FakeModeler:
     def __init__(self):
         self.objects: set[str] = set()
         self.coordinate_systems: set[str] = {"Global"}
         self.wcs = "Global"
+        self.create_calls: list[str] = []
+        self.set_wcs_calls: list[str] = []
+        self.bad_wcs_calls: list[str] = []
         self.unite_ok = True
         self.oeditor = _FakeOeditor(self)
 
@@ -162,13 +172,16 @@ class _FakeModeler:
         return name
 
     def set_working_coordinate_system(self, name):
+        self.set_wcs_calls.append(name)
         if name not in self.coordinate_systems:
+            self.bad_wcs_calls.append(name)
             raise KeyError(name)
         self.wcs = name
 
     def create_coordinate_system(self, origin=None, reference_cs=None,
                                  name=None, mode=None, x_pointing=None,
                                  y_pointing=None):
+        self.create_calls.append(name)
         self.coordinate_systems.add(name)
         return name
 
@@ -234,6 +247,43 @@ def _fake_build(bh, netlist, unite_ok=True):
     return hfss, out, metals, etches, name_of, failures
 
 
+def test_native_instance_cs_creates_when_missing():
+    """CS 不存在时直接创建，不能拿 SetWCS 试探（fake 对缺失名字抛 KeyError）。"""
+    bh = load_build_hfss()
+    hfss = _FakeHfss()
+    name = bh._native_instance_cs(hfss, {"name": "u0_res"}, 120.0)
+    assert name == "CS_u0_res"
+    assert "CS_u0_res" in hfss.modeler.coordinate_systems
+    assert hfss.modeler.create_calls == ["CS_u0_res"]
+    assert hfss.modeler.set_wcs_calls == []
+    assert hfss.modeler.bad_wcs_calls == []
+
+
+def test_native_instance_cs_reuses_existing():
+    """CS 已存在时只复用并切 WCS，不再 create。"""
+    bh = load_build_hfss()
+    hfss = _FakeHfss()
+    hfss.modeler.coordinate_systems.add("CS_u0_res")
+    name = bh._native_instance_cs(hfss, {"name": "u0_res"}, 120.0)
+    assert name == "CS_u0_res"
+    assert hfss.modeler.create_calls == []
+    bh._set_wcs(hfss, name)                 # 调用方负责切 WCS
+    assert hfss.modeler.wcs == "CS_u0_res"
+    assert hfss.modeler.set_wcs_calls == ["CS_u0_res"]
+    assert hfss.modeler.bad_wcs_calls == []
+
+
+def test_native_instance_cs_handles_empty_table():
+    """GetChildNames 返回空表（连 Global 都没有）时走创建。"""
+    bh = load_build_hfss()
+    hfss = _FakeHfss()
+    hfss.modeler.coordinate_systems.clear()
+    name = bh._native_instance_cs(hfss, {"name": "u0_res"}, 0.0)
+    assert name == "CS_u0_res"
+    assert hfss.modeler.create_calls == ["CS_u0_res"]
+    assert hfss.modeler.bad_wcs_calls == []
+
+
 def test_fake_build_unites_and_registers():
     netlist, _, _ = _fixture()
     bh = load_build_hfss()
@@ -245,6 +295,9 @@ def test_fake_build_unites_and_registers():
     assert "trace_u0_res" in metals["C_chip"]
     assert any(name == "cut_u0_res" for name, _ in etches["C_chip"])
     assert out["bridge_plates"] == 17
+    # 实例 CS 由 GetChildNames 判定缺失后创建，全程没有失败的 SetWCS。
+    assert "CS_u0_res" in hfss.modeler.coordinate_systems
+    assert hfss.modeler.bad_wcs_calls == []
     # 4 个配方 × (plate + 2 posts) 的复制件都在。
     assert "AB_res_run0_u0_plate_3" in hfss.modeler.objects
     assert "AB_res_run3_u0_post0_5" in hfss.modeler.objects
