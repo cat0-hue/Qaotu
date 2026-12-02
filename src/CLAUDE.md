@@ -101,7 +101,8 @@ python check_model.py
 | `cant_blend_vertex` | target vertex has a near-degenerate edge; check the `[fillet]` log |
 | `GetMeshOpNames` / `omeshmodule` missing | pyaedt version path differs; fall back to `oDesign.GetModule("MeshSetup")` |
 | `GrpcApiError: Failed to execute gRPC AEDT command: SetWCS`，随后 `GetChildNames` / `create_coordinate_system` 也报错 | CS 名可能不存在。先用只读的 `oeditor.GetChildNames("CoordinateSystems")` 查名字：存在才 SetWCS，缺失走 `_instance_cs` 创建。SetWCS 试探失败会污染会话，之后在同一会话重试仍会失败，不能用来探测存在性 |
-| 新设计上 `ChangeProperty` 的 `ChangedProps` 报 gRPC 错 | 变量尚不存在。用 `hfss.odesign.ChangeProperty`，先 ChangedProps、失败再 NewProps 创建；不要只用 `modeler.oeditor.ChangeProperty`，也不要只调用 ChangedProps |
+| 新设计上 `ChangeProperty` 的 `ChangedProps` 报 gRPC 错 | 变量尚不存在。空设计先 `NewProps`，已有变量才 `ChangedProps`；用 `hfss.odesign.ChangeProperty`。先 ChangedProps 试探会在 Message Manager 留 `Property 'arm_0' does not exist` 的红错 |
+| `Part Attributes: Name etch_C_chip is already used, use name etch_C_chip_2` | `_merge_kept_etches` 对已经用组名命名的对象又改名到自己。`obj == key` 时跳过改名；否则 AEDT 自动加 `_2`，`etch_keep` 指向不存在的旧名，网格步骤漏对象 |
 | `position_list argument must contain at least 2 points for segment of type line` | `create_polyline` 的 `segment_type` 是逐段计数：Line 消耗 2 点，Arc 消耗 3 点（起点/中点/终点），总点数 = 1 + Σ；`close_surface=True` 自动收口。`inner=0` 的扇区是 4 点（圆心 + 弧三点）两段 `["Line","Arc"]`，不要再列一段没有点的 Line |
 | native 的圆弧在 AEDT 里画成尖折线（菱形/六边形） | `_native_arc_points` 的环形扇区首段不能是 Arc。从 a1 径向线的半径中点 M 起笔：`[M, I(a1), I(am), I(a0), O(a0), O(am), O(a1)]` + `["Line","Arc","Line","Arc"]`，收口由 `close_surface` 补 O(a1)→M；两段 Arc 必须保留，不能靠收口把弧变成弦。点数 = 1 + Line×1 + Arc×2 = 7 |
 | AEDT 报 `Arc points are collinear` 或 `CreatePolyline` 失败 | 弧点表达式里有纯数字乘积（如 `0.707 * 20`）没有 `um`，AEDT 按无量纲处理，三点被当成共线。半径是数值时先把乘积折成一个常数项，`to_aedt` 才会补 `um`；变量半径才保留乘积 |

@@ -390,7 +390,8 @@ def test_fake_build_unites_and_registers():
     calls = hfss.modeler.oeditor.changes
     assert calls
     assert hfss.modeler.oeditor.variables == {"arm_0"}
-    assert any("NAME:NewProps" in str(c) for c in calls)
+    assert "NAME:NewProps" in str(calls[0])
+    assert not any("NAME:ChangedProps" in str(c) for c in calls)
     assert any("arm_0" in str(c) and "845.936913um" in str(c) for c in calls)
     # 图元顶点表达式也带 um。
     pts, kwargs = hfss.modeler.last_polyline

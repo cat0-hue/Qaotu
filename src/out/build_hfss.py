@@ -1455,10 +1455,10 @@ def _native_build_primitive(hfss, recipe: dict, prim: dict,
 
 
 def _native_set_variable(hfss, name: str, value_um: float) -> None:
-    """raw ChangeProperty 写本地变量；变量不存在时先 NewProps，再 ChangedProps。
+    """raw ChangeProperty 写本地变量；空设计先 NewProps，已有变量再 ChangedProps。
 
-    G2 实测 ``hfss.odesign.ChangeProperty`` 能建/改 LocalVariableTab；
-    ``modeler.oeditor.ChangeProperty`` 对 ChangedProps 会报 gRPC 错。
+    先 ChangedProps 试探会在 Message Manager 留下
+    ``Property 'arm_0' does not exist`` 的红错；新设计一律先建。
     """
     val = f"{_native_fmt_num(float(value_um))}um"
     tab = ["NAME:LocalVariableTab", ["NAME:PropServers", "LocalVariables"]]
@@ -1468,7 +1468,7 @@ def _native_set_variable(hfss, name: str, value_um: float) -> None:
         ["NAME:NewProps", ["NAME:" + name, "PropType:=", "VariableProp",
                            "UserDef:=", True, "Value:=", val]]]]
     errors = []
-    for label, arg in (("ChangedProps", changed), ("NewProps", created)):
+    for label, arg in (("NewProps", created), ("ChangedProps", changed)):
         try:
             hfss.odesign.ChangeProperty(arg)
             return
@@ -5002,11 +5002,12 @@ def _merge_kept_etches(hfss, chip, items, failures) -> list:
             if not ok:
                 failures.append(f"unite etches {key}: 失败")
                 continue
-        try:
-            hfss.modeler[obj].name = key
-            obj = key
-        except Exception:                                   # noqa: BLE001
-            pass                                            # 改名失败不影响几何
+        if obj != key:
+            try:
+                hfss.modeler[obj].name = key
+                obj = key
+            except Exception:                               # noqa: BLE001
+                pass                                        # 改名失败不影响几何
         out.append(obj)
     return out
 

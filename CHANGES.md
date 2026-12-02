@@ -1,5 +1,15 @@
 # 变更说明
 
+## 2026-12-02 原生扫参：变量先建、keep-etch 不自改名
+
+- `_native_set_variable` 改为空设计先 `NewProps`、已有变量再 `ChangedProps`。
+  先 `ChangedProps` 试探会在 Message Manager 留下
+  `Property 'arm_0' does not exist` 的红错。
+- `_merge_kept_etches` 对已经用组名命名的对象不再改名。改名到自己会触发
+  AEDT 的 `Name etch_C_chip is already used, use name etch_C_chip_2`，
+  实际对象变成 `_2`，`etch_keep` 仍指向旧名，网格步骤会漏掉它。
+- 测试 fake 断言变量第一次写就是 `NewProps`，且没有 `ChangedProps` 试探。
+
 ## 2026-12-02 原生扫参：弧点表达式补单位
 
 - `_native_affine_expr` 在半径是数值时把 `b * radius` 折成一个常数项；
