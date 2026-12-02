@@ -1,7 +1,10 @@
 # 13 · 区间桥计划（设计与实施计划）
 
 > 状态：v1/v2 已合并 main。v1 `966e38a`（合并 `e48dbb8`），v2 `c222a76`
-> （合并 `f0c55c6`）。v1 只支持平移轴；v2 的 plan bundle 覆盖固定腔长 stage1。
+> （合并 `f0c55c6`）。v1 只支持平移轴；v2 的 plan bundle 覆盖固定腔长 stage1，
+> 但它是**原生/实验路径**，不是设计扫参的主路径。
+> 设计扫参逐值导出，桥跟当前腔/走线走；原生只要求每段座数固定、位置可随变量移动。
+> 2026-12-02：G1 PASS（表达式常数带 `um`）；native 图元配方暂停，设计保留。
 > 基线 `be26ebe`，缓存 `b92f7d1`。现状布桥见 [12-bridge-strategy.md](12-bridge-strategy.md)，
 > 缓存见 [14-bridge-cache.md](14-bridge-cache.md)。
 > 目标：一套桥座覆盖一个扫参区间，桥层不再随参数跳，为原生 AEDT 扫参做离散层。
@@ -83,6 +86,13 @@ v2 用 plan bundle：锚点导出一次，其他取值通过 `--plan-from` 只�
 `bridges.seeds`、`bridges.sizes`、`bridges.plan`，保留各自当前
 `bridges.keepouts` 和 `splice.keepouts`。v1 只覆盖臂长不变的平移轴；固定腔长
 stage1 用 v2。
+
+**但设计扫参不用这条路径。** 设计扫参每个取值单独导出/建模，桥跟着当前腔和
+走线排；座数可以随设计变，最后选一个设计。v2 的固定世界坐标只是原生/实验
+路径。原生真正需要的是：每段桥的 `n` 和 size 固定，位置可以随变量移动。
+每段座数不是单独选的，是由区间并集禁区决定的：宿主跨度减禁区，再按 pitch
+取整。区间并集定下，座数就定下；每个取值的实际窗口/臂长在并集内移动，
+位置用表达式跟着走，座数不变。区间内座数会变的段不能原生，退回逐值设计扫参。
 
 计划块把锚点写进每条轴：
 
@@ -341,6 +351,9 @@ v2 的 sweep 在锚点（默认 spec 公共耦合长度，或 `--plan-anchor`）
 5. 区间模式是否升为默认。建议保持显式开关，默认交付字节不变。
 6. 固定腔长 stage1 的臂锚点。v2 已实现 plan bundle：sweep 在锚点导出一次，
    其余取值 `--plan-from` 复用，保留当前 `keepouts`，逐值 `check_plan`。
+   **设计扫参不启用这条路径**：逐值导出，桥随当前腔/走线，座数可变。
+   原生只要求每段座数固定、位置用表达式随变量移动；区间内座数会变的段
+   不能原生。
 
 ## 10. 复现
 
@@ -358,6 +371,10 @@ set PYTHONPATH=projects;.
 固定腔长 stage1 用 v2：锚点网表导出一次，其余取值 `--plan-from anchor.json`。
 `sweep stage1` 在 `--coupling-range`/`--plan-anchor` 下自动做这件事，并逐值跑
 `build_hfss.py --check-plan`。指纹断言由 `sweep.py` 在每个取值导出后自动执行。
+
+**这是原生/实验路径，不是设计扫参主路径。** 设计扫参直接逐值导出，桥跟着
+当前腔/走线走，最后选设计；不传 `--coupling-range`/`--plan-anchor`/
+`--plan-from`。缓存复用相同输入的布局。
 
 ```bat
 .venv\Scripts\python.exe -m Qaotu.src.cli.run export --units 10 ^

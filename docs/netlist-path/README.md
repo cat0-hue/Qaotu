@@ -103,6 +103,7 @@ set PYTHONPATH=..;../..
 | [12-bridge-strategy.md](12-bridge-strategy.md) | 当前布桥策略：尺寸、总线/支节/臂、禁区、种子与验证 |
 | [13-bridge-range-plan.md](13-bridge-range-plan.md) | 区间桥计划：设计、规则、实施步骤与原生扫参路线 |
 | [14-bridge-cache.md](14-bridge-cache.md) | 桥布局缓存：key、存储、命中行为与验证 |
+| [15-contract-v2.md](15-contract-v2.md) | 合同 v2 设计：声明式器件接入与原生 AEDT 扫参 |
 | [inspect_netlist.py](inspect_netlist.py) | 离线检查器 |
 | [manifest.tsv](manifest.tsv) | 文件清单：层、角色、行数、是否生成 |
 
@@ -113,6 +114,8 @@ set PYTHONPATH=..;../..
 - 布桥现状见 [12-bridge-strategy.md](12-bridge-strategy.md)。布局缓存
   [14-bridge-cache.md](14-bridge-cache.md) 和区间计划
   [13-bridge-range-plan.md](13-bridge-range-plan.md) v1/v2 都已合并 main。
+- 合同 v2 设计见 [15-contract-v2.md](15-contract-v2.md)，未实现；声明化和
+  native 暂停，G1 已过（表达式常数带 `um`），图元配方设计保留。
 - 联机结果记录于 2026-11-24（AEDT 2023 R1、PyAEDT 0.26.3）：
   无桥 58 个对象、有桥 1771 个对象、571 座桥板、74/74 倒角、
   Eigenmode Setup1、50 Ω RLC 端口；**未跑求解**。
