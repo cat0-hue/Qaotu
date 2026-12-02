@@ -186,6 +186,13 @@ class _FakeModeler:
         return name
 
     def create_polyline(self, pts, **kwargs):
+        kinds = kwargs.get("segment_type")
+        if kinds:
+            need = 1 + sum(2 if str(k).lower() == "arc" else 1 for k in kinds)
+            if len(pts) < need:
+                raise ValueError(
+                    "position_list too short for segment_type: "
+                    f"{len(pts)} < {need}")
         name = kwargs.get("name")
         self.register(name)
         self.last_polyline = (pts, kwargs)
@@ -282,6 +289,16 @@ def test_native_instance_cs_handles_empty_table():
     assert name == "CS_u0_res"
     assert hfss.modeler.create_calls == ["CS_u0_res"]
     assert hfss.modeler.bad_wcs_calls == []
+
+
+def test_inner_zero_arc_points_match_segment_types():
+    _, _, _ = _fixture()
+    bh = load_build_hfss()
+    pts, kinds = bh._native_arc_points({
+        "center": [0, 0], "inner": "0", "outer": "5",
+        "start_deg": "-180", "sweep_deg": "-90", "z": "0"})
+    assert kinds == ["Line", "Arc"]
+    assert len(pts) == 4, "圆心 + 弧起点/中点/终点；收口由 close_surface 补"
 
 
 def test_fake_build_unites_and_registers():

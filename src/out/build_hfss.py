@@ -1353,7 +1353,9 @@ def _native_arc_points(prim: dict):
     outer = [pt(ro, a0), pt(ro, am), pt(ro, a1)]
     inner_zero = abs(native_eval(ri, {})) < 5e-13
     if inner_zero:
-        return [[cx, cy, z]] + outer, ["Line", "Arc"] + ["Line"]
+        # 4 点：圆心 → 弧起点 → 弧中点 → 弧终点。最后一条直线由
+        # close_surface 自动补回圆心；再列一段 Line 会缺一个点，pyaedt 拒建。
+        return [[cx, cy, z]] + outer, ["Line", "Arc"]
     inner = [pt(ri, a1), pt(ri, am), pt(ri, a0)]
     return outer + inner, ["Arc", "Line", "Arc"]
 

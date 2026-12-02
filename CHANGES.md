@@ -1,5 +1,16 @@
 # 变更说明
 
+## 2026-12-02 原生扫参：内圆为零的扇区点数修复
+
+- `out/build_hfss.py` 的 `_native_arc_points`：`inner=0` 的扇区现在返回
+  4 个点（圆心 + 弧起点/中点/终点）和 `["Line", "Arc"]`，收口由
+  `close_surface` 自动补回圆心。之前多列了一段 `Line` 但没有对应点，
+  pyaedt 报 `position_list argument must contain at least 2 points for
+  segment of type line`。
+- `tests/test_native_live_build.py` 的 fake `create_polyline` 现在按
+  `segment_type` 校验点数（Line 2 点、Arc 3 点），并新增内圆扇区的
+  单元测试，避免只在真实 AEDT 上才暴露。
+
 ## 2026-12-02 原生扫参：实时 native build 实例坐标系复用修复
 
 - `out/build_hfss.py` 的 `_native_instance_cs` 不再用
