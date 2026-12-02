@@ -71,6 +71,7 @@ python check_model.py
 - `out/*netlist*.json` are generated deliverables; never hand-edit them. Static files in `out/`: `build_hfss.py`, `check_model.py`, `panel.py`, `建模助手.bat`.
 - `TURN_FILLET=25 µm` is the waveguide bend radius, not the 1.5 µm fillet.
 - Fillet policy: fillet is declared as feature classes in the netlist `splice.fillet`; the renderer applies it after unite. PF A/B and Cbit A/B stay geometry-side.
+- Cbit 蚀刻图元配方原型在 `toolbox_metal/cbit_pad_recipe.py`：圆 + 两个圆角矩形，**opt-in**，未接入导出/渲染；离线验收见 `tests/test_cbit_pad_recipe.py`（最大偏差 ≤0.05 µm、`cbit_gap_CD` 特征点差 ≤0.01 µm，不过回退现有 528 点轮廓）。
 - `build_hfss.py` fillet order is fixed: construct → hygiene → subtract → unite → fillet → PEC → ports → bridges.
 - AOCI does not cover `qiskit-metal-main`; use `ARCHITECTURE.md` and the source, not `aoci.code.txt`, for Qaotu state.
 - Keep generated logs/PNGs and `out/*netlist*.json` out of git unless they are the checked-in deliverable.
