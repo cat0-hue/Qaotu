@@ -169,7 +169,7 @@ def build_netlist(n: int, couplings: list[str]):
             res_length_shorten=spec.RES_LENGTH_SHORTEN,
             res_end_extension=spec.RES_END_EXTENSION,
         )
-        return export_netlist(design, bridges=True)
+        return export_netlist(design, bridges=True, use_cache=False)
 
 
 def main() -> int:
@@ -192,6 +192,7 @@ def main() -> int:
 
     failures = 0
     skips = 0
+    unexpected_skips = 0
     t0 = time.time()
     for label, n, couplings in scenarios:
         t = time.time()
@@ -201,6 +202,9 @@ def main() -> int:
             if "放不下阵列" in str(exc):
                 print(f"SKIP {label}: {str(exc).splitlines()[0]}")
                 skips += 1
+                if not label.startswith("N=12"):
+                    print("  - unexpected skip: only N=12 may exceed L_bus capacity")
+                    unexpected_skips += 1
                 continue
             print(f"ERROR {label}: build/export raised RuntimeError: {exc}")
             failures += 1
@@ -221,7 +225,11 @@ def main() -> int:
         failures += bool(bad)
 
     print(f"\nSUMMARY: {len(scenarios)} scenarios, {failures} failing, "
-          f"{skips} skipped, {time.time() - t0:.1f}s")
+          f"{skips} skipped, {unexpected_skips} unexpected skips, "
+          f"{time.time() - t0:.1f}s")
+    if unexpected_skips:
+        print("BRIDGE-KEEPOUT FAILED")
+        return 1
     if failures:
         print("BRIDGE-KEEPOUT FAILED")
         return 1

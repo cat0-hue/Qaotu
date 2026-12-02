@@ -46,7 +46,7 @@ mkdir "%RUN%"
 .venv\Scripts\python.exe -m Qaotu.src.cli.run export --units 10 --out "%RUN%\u10_netlist.json" > "%RUN%\export.log" 2>&1
 ```
 
-导出约 15 秒、约 5.2 MB。功能细节见 [features/](features/README.md)。
+导出约 20–40 秒、约 7.3 MB。功能细节见 [features/](features/README.md)。
 
 离线验证：
 

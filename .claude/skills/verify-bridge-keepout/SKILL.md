@@ -34,24 +34,24 @@ Python 没有能验证浮点几何的证明器。这里不建手写模型，而�
 - `N=10`，逐单元耦合长度 200..290 µm（调谐范围）。
 - 只验证 `exact` 布桥模式（默认）。
 - 假设 `x_range_expanded` 是禁区的权威排除范围；耦合禁区只约束穿过总线中心线
-  （y=0）的桥。
+  （y=0）的桥。产品总线切段只看 `x_range_expanded`，不按禁区 y 过滤；检查也
+  只把穿过 y=0 的禁区算作 cut。当前所有禁区都穿过 y=0，所以等价。
 - 覆盖的是网表**输出**，不覆盖 AEDT 里桥的实际几何，也不覆盖所有实数参数。
 
 ## 覆盖记录
 
 | 文件 | 函数 / 段落 | 行号 |
 |:--|:--|--:|
-| `src/exporters/netlist.py` | `_cut_intervals`（区间减禁区） | 102 |
-| `src/exporters/netlist.py` | `_seed_from_spread`（区间内布点） | 119 |
-| `src/exporters/netlist.py` | `feed_L/feed_M/feed_R` 段定义 | 264–272 |
-| `src/exporters/netlist.py` | `_keepouts`（禁区构造） | 465 |
-| `src/exporters/netlist.py` | `_bridge_seeds`（种子 + 禁区剔除） | 500 |
-| `src/exporters/netlist.py` | `export_netlist` 的 bridges 接线 | 688, 716, 760 |
+| `src/exporters/netlist.py` | `_cut_intervals`（区间减禁区） | 508 |
+| `src/exporters/netlist.py` | `_seed_from_spread`（区间内布点） | 525 |
+| `src/exporters/contribution.py` | `feed_L/feed_M/feed_R` 段定义 | 190–198 |
+| `src/exporters/contribution.py` | 禁区构造 | 351–364 |
+| `src/exporters/netlist.py` | 禁区聚合 | 1787 |
+| `src/exporters/netlist.py` | `_resolve_bridges`（种子 + 禁区剔除） | 1143（总线 1171–1194，谐振器 1214–1219） |
+| `src/exporters/netlist.py` | `export_netlist` 的 bridges 接线 | 1726、1787–1808、1861 |
 
-同步提交：`71bdad0`（2026-11-25），另含 2026-11-27 未提交的网表改名/退役改动。
-提交这批改动后，把同步提交推进到新 commit，并复核上面的行号；先看
-`git diff 71bdad0 -- src/exporters/netlist.py src/toolbox_metal/bridges.py`，
-确认检查仍与代码一致，再更新这一行。
+同步提交：`453d6e5`（2026-11-27，技能与检查脚本新增时）。当前 main 到
+`5461fca`，上面的行号按 5461fca 复核；没有未提交的网表改名/退役改动。
 
 ## 运行
 
@@ -62,11 +62,16 @@ set PYTHONUTF8=1
 .venv\Scripts\python.exe projects\Qaotu\.claude\skills\verify-bridge-keepout\check_keepout.py
 ```
 
-默认约 55 秒。快速模式：`--max-units 3`（约 13 秒）。
+默认约 145 秒。快速模式：`--max-units 3` 约 34 秒；它仍有 4 个场景
+（N=1..3 加 tuned N=10），不是只跑 3 个。
 
 期望：每个场景一行 `PASS`，`N=12` 一行 `SKIP`，最后
-`BRIDGE-KEEPOUT OK`，退出 0。默认 10 单元当前是 571 座桥（57 个种子、10 个禁区），
-但检查不写死这个数字。
+`SUMMARY: 13 scenarios, 0 failing, 1 skipped, 0 unexpected skips` 和
+`BRIDGE-KEEPOUT OK`，退出 0。
+默认 10 单元当前是 571 座桥（57 个种子、10 个禁区），但检查不写死这个数字。
+
+检查默认 `use_cache=False`，直接验证当前布桥代码；除 `N=12` 外的任何 `SKIP`
+都算失败，避免 N=10 回归被静默跳过。
 
 ## 怎么读结果
 
@@ -81,14 +86,14 @@ set PYTHONUTF8=1
 
 ## 负向对照（证明检查会红）
 
-临时改 `src/exporters/netlist.py` 的 `_cut_intervals`，任选一种：
+临时改 `projects/Qaotu/src/exporters/netlist.py` 的 `_cut_intervals`，任选一种：
 
-1. 不切禁区：把 `if b <= u or a >= v:` 改成 `if True:`；
-2. 丢掉禁区右侧：把 `if b < v:` 改成 `if False:`。
+1. 不切禁区：把 `if b <= u or a >= v:`（当前 514 行）改成 `if True:`；
+2. 丢掉禁区右侧：把 `if b < v:`（当前 519 行）改成 `if False:`。
 
 跑 `--max-units 3` 应看到 `FAIL`：第一种报 interval overlap / bridge center，
 第二种报 `bus tiling wrong`；退出 1。然后
-`git checkout -- src/exporters/netlist.py` 还原，再跑一次应恢复
+`git checkout -- projects/Qaotu/src/exporters/netlist.py` 还原，再跑一次应恢复
 `BRIDGE-KEEPOUT OK`。两种破坏均已在 2026-11-27 实测。
 
 ## 不覆盖

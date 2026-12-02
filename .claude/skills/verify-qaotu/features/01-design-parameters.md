@@ -11,14 +11,17 @@
 - `assemble` 在内存里构建 `QDesign`，打印每单元的耦合长度和 Q 盘圆心 x。
 - `--pitch` / `--lengths` / `--coupling-lengths` 不改 `spec.py` 就能构建变体。
   `--units N` 必须同时给 N 个长度**和** N 个耦合长度；只改 `--units` 会因默认
-  列表仍是 10 项而失败。只有 N=10（默认）能不带覆盖值跑；N=1 用 `--freq` 时
-  也必须给一项 `--coupling-lengths`。
+  列表仍是 10 项而失败。只有 N=10（默认）能不带覆盖值跑；N=1 必然走频率模式
+  （`--freq` 默认 7.2），所以总需要恰好一项 `--coupling-lengths`，给 `--lengths`
+  也一样。
 
 ## 怎么到达（用户视角）
 
 在仓库根目录：
 
 ```bat
+set PYTHONPATH=projects;.
+set PYTHONUTF8=1
 .venv\Scripts\python.exe -m Qaotu.src.cli.run define
 .venv\Scripts\python.exe -m Qaotu.src.cli.run assemble
 ```
@@ -35,17 +38,20 @@ set PYTHONUTF8=1
 通过判据，两条都退出 0：
 
 - `define` 打印 `units      = 10`、`out netlist = out/u10_netlist.json` 和 10 行表；
-  u0 行是 `7.0000  7.0000`（等效 f 等于目标 f）。
+  u0 行含两个 `7.0000`（列宽 10，两值之间有 6 个空格）。还会打印 PF opts 和
+  总线外延余量；`TARGET_QC` 非空时多一行目标 Qc。
 - `assemble` 打印 `[array] 10 单元，pitch=2263 µm` 和 10 行
-  `u<i>: cl= 200.0 µm  Q 圆心 x= ...`。
+  `u<i>: cl= 200.0 µm  Q 圆心 x= ...`，以及 `[pf] ⚠ L_ext=2000.0 µm ... 放大到
+  4200.0 µm` 这类警告。
 - Q 圆心 x 按 `pitch` 均匀间隔（默认 2262.742 µm），整体以 0 为中心
   （偏差不超过半个 pitch；当前约 −627 µm）。
 
 `assemble` 约 5 秒，`define` 约 1 秒。
 
-变体边界（当前真实行为，`run.py:78-91`）：只给 `--units 8` 会抛
+变体边界（当前真实行为）：只给 `--units 8` 会抛
 `ValueError: res_lengths 给了 10 个，但 n_units = 8`，退出 1。要用 8 单元必须
-同时给 8 个 `--lengths` 和 8 个 `--coupling-lengths`。
+同时给 8 个 `--lengths` 和 8 个 `--coupling-lengths`。ValueError 实际在
+`assemble.py:236-240` 抛出，`run.py:78-91` 只是 10 项缺省的来源。
 
 ## 坑与注意
 
