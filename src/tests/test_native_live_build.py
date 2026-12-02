@@ -153,11 +153,11 @@ class _FakeOeditor:
         flat = repr(arg)
         if "NAME:LocalVariableTab" in flat:
             if "NAME:NewProps" in flat:
-                if self.variables:
-                    raise RuntimeError("variable already exists")
                 m = re.search(r"NAME:(arm_\d+|res_length_\d+)", flat)
-                if m:
-                    self.variables.add(m.group(1))
+                var = m.group(1) if m else "arm_0"
+                if var in self.variables:
+                    raise RuntimeError("variable already exists")
+                self.variables.add(var)
             elif "NAME:ChangedProps" in flat and not self.variables:
                 raise RuntimeError("variable does not exist")
 
