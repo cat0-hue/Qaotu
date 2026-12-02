@@ -115,8 +115,9 @@ set PYTHONPATH=..;../..
 - 布桥现状见 [12-bridge-strategy.md](12-bridge-strategy.md)。布局缓存
   [14-bridge-cache.md](14-bridge-cache.md) 和区间计划
   [13-bridge-range-plan.md](13-bridge-range-plan.md) v1/v2 都已合并 main。
-- 合同 v2 设计见 [15-contract-v2.md](15-contract-v2.md)，未实现；声明化和
-  native 暂停，G1 已过（表达式常数带 `um`），图元配方设计保留。
+- 合同 v2 见 [15-contract-v2.md](15-contract-v2.md)：声明化已合并 main；
+  native 图元配方离线层已合并，实时接线与 G2/G3 待内网。G1 已过
+  （表达式常数带 `um`）。
 - 联机结果记录于 2026-11-24（AEDT 2023 R1、PyAEDT 0.26.3）：
   无桥 58 个对象、有桥 1771 个对象、571 座桥板、74/74 倒角、
   Eigenmode Setup1、50 Ω RLC 端口；**未跑求解**。
