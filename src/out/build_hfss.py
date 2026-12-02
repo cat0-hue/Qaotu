@@ -1333,9 +1333,24 @@ def _apply_native_variables(netlist: dict) -> dict:
 # ---------------- 图元配方 → AEDT Draw（固定操作枚举） ----------------
 
 def _native_affine_expr(offset_expr: str, b: float, scale_expr: str) -> str:
-    """``offset_expr + b * scale_expr``，保持 arith1 可解析。"""
+    """``offset_expr + b * scale_expr``，保持 arith1 可解析。
+
+    ``scale_expr`` 是数值时把乘积折成一个常数项；``to_aedt`` 只给加法项补
+    ``um``，留着 ``0.707 * 20`` 这种纯数字乘积会变成无量纲，弧点被 AEDT
+    当成共线。变量半径才保留乘积形式。
+    """
     if abs(b) < 5e-13:
         return offset_expr
+    try:
+        scale = float(scale_expr)
+    except (TypeError, ValueError):
+        scale = None
+    if scale is not None:
+        val = b * scale
+        if abs(val) < 5e-13:
+            return offset_expr
+        sign = " + " if val > 0 else " - "
+        return f"({offset_expr}){sign}{_native_fmt_num(abs(val))}"
     if abs(b - 1.0) < 5e-13:
         return f"({offset_expr}) + ({scale_expr})"
     if abs(b + 1.0) < 5e-13:
@@ -1375,22 +1390,11 @@ def _native_arc_points(prim: dict):
         # 4 点：圆心 → 弧起点 → 弧中点 → 弧终点。最后一条直线由
         # close_surface 自动补回圆心；再列一段 Line 会缺一个点，pyaedt 拒建。
         return [[cx, cy, z]] + outer, ["Line", "Arc"]
-    ri_s, ro_s = _native_expr_str(ri), _native_expr_str(ro)
+    ri_v, ro_v = native_eval(ri, {}), native_eval(ro, {})
     inner = [pt(ri, a1), pt(ri, am), pt(ri, a0)]
-    # 半径中点 M 的坐标写成两个半系数项之和，避免把 (ri+ro)/2 整体套括号
-    # 后超过 arith1 的嵌套上限（括号每层推高解析深度）。
-    def _half_sum(offset, coef, expr_a, expr_b):
-        out = f"({offset})"
-        for c, expr in ((coef, expr_a), (coef, expr_b)):
-            if abs(c) < 5e-13:
-                continue
-            sign = " - " if c < 0 else " + "
-            out += f"{sign}{_native_fmt_num(abs(c))} * ({expr})"
-        return out
-
-    half_cos, half_sin = 0.5 * math.cos(a1), 0.5 * math.sin(a1)
-    mid = [_half_sum(cx, half_cos, ri_s, ro_s),
-           _half_sum(cy, half_sin, ri_s, ro_s), z]
+    # 半径中点 M 落在 a1 径向线上；半径是数值时由 _native_affine_expr
+    # 折成单个常数项，to_aedt 才会补 um。
+    mid = pt(0.5 * (ri_v + ro_v), a1)
     pts = [mid] + inner + outer
     kinds = ["Line", "Arc", "Line", "Arc"]
     need = 1 + sum(2 if k == "Arc" else 1 for k in kinds)

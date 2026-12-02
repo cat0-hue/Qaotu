@@ -1,5 +1,13 @@
 # 变更说明
 
+## 2026-12-02 原生扫参：弧点表达式补单位
+
+- `_native_affine_expr` 在半径是数值时把 `b * radius` 折成一个常数项；
+  `to_aedt` 只给加法项补 `um`，保留 `0.707 * 20` 这种纯数字乘积会让弧点
+  无量纲，AEDT 把三点判成共线，`CreatePolyline` 报错。
+- `tests/test_native_live_build.py` 新增：环形扇区所有弧点坐标都带 `um`，
+  内外两段弧的三点不共线。
+
 ## 2026-12-02 原生扫参：环形扇区保留圆弧，native local 按实例顺序建
 
 - `out/build_hfss.py` 的 `_native_arc_points`：环形扇区不再以 Arc 开头。

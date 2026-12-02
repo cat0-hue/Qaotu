@@ -350,6 +350,25 @@ def test_ring_sector_arc_points_keep_both_arcs_after_line():
         assert abs(got[1] - expect[1]) < 1e-9, (got, expect)
 
 
+def test_arc_point_expressions_carry_units_and_are_not_collinear():
+    _, _, _ = _fixture()
+    bh = load_build_hfss()
+    pts, kinds = bh._native_arc_points({
+        "center": [75, -40], "inner": "20", "outer": "30",
+        "start_deg": "-90", "sweep_deg": "90", "z": "0"})
+    assert kinds == ["Line", "Arc", "Line", "Arc"]
+    for p in pts:
+        for v in p[:2]:
+            s = bh.native_to_aedt(v)
+            assert "um" in s, (v, s)
+    def xy(p):
+        return (bh.native_eval(p[0], {}), bh.native_eval(p[1], {}))
+    for a, b, c in ((pts[1], pts[2], pts[3]), (pts[4], pts[5], pts[6])):
+        (x1, y1), (x2, y2), (x3, y3) = xy(a), xy(b), xy(c)
+        cross = abs((x2 - x1) * (y3 - y1) - (y2 - y1) * (x3 - x1))
+        assert cross > 1.0, f"弧三点共线: {a} {b} {c}"
+
+
 def test_fake_build_unites_and_registers():
     netlist, _, _ = _fixture()
     bh = load_build_hfss()
