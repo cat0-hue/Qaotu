@@ -148,9 +148,39 @@ def _parse_range(text):
     return (lo, hi)
 
 
+def _same_um(a, b) -> bool:
+    """两个 µm 值是否同一个锚点取值。"""
+    return abs(float(a) - float(b)) <= 1e-9
+
+
+def _plan_anchor_um(plan_anchor, values) -> float:
+    """区间计划锚点：显式 ``--plan-anchor`` 优先，否则取 spec 的公共耦合长度。"""
+    if plan_anchor is not None:
+        return float(plan_anchor)
+    vals = [_um(v) for v in (spec.COUPLING_LENGTHS or [])]
+    distinct = sorted({round(v, 6) for v in vals})
+    if len(distinct) == 1:
+        return distinct[0]
+    if not distinct and values:
+        return float(values[0])
+    raise SystemExit(
+        "区间计划默认锚点要求各单元耦合长度相同；请显式传 --plan-anchor")
+
+
+def _check_plan_file(path: Path) -> tuple[bool, str]:
+    """用 build_hfss.py 的只读 ``--check-plan`` 复查一份网表。"""
+    cmd = [_python(), str(OUT / "build_hfss.py"),
+           "--netlist", str(path), "--check-plan"]
+    r = subprocess.run(cmd, cwd=str(PROJECT_ROOT), env=_env(),
+                       capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    return r.returncode == 0, (r.stdout + r.stderr).strip()
+
+
 def _export(*, units, lengths, coupling_lengths, bridges, out_path,
             pitch, n_stubs, lbus, bridge_mode,
-            plan_range=None, plan_edge_um=None, plan_anchor=None) -> None:
+            plan_range=None, plan_edge_um=None, plan_anchor=None,
+            plan_from=None) -> None:
     cmd = [
         _python(), "-m", "Qaotu.src.cli.run", "export",
         "--units", str(units),
@@ -170,6 +200,8 @@ def _export(*, units, lengths, coupling_lengths, bridges, out_path,
                 "--bridge-edge-um", str(plan_edge_um)]
         if plan_anchor is not None:
             cmd += ["--plan-anchor", str(plan_anchor)]
+    if plan_from:
+        cmd += ["--plan-from", str(plan_from)]
     print(f"[sweep] 导出 {out_path.name} ...", flush=True)
     r = subprocess.run(cmd, cwd=str(PROJECT_ROOT), env=_env())
     if r.returncode != 0:
@@ -326,47 +358,79 @@ def stage1(args) -> int:
     plan_range = _parse_range(getattr(args, "coupling_range", None))
     plan_edge_um = getattr(args, "bridge_edge_um", None)
     plan_anchor = getattr(args, "plan_anchor", None)
+    use_plan = bool(plan_range)
+    if use_plan and not bridges:
+        raise SystemExit("--coupling-range 需要带桥（--bridge-state yes）")
+    anchor_um = _plan_anchor_um(plan_anchor, values) if use_plan else None
+    anchor_in_values = use_plan and any(_same_um(anchor_um, v) for v in values)
     plan_fps = []
     pkg = _make_pkg(args.out, f"stage1_{_slug(args.tag)}")
     _copy_scripts(pkg)
     folder = pkg / "stage1_coupling"
     folder.mkdir()
 
-    rows = []
-    for cl in values:
-        coupling_lengths = [_um_str(cl)] * units
-        out_path = folder / f"cl{cl:g}um.json"
+    anchor_path = None
+    if use_plan:
+        name = (f"cl{anchor_um:g}um.json" if anchor_in_values
+                else f"_anchor_cl{anchor_um:g}um.json")
+        anchor_path = folder / name
+        print(f"[sweep] 锚点 cl={anchor_um:g}um → {name}", flush=True)
         _export(units=units, lengths=lengths,
-                coupling_lengths=coupling_lengths, bridges=bridges,
-                out_path=out_path, plan_range=plan_range,
-                plan_edge_um=plan_edge_um, plan_anchor=plan_anchor,
-                **_base_args(args, units))
-        plan_fp = None
-        if plan_range:
-            data = json.loads(out_path.read_text(encoding="utf-8"))
-            plan_fp = (data.get("bridges") or {}).get("plan", {}).get("fingerprint")
-            if not plan_fp:
-                raise SystemExit(f"{out_path.name} 没有 plan 指纹（区间模式）")
-            plan_fps.append((out_path.name, plan_fp))
-            print(f"[sweep] {out_path.name} plan {plan_fp}", flush=True)
-        _tag_json(out_path, {
-            "experiment": _slug(args.tag), "stage": "stage1",
-            "bridge_state": "with" if bridges else "without",
-            "units": units, "res_lengths": lengths,
-            "coupling_lengths": coupling_lengths,
-            "swept_coupling_um": cl,
-            "plan_fingerprint": plan_fp,
-        })
-        variant = f"cl{cl:g}um"
-        for i in range(units):
-            rows.append([variant, f"{cl:g}", f"u{i}", "", "", "", ""])
-    if plan_range and len({fp for _, fp in plan_fps}) > 1:
-        detail = "\n".join(f"  {name}: {fp}" for name, fp in plan_fps)
+                coupling_lengths=[_um_str(anchor_um)] * units,
+                bridges=bridges, out_path=anchor_path,
+                plan_range=plan_range, plan_edge_um=plan_edge_um,
+                plan_anchor=anchor_um, **_base_args(args, units))
+
+    rows = []
+    try:
+        for cl in values:
+            coupling_lengths = [_um_str(cl)] * units
+            out_path = folder / f"cl{cl:g}um.json"
+            if not (use_plan and _same_um(anchor_um, cl)):
+                _export(units=units, lengths=lengths,
+                        coupling_lengths=coupling_lengths, bridges=bridges,
+                        out_path=out_path,
+                        plan_from=anchor_path if use_plan else None,
+                        **_base_args(args, units))
+            plan_fp = None
+            if use_plan:
+                data = json.loads(out_path.read_text(encoding="utf-8"))
+                plan = (data.get("bridges") or {}).get("plan") or {}
+                plan_fp = plan.get("fingerprint")
+                if not plan_fp:
+                    raise SystemExit(
+                        f"{out_path.name} 没有 plan 指纹（区间模式）")
+                seats = plan.get("seats") or {}
+                ok, msg = _check_plan_file(out_path)
+                if not ok:
+                    raise SystemExit(
+                        f"{out_path.name} check_plan 失败：\n{msg}")
+                plan_fps.append((out_path.name, plan_fp, seats))
+                print(f"[sweep] {out_path.name} plan {plan_fp} "
+                      f"座位 bus={seats.get('bus')} stub={seats.get('stub')} "
+                      f"arm={seats.get('arm')} dropped={seats.get('dropped')} "
+                      f"total={seats.get('total')}", flush=True)
+            _tag_json(out_path, {
+                "experiment": _slug(args.tag), "stage": "stage1",
+                "bridge_state": "with" if bridges else "without",
+                "units": units, "res_lengths": lengths,
+                "coupling_lengths": coupling_lengths,
+                "swept_coupling_um": cl,
+                "plan_fingerprint": plan_fp,
+            })
+            variant = f"cl{cl:g}um"
+            for i in range(units):
+                rows.append([variant, f"{cl:g}", f"u{i}", "", "", "", ""])
+    finally:
+        if anchor_path is not None and not anchor_in_values:
+            anchor_path.unlink(missing_ok=True)
+    if use_plan and len({fp for _, fp, _ in plan_fps}) > 1:
+        detail = "\n".join(f"  {name}: {fp}" for name, fp, _ in plan_fps)
         raise SystemExit(
             "区间桥计划指纹不一致（同一区间、同一锚点必须相同）：\n" + detail)
-    if plan_range:
-        print(f"[sweep] 区间计划指纹一致：{plan_fps[0][1]}",
-              flush=True)
+    if use_plan:
+        print(f"[sweep] 锚点 cl={anchor_um:g}um 指纹 "
+              f"{plan_fps[0][1]}；{len(values)} 个取值一致", flush=True)
     _write_bat(folder, "s1_wb" if bridges else "s1_nb", "cl*.json", bridges)
     _write_csv(folder / "results_stage1.csv",
                ["variant", "coupling_um", "unit", "f_ghz", "qc",

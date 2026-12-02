@@ -1,5 +1,20 @@
 # 变更说明
 
+## 2026-12-02 区间桥计划 v2（plan bundle）
+
+- 新增 `export_ir.merge_plan_bundle` / `load_plan_netlist` 与
+  `run.py export --plan-from <锚点网表>`：固定腔长 sweep 改 `L_c` 会同时改
+  臂长，按当前几何重排臂座会得到不同指纹；现在只复用锚点的
+  `bridges.seeds`、`bridges.sizes`、`bridges.plan`，`bridges.keepouts` 与
+  `splice.keepouts` 仍保留当前取值供构建端复查。
+- `cli/sweep.py` stage1 在 `--coupling-range` 下先导出一次锚点计划；锚点不在
+  `--couplings` 列表时写临时网表并在结束后删除。其余取值用 `--plan-from`
+  复用锚点 bundle，逐值跑 `build_hfss.py --check-plan`，失败非 0；日志打印
+  锚点指纹与每值座位数，并断言各取值指纹一致。
+- `tests/test_bridge_range_plan.py` 增加固定总长 190/200/240 用例：三个网表的
+  seeds 与指纹相同、各自当前 `keepouts` 保留、`check_plan` 在 190/240 通过、
+  锚点 200 座位 583（臂 170）。默认导出与交付哈希不变。
+
 ## 2026-12-02 区间桥计划 v1
 
 - 新增 `toolbox_metal/bridge_plan.py`（纯几何，不 import QM/AEDT）：`apply`

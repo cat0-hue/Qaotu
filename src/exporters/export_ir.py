@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 from pathlib import Path
@@ -99,6 +100,34 @@ def _write_json(data: dict, path) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def load_plan_netlist(path) -> dict:
+    """读 ``--plan-from`` 锚点网表；必须是带 ``bridges.plan`` 的区间网表。"""
+    path = Path(path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:                            # noqa: BLE001
+        raise ValueError(f"读取 --plan-from 失败：{path}：{exc}") from exc
+    if not isinstance(data, dict) or not (data.get("bridges") or {}).get("plan"):
+        raise ValueError(f"--plan-from 网表没有 bridges.plan：{path}")
+    return data
+
+
+def merge_plan_bundle(data: dict, anchor: dict) -> dict:
+    """plan bundle v2：把锚点的 ``seeds`` / ``sizes`` / ``plan`` 复用到当前网表。
+
+    固定腔长 sweep 改 ``L_c`` 会同时改臂长，按当前几何重排臂座会得到不同
+    指纹。这里只换桥座本身；``bridges.keepouts`` 与 ``splice.keepouts``
+    保留当前取值，构建端仍按当前几何复查禁区。
+    """
+    ab = anchor.get("bridges") or {}
+    if not ab.get("plan"):
+        raise ValueError("--plan-from 锚点网表没有 bridges.plan")
+    bb = data.setdefault("bridges", {})
+    for key in ("seeds", "sizes", "plan"):
+        bb[key] = copy.deepcopy(ab.get(key))
+    return data
 
 
 def load_pf_json(path) -> dict:
@@ -234,6 +263,9 @@ def main(argv=None) -> int:
                     help="区间计划的桥板到禁区净距 µm，默认 12")
     ap.add_argument("--plan-anchor", type=float, default=None,
                     help="区间计划的锚点 L_c µm；缺省取 spec.COUPLING_LENGTHS")
+    ap.add_argument("--plan-from", default=None,
+                    help="复用锚点网表的区间桥计划（bridges.seeds/sizes/plan）；"
+                         "当前取值的 keepouts 保留")
     ap.add_argument("--out", default=None, help="缺省 out/u<units>_netlist.json")
     ap.add_argument("--netlist", nargs="?", const="AUTO", default=None,
                     help="已退役：网表是唯一输出，本参数被忽略")
@@ -250,6 +282,17 @@ def main(argv=None) -> int:
         if not plan_range[0] < plan_range[1]:
             print(f"[参数] --coupling-range 需要 lo<hi，收到 {args.coupling_range!r}")
             return 2
+
+    plan_from = None
+    if args.plan_from:
+        try:
+            plan_from = load_plan_netlist(args.plan_from)
+        except ValueError as exc:
+            print(f"[参数] {exc}")
+            return 2
+        if plan_range:
+            print("[参数] --plan-from 已带区间计划，忽略 --coupling-range")
+            plan_range = None
 
     res_lengths = None
     freqs = None
@@ -318,6 +361,10 @@ def main(argv=None) -> int:
                           plan_range=plan_range,
                           plan_anchor=args.plan_anchor,
                           plan_edge_um=args.bridge_edge_um)
+    if plan_from is not None:
+        merge_plan_bundle(data, plan_from)
+        fp = (data["bridges"].get("plan") or {}).get("fingerprint", "")
+        print(f"[plan] 复用锚点 {args.plan_from} 指纹 {fp}")
     out = Path(args.out) if args.out else OUT / f"u{args.units}_netlist.json"
     _write_json(data, out)
     n_bridges = sum(int(s.get("n") or 0) for s in data["bridges"].get("seeds") or [])
