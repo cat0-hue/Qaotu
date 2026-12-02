@@ -451,7 +451,8 @@ def _run_build(netlist_path, *flags):
     return subprocess.run([sys.executable, str(build), "--netlist",
                            str(netlist_path), *flags],
                           cwd=str(HERE), env=env,
-                          capture_output=True, text=True, errors="replace")
+                          capture_output=True, text=True, encoding="utf-8",
+                          errors="replace")
 
 
 def test_check_native_and_dry_run_cli():
