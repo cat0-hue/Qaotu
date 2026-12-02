@@ -40,10 +40,12 @@ _USE_SPEC = object()
 def _declare(comp, kind: str, unit: int | None) -> None:
     """把组件在网表里的角色声明到 ``metadata``。
 
-    导出端只读这份声明，不按 ``u{i}_*`` 名字枚举。换组件类或改名后，
-    挂上同一份声明就能继续导出。
+    内置五类预填完整声明（schema=1）；默认导出仍走 v1，不序列化声明。
+    新器件在装配层写 ``schema: 2``，导出/渲染只读声明，不按 kind 或
+    组件名分支。
     """
-    comp.metadata["qaotu"] = {"kind": kind, "unit": unit}
+    from ..exporters.declarations import builtin_declaration
+    comp.metadata["qaotu"] = builtin_declaration(kind, unit)
 
 
 def _declare_ports(comp, design, pins) -> None:
@@ -472,6 +474,26 @@ def build_array(n_units: int | None = None,
     pf = PurcellFilter(design, "pf", options=_pfkw)
     _declare(pf, "purcell_filter", None)
     _declare_ports(pf, design, spec.PORT_PINS)
+    # 连接也在装配层声明：导出端只汇总，不再按 kind 合成。
+    for i in range(n_units):
+        _res = design.components[f"u{i}_res"]
+        _cbit_name = f"u{i}_cbit"
+        _cbit = (design.components[_cbit_name]
+                 if _cbit_name in design.components else None)
+        _conns = []
+        if _cbit is not None:
+            _conns.append({
+                "from": f"{_res.name}.end",
+                "to": f"{_cbit.name}.feed",
+                "rule": "centerline_align",
+            })
+        _conns.append({
+            "from": f"{_res.name}.coupling",
+            "to": f"{pf.name}.bus",
+            "rule": "coupled_not_united",
+            "gap_from": "bus",
+        })
+        _res.metadata["qaotu"]["connections"] = _conns
     print(f"[pf] L_bus={_lbus_final * 1e3:.1f} µm；"
           f"基准 u{_anchor_unit} 第一转弯 → 最近支节 "
           f"{_gap_anchor * 1e3:.1f} µm（{_anchor_source}）")

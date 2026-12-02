@@ -1,5 +1,20 @@
 # 变更说明
 
+## 2026-12-02 合同 v2 P2：设备声明 schema 与 check_declarations
+
+- 新增 `exporters/declarations.py`：`schema/label/role/plane/contributor/
+  slot/order/fit/etch/extra/ports/features/keepouts/bridge_spans/
+  bridge_sizes/connections/merge/fillet/replica/chip_plan`；内置五类在
+  装配层预填（`schema: 1`，默认导出仍走 v1），新器件写 `schema: 2`。
+- `export_netlist(..., contract_v2=False)`：显式开关或任一组件
+  `schema >= 2` 时启用声明路径，写 `version: 2` 与顶层 `declarations`；
+  默认网表不写新字段。`--contract-v2` 已接入 `export_ir.main`、
+  `cli/run.py export` 和四个样片导出 hook。
+- `check_declarations` 按实例名报字段错误：必填项、枚举、重复 slot、
+  单 bus_host 锚点、连接目标、设计级 merge joins / fillet class 悬空。
+- 新增 `tests/test_declaration_contract.py`（12 例）并加入
+  `run_all.QUICK`（22 个）。默认 u10 哈希 `3456f924…` 不变。
+
 ## 2026-12-02 合同 v2 P1：机器可读规则清单
 
 - 新增 `exporters/contract_rules.py`：导出规则 E01–E20、渲染规则 R01–R13，

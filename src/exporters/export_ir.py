@@ -267,6 +267,8 @@ def main(argv=None) -> int:
                     help="复用锚点网表的区间桥计划（bridges.seeds/sizes/plan）；"
                          "当前取值的 keepouts 保留")
     ap.add_argument("--out", default=None, help="缺省 out/u<units>_netlist.json")
+    ap.add_argument("--contract-v2", action="store_true",
+                    help="启用声明式合同 v2（写 version:2 与 declarations 块）")
     ap.add_argument("--netlist", nargs="?", const="AUTO", default=None,
                     help="已退役：网表是唯一输出，本参数被忽略")
     args = ap.parse_args(argv)
@@ -360,7 +362,8 @@ def main(argv=None) -> int:
                           use_cache=not args.no_cache,
                           plan_range=plan_range,
                           plan_anchor=args.plan_anchor,
-                          plan_edge_um=args.bridge_edge_um)
+                          plan_edge_um=args.bridge_edge_um,
+                          contract_v2=args.contract_v2)
     if plan_from is not None:
         merge_plan_bundle(data, plan_from)
         fp = (data["bridges"].get("plan") or {}).get("fingerprint", "")

@@ -24,6 +24,7 @@ from ..toolbox_metal import bridge_cache as BC
 from ..toolbox_metal import bridges as BR
 from ..toolbox_metal import cpw
 from . import contract_rules as CR
+from . import declarations as D
 from .contribution import (
     SEGMENT_KINDS,
     instance_features,
@@ -671,6 +672,29 @@ def _ordered_kinds(kinds: dict) -> list[tuple[str, tuple[str, object, dict]]]:
     """一个单元的实例顺序：已知 kind 按旧顺序，未知 kind 按声明顺序。"""
     return sorted(kinds.items(),
                   key=lambda kv: KIND_ORDER.get(kv[0], len(KIND_ORDER)))
+
+
+def _raw_declarations(design) -> dict[str, dict]:
+    """所有带 ``metadata["qaotu"]`` 的组件声明（未归一）。"""
+    out: dict[str, dict] = {}
+    for name, comp in design.components.items():
+        meta = (getattr(comp, "metadata", None) or {}).get("qaotu")
+        if meta:
+            out[str(name)] = dict(meta)
+    return out
+
+
+def _design_declaration_meta(design) -> dict:
+    meta = (getattr(design, "metadata", None) or {}).get("qaotu")
+    return dict(meta) if isinstance(meta, dict) else {}
+
+
+def _v2_requested(design, contract_v2: bool) -> bool:
+    """显式开关或任一组件 ``schema >= 2`` 时启用声明路径。"""
+    if contract_v2:
+        return True
+    return any(D.schema_of(meta) >= 2
+               for meta in _raw_declarations(design).values())
 
 
 def _declared_components(design):
@@ -1611,15 +1635,28 @@ def export_netlist(design=None, *, bridges: bool = True,
                    bridge_mode: str | None = None, merge_etches: bool = True,
                    use_cache: bool = True, cache_dir=None,
                    plan_range=None, plan_anchor=None,
-                   plan_edge_um=None, **kwargs) -> dict:
+                   plan_edge_um=None, contract_v2: bool = False,
+                   **kwargs) -> dict:
     """从已摆好的设计序列化干净网表。不执行建模操作。
 
     ``design is None`` 时按 ``spec`` 组装默认阵列。``use_cache`` 只作用于
     布桥布局：同样输入直接复用 ``bridges`` 块，默认导出字节不变。
     ``plan_range=(lo, hi)`` 显式开启区间桥计划，默认不启用。
+    ``contract_v2`` 或任一组件声明 ``schema >= 2`` 时启用声明路径：网表写
+    ``version: 2`` 和 ``declarations`` 块；默认仍 ``version: 1``。
     """
     if design is None:
         design = _default_design()
+    raw_decls = _raw_declarations(design)
+    decls = {name: D.normalize(meta, name)
+             for name, meta in raw_decls.items()}
+    v2 = _v2_requested(design, contract_v2)
+    if v2:
+        derrs = D.check_declarations(
+            decls, strict=True, instance_names=set(design.components),
+            design_meta=_design_declaration_meta(design))
+        if derrs:
+            raise ValueError("设备声明合同失败: " + "; ".join(derrs))
     pf_name, pf_comp, pf_meta, units, loose = _declared_components(design)
     n_units = len(units)
     contribs = [pf_contribution(design, pf_comp, pf_name)]
@@ -1727,6 +1764,11 @@ def export_netlist(design=None, *, bridges: bool = True,
             "pitch_um": _um(design, spec.PITCH),
         },
     }
+    if v2:
+        # 声明块只在显式 v2 下出现；默认 v1 网表逐字节不变。
+        data["version"] = 2
+        data["meta"]["version"] = 2
+        data["declarations"] = D.declaration_payload(decls)
     if merge_etches:
         data["merged_etches"] = _merge_etches_impl(instances, hygiene_block)
     errs = check_netlist_contract(data)
