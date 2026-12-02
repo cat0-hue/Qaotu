@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """并行跑 Qaotu 离线套件。
 
-套件本身就是独立进程，彼此只读网表/源码，可以并行。默认跑全部 28 个；
+套件本身就是独立进程，彼此只读网表/源码，可以并行。默认跑全部 29 个；
 ``--quick`` 只跑合同、计划、回归、合并负片、守卫、复制组、只建 PF、
 布桥缓存、GUI 面板、变更说明和测试注册这 22 个。
 
@@ -58,6 +58,7 @@ SLOW = [
     "test_swap_components",
     "test_swap_qubit",
     "test_bridge_range_plan",
+    "test_native_sweep",
 ]
 
 

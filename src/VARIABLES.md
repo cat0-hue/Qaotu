@@ -4,8 +4,9 @@
 
 > 参数源：`src/spec.py`  
 > 当前规格：10 单元、单排、共享一条 PF 总线  
-> 本工程不使用 AEDT design variables；网表用实例局部坐标 + 派生参数，
-> 绝对坐标由渲染端计算。
+> 本工程默认不使用 AEDT design variables；网表用实例局部坐标 + 派生参数，
+> 绝对坐标由渲染端计算。原生扫参是显式 opt-in：`export --native-sweep`
+> 才会写 `variables` / `native_sweep`，默认导出仍是 `variables: {}`。
 
 ## 1. 工程变量总表
 
@@ -100,7 +101,7 @@
 
 | 文件 | 大小 (B) | SHA256 |
 |:--|--:|:--|
-| `build_hfss.py` | 184,435 | `a4d67334967e1ec7c87c436a7b3e9af930f8b3d60126043a9aab7361bdb3d77c` |
+| `build_hfss.py` | 219,151 | `774fd18671670b69a8f6f7f4889a60fd7069e83b798452f0c35f8793952ceeb7` |
 | `check_model.py` | 8,427 | `C296319E32A95C24A691F7ACA8578FD3F3B6F017B63A4B6BEEECBD571449C3B9` |
 
 正式建模参数：

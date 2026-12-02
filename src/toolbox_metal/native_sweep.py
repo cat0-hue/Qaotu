@@ -1,0 +1,1271 @@
+# -*- coding: utf-8 -*-
+"""原生扫参：arith1 表达式 + 图元配方（primitive recipe）。
+
+纯标准库，不 import Qiskit Metal / AEDT。导出端用它生成 opt-in 的
+``variables`` / ``native_sweep`` 块；渲染端 ``out/build_hfss.py`` 保留一份
+自包含副本，两边由 parity 测试逐点对照。
+
+设计要点（图元配方，不按折线点逐点变量化）：
+
+* 一个特征尽量用一个 AEDT 原生图元、一次调用画出来：
+  直段 → ``rectangle``（一次 ``CreateRectangle``），90° 弯 → ``arc``
+  （环形扇区，一次弧段 polyline），桥 → ``box`` / ``rectangle``，
+  复杂静态多边形 → ``polyline``。
+* 变量只挂在图元参数上（原点、尺寸、圆心、半径）；参数表达式数量与
+  图元数同阶，不随圆弧离散点数增长。
+* 表达式只允许 ``arith1`` 文法::
+
+      expr   := term (("+"|"-") term)*
+      term   := factor (("*"|"/") factor)*
+      factor := number | variable | "(" expr ")" | "-" factor
+
+  离线 AST 的数字按 µm 记；``to_aedt`` 给长度常数补 ``um``，乘除系数
+  保持无量纲（例如 ``0.5 * arm_0 - 1000um``）。
+* 表达式写在 ``native_sweep.recipes`` 的图元参数里；网表原有的数值字段
+  不动，旧渲染端忽略该块时仍按数值锚点建静态模型。
+
+块形状（节选）::
+
+    "native_sweep": {
+      "schema": 1,
+      "axes": [{"param": "arm_0", "kind": "arm", "unit": 0, ...}],
+      "recipes": [
+        {"owner": "u0_res", "name": "trace_u0_res", "member": "u0_res",
+         "frame": "local", "subtract": false,
+         "primitives": [
+           {"type": "rectangle", "name": "trace_u0_res_r0",
+            "origin": ["arm_0 - 7467.123456", "-20"],
+            "size": ["645.936913", "10"], "z": "0",
+            "anchor": {"origin": [-7467.123456, -20],
+                       "size": [645.936913, 10], "z": 0}},
+           {"type": "arc", "name": "trace_u0_res_b1",
+            "center": ["arm_0 - 7467.123456", "-40"],
+            "inner": "20", "outer": "30",
+            "start_deg": "90", "sweep_deg": "-90", "z": "0",
+            "anchor": {"center": [-7467.123456, -40], "inner": 20, ...}},
+         ]},
+      ],
+      "fingerprint": "sha256:...",
+    }
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import math
+import re
+
+from .. import spec
+
+SCHEMA = spec.NATIVE_SWEEP_SCHEMA
+GRAMMAR = dict(spec.NATIVE_GRAMMAR)
+AFFINE_TOL_UM = spec.NATIVE_AFFINE_TOL_UM
+
+AXIS_PARAM_RE = re.compile(r"^(arm|res_length)_(\d+)$")
+COUPLING_NAME_RE = re.compile(
+    r"(coupling|clength|\bcl\b|l_c(oup)?|coupling_length)", re.I)
+
+_TOKEN_RE = re.compile(
+    r"\s*(?:(\d+(?:\.\d+)?)|([A-Za-z_][A-Za-z0-9_]*)|([-+*/()]))")
+_PREC = {"+": 1, "-": 1, "*": 2, "/": 2}
+
+#: 这些不变量块在包络内必须逐字节相同（N12）。
+INVARIANTS = (
+    "ports", "features", "chips", "bridge_keepouts", "splice_keepouts",
+    "merge_groups", "fillet_classes", "merged_etches",
+)
+
+
+class NativeError(ValueError):
+    """原生扫参块 / 表达式 / 图元配方不合法。"""
+
+
+# ---------------------------------------------------------------- 表达式
+def _tokenize(expr: str) -> list[str]:
+    if not isinstance(expr, str):
+        raise NativeError(f"表达式必须是字符串，收到 {type(expr).__name__}")
+    if not expr.strip():
+        raise NativeError("表达式为空")
+    if len(expr) > GRAMMAR["max_len"]:
+        raise NativeError(
+            f"表达式长度 {len(expr)} 超过 {GRAMMAR['max_len']}")
+    toks: list[str] = []
+    i, n = 0, len(expr)
+    while i < n:
+        m = _TOKEN_RE.match(expr, i)
+        if not m or m.end() == i:
+            raise NativeError(f"表达式含非法字符 {expr[i]!r}")
+        toks.append(m.group(1) or m.group(2) or m.group(3))
+        if len(toks) > GRAMMAR["max_tokens"]:
+            raise NativeError(
+                f"表达式 token 数超过 {GRAMMAR['max_tokens']}")
+        i = m.end()
+    return toks
+
+
+class _Parser:
+    def __init__(self, toks: list[str]):
+        self.toks = toks
+        self.i = 0
+
+    def _peek(self):
+        return self.toks[self.i] if self.i < len(self.toks) else None
+
+    def _take(self):
+        tok = self._peek()
+        if tok is None:
+            raise NativeError("表达式意外结束")
+        self.i += 1
+        return tok
+
+    def parse(self):
+        node = self._expr(0)
+        if self.i != len(self.toks):
+            raise NativeError(f"表达式多余 token {self.toks[self.i]!r}")
+        return node
+
+    def _depth(self, depth: int):
+        if depth > GRAMMAR["max_depth"]:
+            raise NativeError(f"表达式嵌套超过 {GRAMMAR['max_depth']} 层")
+
+    def _expr(self, depth: int):
+        self._depth(depth)
+        node = self._term(depth + 1)
+        while self._peek() in ("+", "-"):
+            op = self._take()
+            node = ("bin", op, node, self._term(depth + 1))
+        return node
+
+    def _term(self, depth: int):
+        self._depth(depth)
+        node = self._factor(depth + 1)
+        while self._peek() in ("*", "/"):
+            op = self._take()
+            node = ("bin", op, node, self._factor(depth + 1))
+        return node
+
+    def _factor(self, depth: int):
+        self._depth(depth)
+        tok = self._take()
+        if tok == "(":
+            node = self._expr(depth + 1)
+            if self._take() != ")":
+                raise NativeError("括号不匹配")
+            return node
+        if tok == "-":
+            return ("neg", self._factor(depth + 1))
+        if tok == "+":
+            return self._factor(depth + 1)
+        if tok[0].isdigit():
+            return ("num", float(tok))
+        if tok[0].isalpha() or tok[0] == "_":
+            return ("var", tok)
+        raise NativeError(f"表达式非法 token {tok!r}")
+
+
+def parse(expr: str):
+    """解析并校验 ``arith1`` 表达式，返回不可变 AST。"""
+    return _Parser(_tokenize(expr)).parse()
+
+
+def _fmt_num(v: float) -> str:
+    v = float(v)
+    if not math.isfinite(v):
+        raise NativeError("表达式数值不是有限值")
+    if abs(v) < 5e-13:
+        v = 0.0
+    s = f"{v:.12f}".rstrip("0").rstrip(".")
+    return s or "0"
+
+
+def _render(node, parent: int = 0, side: str = "left",
+            coeff: bool = False) -> str:
+    """渲染 AST。``coeff=True`` 表示该位置是乘除系数，数字不加单位。"""
+    tag = node[0]
+    if tag == "num":
+        return _fmt_num(node[1]) + ("" if coeff else "um")
+    if tag == "var":
+        return node[1]
+    if tag == "neg":
+        return "-" + _render(node[1], 3, "right", coeff)
+    _, op, left, right = node
+    p = _PREC[op]
+    if op in ("+", "-"):
+        ls = _render(left, p, "left", False)
+        rs = _render(right, p, "right", False)
+    elif op == "*":
+        # 乘号两侧的裸数字都是无量纲系数；括号里的加减会重新按长度渲染。
+        ls = _render(left, p, "left", True)
+        rs = _render(right, p, "right", True)
+    else:  # "/"
+        ls = _render(left, p, "left", False)
+        rs = _render(right, p, "right", True)
+    if p < parent or (side == "right" and p == parent):
+        return f"({ls} {op} {rs})"
+    return f"{ls} {op} {rs}"
+
+
+def to_aedt(expr: str) -> str:
+    """归一化成 AEDT 可接受的表达式字符串；长度常数补 ``um``。
+
+    ``coeff=False`` 处的数字是长度，例如 ``arm_0 + 1000`` →
+    ``arm_0 + 1000um``；乘除位置的数字是系数，例如
+    ``0.5 * arm_0 - 1000`` → ``0.5 * arm_0 - 1000um``。
+    """
+    return _render(parse(expr))
+
+
+def _eval_node(node, variables: dict) -> float:
+    tag = node[0]
+    if tag == "num":
+        return float(node[1])
+    if tag == "var":
+        name = node[1]
+        if name not in variables:
+            raise NativeError(f"表达式引用未声明变量 {name!r}")
+        try:
+            v = float(variables[name])
+        except (TypeError, ValueError) as exc:
+            raise NativeError(f"变量 {name!r} 不是数值") from exc
+        if not math.isfinite(v):
+            raise NativeError(f"变量 {name!r} 不是有限值")
+        return v
+    if tag == "neg":
+        return -_eval_node(node[1], variables)
+    _, op, left, right = node
+    a = _eval_node(left, variables)
+    b = _eval_node(right, variables)
+    if op == "+":
+        out = a + b
+    elif op == "-":
+        out = a - b
+    elif op == "*":
+        out = a * b
+    else:
+        if b == 0:
+            raise NativeError("表达式除以零")
+        out = a / b
+    if not math.isfinite(out):
+        raise NativeError("表达式求值不是有限值")
+    return out
+
+
+def eval(expr, variables: dict) -> float:  # noqa: A001 — 对外 API 名
+    """按变量表求值（变量单位 µm）。"""
+    if not isinstance(expr, str):
+        return float(expr)
+    return _eval_node(parse(expr), variables)
+
+
+def expr_variables(expr: str) -> set[str]:
+    """表达式引用的变量名集合。"""
+    out: set[str] = set()
+
+    def walk(node):
+        if node[0] == "var":
+            out.add(node[1])
+        elif node[0] == "neg":
+            walk(node[1])
+        elif node[0] == "bin":
+            walk(node[2])
+            walk(node[3])
+
+    walk(parse(expr))
+    return out
+
+
+# ---------------------------------------------------------------- 仿射拟合
+def affine_fit(samples) -> dict:
+    """``[(var, coord), ...]`` → ``{a, b, max_residual_um}``。
+
+    要求 ``y = a + b·var``；残差超过 ``AFFINE_TOL_UM`` 的轴不能原生。
+    """
+    pts = [(float(x), float(y)) for x, y in samples]
+    if len(pts) < 2:
+        raise NativeError("仿射拟合至少需要 2 个样本")
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    if max(xs) - min(xs) <= 1e-12:
+        raise NativeError("仿射拟合的变量样本没有跨度")
+    mx = sum(xs) / len(xs)
+    my = sum(ys) / len(ys)
+    den = sum((x - mx) ** 2 for x in xs)
+    b = sum((x - mx) * (y - my) for x, y in pts) / den
+    a = my - b * mx
+    resid = max(abs(y - (a + b * x)) for x, y in pts)
+    if resid > AFFINE_TOL_UM:
+        raise NativeError(
+            f"仿射残差 {resid:.3g} µm > {AFFINE_TOL_UM:g} µm")
+    return {"a": a, "b": b, "max_residual_um": resid}
+
+
+def _linear_expr(a: float, b: float, param: str) -> str | None:
+    """把 ``a + b·param`` 写成 arith1 字符串；``b≈0`` 时返回 None。"""
+    a, b = round(float(a), 12), round(float(b), 12)
+    if b == 0:
+        return None
+    if a == 0:
+        if b == 1:
+            return param
+        if b == -1:
+            return f"-{param}"
+        return f"{_fmt_num(b)} * {param}"
+    if b == 1:
+        return f"{_fmt_num(a)} + {param}"
+    if b == -1:
+        return f"{_fmt_num(a)} - {param}"
+    if b < 0:
+        return f"{_fmt_num(a)} - {_fmt_num(-b)} * {param}"
+    return f"{_fmt_num(a)} + {_fmt_num(b)} * {param}"
+
+
+# ---------------------------------------------------------------- 图元配方
+def _units(p, q) -> tuple[float, float]:
+    dx, dy = q[0] - p[0], q[1] - p[1]
+    L = math.hypot(dx, dy)
+    if L <= 1e-12:
+        raise NativeError(f"退化边 {p} → {q}")
+    return dx / L, dy / L
+
+
+def _centerline(inst: dict) -> list[tuple[float, float]]:
+    """谐振器中心线折线（实例局部坐标）。与 cpw.resonator_centerline_points 同义。"""
+    segs = inst.get("segments") or []
+    cpl = next((s for s in segs if s.get("role") == "coupling"), None)
+    if cpl is None:
+        raise NativeError(f"{inst.get('name')}: 缺耦合段")
+    arms = sorted((s for s in segs if s.get("role") == "arm"),
+                  key=lambda s: int(s.get("index", 0)))
+    pts = [(float(cpl["x0_local_um"]), float(cpl["y_local_um"])),
+           (float(cpl["x1_local_um"]), float(cpl["y_local_um"]))]
+    for a in arms:
+        x0 = float(a["x0_local_um"])
+        x1 = float(a["x1_local_um"])
+        y = float(a["y_local_um"])
+        if abs(pts[-1][0] - x0) > 1e-6:
+            raise NativeError(
+                f"{inst.get('name')}: {a.get('id')} 起点 x={x0} 与上一段 "
+                f"x={pts[-1][0]} 不接")
+        if abs(pts[-1][1] - y) > 1e-9:
+            pts.append((x0, y))
+        pts.append((x1, y))
+    return pts
+
+
+def _fillet(pts, i: int, R: float) -> dict:
+    """第 i 个内部顶点的 90° 倒角：圆心、切线点、起始角、扫角。"""
+    a, b, c = pts[i - 1], pts[i], pts[i + 1]
+    u1, u2 = _units(a, b), _units(b, c)
+    dot = max(-1.0, min(1.0, u1[0] * u2[0] + u1[1] * u2[1]))
+    th = math.acos(dot)
+    if abs(th - 0.5 * math.pi) > 1e-6:
+        raise NativeError(f"图元配方只支持 90° 转弯，顶点 {i} 转角 {math.degrees(th):.3f}°")
+    t = R * math.tan(0.5 * th)
+    t1 = (b[0] - u1[0] * t, b[1] - u1[1] * t)
+    t2 = (b[0] + u2[0] * t, b[1] + u2[1] * t)
+    cr = u1[0] * u2[1] - u1[1] * u2[0]
+    nl = (-u1[1], u1[0]) if cr > 0 else (u1[1], -u1[0])
+    ctr = (t1[0] + nl[0] * R, t1[1] + nl[1] * R)
+    a0 = math.atan2(t1[1] - ctr[1], t1[0] - ctr[0])
+    a1 = math.atan2(t2[1] - ctr[1], t2[0] - ctr[0])
+    sweep = a1 - a0
+    if cr > 0:
+        while sweep <= 0:
+            sweep += 2.0 * math.pi
+    else:
+        while sweep >= 0:
+            sweep -= 2.0 * math.pi
+    return {"center": ctr, "t1": t1, "t2": t2, "start_deg": math.degrees(a0),
+            "sweep_deg": math.degrees(sweep)}
+
+
+def _straight_rect(p0, p1, half_width: float) -> dict:
+    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+    if abs(dy) <= 1e-9:
+        return {"type": "rectangle",
+                "origin": [min(p0[0], p1[0]), p0[1] - half_width],
+                "size": [abs(dx), 2.0 * half_width], "z": 0.0}
+    if abs(dx) <= 1e-9:
+        return {"type": "rectangle",
+                "origin": [p0[0] - half_width, min(p0[1], p1[1])],
+                "size": [2.0 * half_width, abs(dy)], "z": 0.0}
+    raise NativeError(f"图元配方只支持正交直段，收到 {p0} → {p1}")
+
+
+def _sector(ctr, inner: float, outer: float, start_deg: float,
+            sweep_deg: float, z: float = 0.0) -> dict:
+    return {"type": "arc", "center": [ctr[0], ctr[1]],
+            "inner": inner, "outer": outer,
+            "start_deg": start_deg, "sweep_deg": sweep_deg, "z": z}
+
+
+def _resonator_prims(inst: dict, half_width: float, fillet: float,
+                     prefix: str) -> list[dict]:
+    """中心线 + 倒角 → 直段矩形 + 90° 弯环形扇区。"""
+    pts = _centerline(inst)
+    n = len(pts)
+    prims: list[dict] = []
+    for i in range(n - 1):
+        p0, p1 = pts[i], pts[i + 1]
+        u = _units(p0, p1)
+        t0 = fillet if i > 0 else 0.0
+        t1 = fillet if i + 1 < n - 1 else 0.0
+        s = (p0[0] + u[0] * t0, p0[1] + u[1] * t0)
+        e = (p1[0] - u[0] * t1, p1[1] - u[1] * t1)
+        if math.hypot(e[0] - s[0], e[1] - s[1]) <= 1e-9:
+            # 相邻两个 90° 倒角正好在边中点相接（如 50 µm 臂距、R=25）：
+            # 直段长度为 0，由两端的环形扇区直接拼合，不画退化矩形。
+            if i > 0 and i + 1 < n - 1:
+                continue
+            raise NativeError(f"{inst.get('name')}: 端边 {i} 退化为零长度")
+        prim = _straight_rect(s, e, half_width)
+        prim["name"] = f"{prefix}_r{i}"
+        prims.append(prim)
+    for i in range(1, n - 1):
+        f = _fillet(pts, i, fillet)
+        inner = fillet - half_width
+        if inner <= 1e-9:
+            raise NativeError(f"{inst.get('name')}: 倒角 {fillet} ≤ 半宽 {half_width}")
+        prim = _sector(f["center"], inner, fillet + half_width,
+                       f["start_deg"], f["sweep_deg"])
+        prim["name"] = f"{prefix}_b{i}"
+        prims.append(prim)
+    return prims
+
+
+def _quadrant_sector(center, radius: float, r1, r2) -> dict:
+    """两条射线 r1→r2 之间、半径 0..radius 的四分之一圆扇区。"""
+    start = math.degrees(math.atan2(r1[1], r1[0]))
+    cr = r1[0] * r2[1] - r1[1] * r2[0]
+    sweep = 90.0 if cr > 0 else -90.0
+    return _sector(center, 0.0, radius, start, sweep)
+
+
+def _cut_caps(inst: dict, half_width: float, gap: float,
+              prefix: str) -> list[dict]:
+    """缝端头：耦合起点的 1/4 圆 + 开路端的 1 个矩形 + 2 个 1/4 圆。
+
+    与 cpw.resonator_segments(etch=True) 的起止端头一致：起点被总线金属
+    下沿裁成四分之一圆，开路端是金属方头外扩 gap 的圆角封口。
+    """
+    pts = _centerline(inst)
+    u0 = _units(pts[0], pts[1])
+    n0 = (-u0[1], u0[0])
+    start_center = (pts[0][0] + n0[0] * half_width,
+                    pts[0][1] + n0[1] * half_width)
+    cap0 = _quadrant_sector(start_center, gap, (-u0[0], -u0[1]), n0)
+    cap0["name"] = f"{prefix}_c0"
+    caps = [cap0]
+
+    ul = _units(pts[-2], pts[-1])
+    nl = (-ul[1], ul[0])
+    end = pts[-1]
+    # 开路端：沿最后一段方向外扩 gap 的中间矩形。
+    if abs(ul[1]) <= 1e-9:
+        x0 = min(end[0], end[0] + ul[0] * gap)
+        mid = {"type": "rectangle",
+               "origin": [x0, end[1] - half_width],
+               "size": [gap, 2.0 * half_width], "z": 0.0}
+    elif abs(ul[0]) <= 1e-9:
+        y0 = min(end[1], end[1] + ul[1] * gap)
+        mid = {"type": "rectangle",
+               "origin": [end[0] - half_width, y0],
+               "size": [2.0 * half_width, gap], "z": 0.0}
+    else:
+        raise NativeError("缝端头只支持正交走线")
+    mid["name"] = f"{prefix}_c1"
+    caps.append(mid)
+    for k, sgn in enumerate((+1.0, -1.0), start=2):
+        center = (end[0] + sgn * nl[0] * half_width,
+                  end[1] + sgn * nl[1] * half_width)
+        r2 = (sgn * nl[0], sgn * nl[1])
+        cap = _quadrant_sector(center, gap, ul, r2)
+        cap["name"] = f"{prefix}_c{k}"
+        caps.append(cap)
+    return caps
+
+
+def _bridge_recipes(netlist: dict, unit: int) -> list[dict]:
+    """臂桥：每段固定 n/size，位置 s0/y 变成图元参数表达式。"""
+    br = netlist.get("bridges") or {}
+    sizes = br.get("sizes") or {}
+    chips = netlist.get("chips") or {}
+    out: list[dict] = []
+    for idx, sd in enumerate(br.get("seeds") or []):
+        if not isinstance(sd, dict) or sd.get("unit") != unit:
+            continue
+        key = str(sd.get("size_key"))
+        if key not in sizes:
+            raise NativeError(f"桥种子 {idx}: bridges.sizes 缺 {key}")
+        size = sizes[key]
+        a, b, c, d, s, h = (float(size[k]) for k in ("a", "b", "c", "d", "s", "h"))
+        chip = sd.get("chip", "C_chip")
+        z = float((chips.get(chip) or {}).get("z_um", 0.0))
+        seed = sd.get("seed") or {}
+        xc = float(seed["s0_um"])
+        yc = float(seed["y_um"])
+        pitch = float(sd.get("pitch") or br.get("pitch_um") or 200.0)
+        n = int(sd.get("n") or 0)
+        if n <= 0:
+            continue
+        seg = str(sd.get("segment") or sd.get("group") or f"seed{idx}")
+        m = re.match(r"res_run(\d+)_u(\d+)$", seg)
+        run_edge = (2 * int(m.group(1)) + 2) if m else None
+        prims = [
+            {"type": "rectangle", "name": "plate",
+             "origin": [xc - 0.5 * a, yc - 0.5 * b], "size": [a, b], "z": z + h},
+            {"type": "box", "name": "post0", "material": "pec",
+             "origin": [xc - 0.5 * d, yc - (0.5 * s + 0.5 * c) - 0.5 * c, z],
+             "size": [d, c, h]},
+            {"type": "box", "name": "post1", "material": "pec",
+             "origin": [xc - 0.5 * d, yc + (0.5 * s + 0.5 * c) - 0.5 * c, z],
+             "size": [d, c, h]},
+        ]
+        out.append({
+            "owner": f"u{unit}_res",
+            "name": f"AB_{seg}",
+            "member": None,
+            "chip": chip,
+            "subtract": False,
+            "frame": "global",
+            "segment": seg,
+            "run_edge": run_edge,
+            "size_key": key,
+            "duplicate": {"count": n, "vector": [pitch, 0.0, 0.0]},
+            "primitives": prims,
+        })
+    return out
+
+
+def recipes_for(netlist: dict, unit: int) -> list[dict]:
+    """一个轴单元的原生图元配方（只覆盖随变量动的部分）。
+
+    谐振器金属/缝的直段与 90° 弯、该单元的臂桥；PF、端口、Cbit/Flip/Moat、
+    合并负片都是静态，不在这里重复声明。
+    """
+    inst = _arm_instance(netlist, unit)
+    name = inst["name"]
+    w = float(inst["trace_width_um"])
+    g = float(inst["trace_gap_um"])
+    fillet = float(inst["fillet_um"])
+    chip = inst.get("chip", "C_chip")
+    metal = {
+        "owner": name, "name": f"trace_{name}", "member": name,
+        "chip": chip, "subtract": False, "frame": "local",
+        "primitives": _resonator_prims(inst, 0.5 * w, fillet, f"trace_{name}"),
+    }
+    cut_prims = _resonator_prims(inst, 0.5 * w + g, fillet, f"cut_{name}")
+    cut_prims += _cut_caps(inst, 0.5 * w, g, f"cut_{name}")
+    cut = {
+        "owner": name, "name": f"cut_{name}", "member": None,
+        "chip": chip, "subtract": True, "frame": "local",
+        "primitives": cut_prims,
+    }
+    return [metal, cut] + _bridge_recipes(netlist, unit)
+
+
+def _prim_paths(prim: dict) -> list[tuple]:
+    typ = prim.get("type")
+    if typ == "rectangle":
+        return [("origin", 0), ("origin", 1), ("size", 0), ("size", 1), ("z",)]
+    if typ == "box":
+        return [("origin", 0), ("origin", 1), ("origin", 2),
+                ("size", 0), ("size", 1), ("size", 2)]
+    if typ == "arc":
+        return [("center", 0), ("center", 1), ("inner",), ("outer",),
+                ("start_deg",), ("sweep_deg",), ("z",)]
+    if typ == "polyline":
+        out = [("z",)]
+        for i in range(len(prim.get("points") or [])):
+            out.extend([("points", i, 0), ("points", i, 1)])
+        return out
+    raise NativeError(f"未知图元类型 {typ!r}")
+
+
+def _get_path(prim: dict, path: tuple):
+    cur = prim
+    for key in path:
+        cur = cur[key]
+    return cur
+
+
+def _set_path(prim: dict, path: tuple, value):
+    cur = prim
+    for key in path[:-1]:
+        cur = cur[key]
+    cur[path[-1]] = value
+
+
+def _anchor_of(prim: dict) -> dict:
+    return prim.get("anchor") or {}
+
+
+def _prim_anchor(prim: dict, path: tuple):
+    cur = _anchor_of(prim)
+    for key in path:
+        cur = cur[key]
+    return cur
+
+
+def _structure(recipe: dict) -> tuple:
+    """配方拓扑：owner/name/frame/subtract/duplicate/图元类型+名字。"""
+    return (recipe.get("owner"), recipe.get("name"), recipe.get("frame"),
+            bool(recipe.get("subtract")),
+            json.dumps(recipe.get("duplicate"), sort_keys=True),
+            tuple((p.get("type"), p.get("name")) for p in recipe["primitives"]))
+
+
+# ---------------------------------------------------------------- 生成
+def _sample_pairs(entries) -> list[tuple[float, dict]]:
+    out = []
+    for item in entries or []:
+        if isinstance(item, dict):
+            value = item.get("value_um")
+            net = item.get("netlist")
+        elif isinstance(item, (tuple, list)) and len(item) == 2:
+            value, net = item
+        else:
+            raise NativeError("样本必须是 (value_um, netlist) 或含 value_um/netlist 的对象")
+        if not isinstance(net, dict):
+            raise NativeError("样本缺网表")
+        try:
+            value = float(value)
+        except (TypeError, ValueError) as exc:
+            raise NativeError("样本 value_um 不是数值") from exc
+        out.append((value, net))
+    return out
+
+
+def _canonical(obj) -> str:
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"), allow_nan=False)
+
+
+def _digest(obj) -> str:
+    return "sha256:" + hashlib.sha256(_canonical(obj).encode("utf-8")).hexdigest()
+
+
+def _invariants(netlist: dict) -> dict:
+    splice = netlist.get("splice") or {}
+    return {
+        "ports": netlist.get("ports"),
+        "features": netlist.get("features"),
+        "chips": netlist.get("chips"),
+        "bridge_keepouts": (netlist.get("bridges") or {}).get("keepouts"),
+        "splice_keepouts": splice.get("keepouts"),
+        "merge_groups": splice.get("merge_groups"),
+        "fillet_classes": (splice.get("fillet") or {}).get("classes"),
+        "merged_etches": netlist.get("merged_etches"),
+    }
+
+
+def fingerprint(block: dict) -> str:
+    """``native_sweep`` 块指纹（不含 fingerprint 自身）。"""
+    payload = {k: v for k, v in block.items() if k != "fingerprint"}
+    return _digest(payload)
+
+
+def _arm_instance(netlist: dict, unit: int) -> dict:
+    wanted = f"u{unit}_res"
+    for inst in netlist.get("instances") or []:
+        if isinstance(inst, dict) and inst.get("name") == wanted:
+            return inst
+    raise NativeError(f"网表缺谐振器实例 {wanted}")
+
+
+def _is_num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def build_block(anchor: dict, samples: dict, axes: list[dict],
+                bridge_count: int | None = None,
+                bridge_edge_um: float | None = None) -> dict:
+    """由锚点网表和包络样本生成 ``variables`` / ``native_sweep`` 图元配方。
+
+    返回::
+
+        {"variables": {...}, "native_sweep": {...}, "fingerprint": "sha256:..."}
+
+    调用方再用 :func:`attach` 把两块写回网表。任何非线性残差、图元拓扑
+    变化、不变量漂移或桥座数变化都会抛 :class:`NativeError`。
+    """
+    if not axes:
+        raise NativeError("axes 不能为空")
+    if not isinstance(samples, dict):
+        raise NativeError("samples 必须是 {param: [(value, netlist), ...]}")
+
+    official: dict = {}
+    incidental: dict = {}
+    block_axes: list[dict] = []
+    recipes: list[dict] = []
+    errors: list[str] = []
+    seen_recipe_names: set[str] = set()
+    anchor_inv = _invariants(anchor)
+    edge = (spec.BRIDGE_EDGE_CLEAR_UM if bridge_edge_um is None
+            else float(bridge_edge_um))
+    unit_seats = 0
+
+    for axis in axes:
+        param = str(axis.get("param") or "")
+        m = AXIS_PARAM_RE.match(param)
+        if not m:
+            if COUPLING_NAME_RE.search(param):
+                errors.append(f"轴 {param!r} 是 L_c/耦合轴，v1 禁止原生")
+            else:
+                errors.append(f"轴名 {param!r} 必须形如 arm_i / res_length_i")
+            continue
+        kind, unit_s = m.group(1), int(m.group(2))
+        unit = int(axis.get("unit", unit_s))
+        if unit != unit_s:
+            errors.append(f"轴 {param}: unit={unit} 与名字中的 {unit_s} 不一致")
+            continue
+        if axis.get("kind") not in (None, kind):
+            errors.append(f"轴 {param}: kind={axis.get('kind')!r} 与名字不符")
+            continue
+        pairs = _sample_pairs(samples.get(param))
+        if len(pairs) < 3:
+            errors.append(f"轴 {param}: 至少需要 3 个样本")
+            continue
+        values = [v for v, _ in pairs]
+        try:
+            anchor_inst = _arm_instance(anchor, unit)
+        except NativeError as exc:
+            errors.append(str(exc))
+            continue
+        anchor_value = axis.get("anchor_um")
+        if anchor_value is None:
+            if kind == "arm":
+                anchor_value = anchor_inst.get("arm_length_um")
+            else:
+                errors.append(f"轴 {param}: res_length 轴必须给 anchor_um")
+                continue
+        anchor_value = float(anchor_value)
+        lo = float(axis["lo_um"]) if axis.get("lo_um") is not None else min(values)
+        hi = float(axis["hi_um"]) if axis.get("hi_um") is not None else max(values)
+        if not lo < hi:
+            errors.append(f"轴 {param}: 需要 lo < hi，收到 [{lo},{hi}]")
+            continue
+        if not (lo <= anchor_value <= hi):
+            errors.append(f"轴 {param}: 锚点 {anchor_value} 不在 [{lo},{hi}]")
+            continue
+        tol = 1e-6
+        if min(values) > lo + tol or max(values) > hi + tol:
+            errors.append(f"轴 {param}: 样本未覆盖 [{lo},{hi}]")
+            continue
+        if not any(abs(v - anchor_value) <= tol for v in values):
+            errors.append(f"轴 {param}: 样本未包含锚点 {anchor_value}")
+            continue
+        if kind == "arm":
+            got = anchor_inst.get("arm_length_um")
+            if _is_num(got) and abs(float(got) - anchor_value) > 1e-6:
+                errors.append(
+                    f"轴 {param}: 锚点 {anchor_value} 与网表 arm_length_um={got} 不符")
+                continue
+
+        try:
+            anchor_recipes = recipes_for(anchor, unit)
+        except NativeError as exc:
+            errors.append(f"轴 {param}: {exc}")
+            continue
+        sample_recipes = []
+        for value, net in pairs:
+            try:
+                sample_recipes.append((value, recipes_for(net, unit)))
+            except NativeError as exc:
+                errors.append(f"轴 {param} 样本 {value}: {exc}")
+                break
+        if len(sample_recipes) != len(pairs):
+            continue
+
+        anchor_shape = [_structure(r) for r in anchor_recipes]
+        topo_bad = None
+        for value, recs in sample_recipes:
+            if [_structure(r) for r in recs] != anchor_shape:
+                topo_bad = value
+                break
+        if topo_bad is not None:
+            errors.append(f"轴 {param} 样本 {topo_bad}: 图元配方拓扑与锚点不同")
+            continue
+
+        vars_by_param: set[str] = set()
+        max_res = 0.0
+        recipes_out: list[dict] = []
+        for ai, rec in enumerate(anchor_recipes):
+            rec_out = {k: v for k, v in rec.items() if k != "primitives"}
+            prims_out: list[dict] = []
+            for pi, prim in enumerate(rec["primitives"]):
+                prim_out = {k: v for k, v in prim.items() if k not in ("anchor",)}
+                anchor_prim = copy.deepcopy(
+                    {k: v for k, v in prim.items() if k not in ("anchor",)})
+                paths = _prim_paths(prim)
+                for path in paths:
+                    ys = [_get_path(recs[ai]["primitives"][pi], path)
+                          for _, recs in sample_recipes]
+                    if any(not _is_num(y) for y in ys):
+                        errors.append(f"轴 {param}: 图元 {prim.get('name')} {path} 不是数值")
+                        break
+                    try:
+                        fit = affine_fit(list(zip(values, [float(y) for y in ys])))
+                    except NativeError as exc:
+                        errors.append(f"轴 {param}: 图元 {prim.get('name')} {path} {exc}")
+                        break
+                    max_res = max(max_res, fit["max_residual_um"])
+                    if prim.get("type") == "arc" and path[-1] in ("start_deg", "sweep_deg") \
+                            and abs(fit["b"]) > 1e-12:
+                        errors.append(f"轴 {param}: 圆弧角度 {prim.get('name')} {path[-1]} 随轴变化")
+                        break
+                    expr = _linear_expr(fit["a"], fit["b"], param)
+                    if expr is None:
+                        expr = _fmt_num(float(ys[0]))
+                    else:
+                        vars_by_param.add(param)
+                    _set_path(prim_out, path, expr)
+                prim_out["anchor"] = anchor_prim
+                prims_out.append(prim_out)
+            if len(prims_out) != len(rec["primitives"]):
+                break
+            rec_out["primitives"] = prims_out
+            if rec_out["name"] in seen_recipe_names:
+                errors.append(f"轴 {param}: 配方名重复 {rec_out['name']}")
+            seen_recipe_names.add(rec_out["name"])
+            recipes_out.append(rec_out)
+        if len(recipes_out) != len(anchor_recipes):
+            continue
+        if param not in vars_by_param:
+            errors.append(f"轴 {param}: 死变量（没有任何图元参数随它变化）")
+            continue
+        recipes.extend(recipes_out)
+        for rec in recipes_out:
+            dup = rec.get("duplicate") or {}
+            if rec.get("frame") == "global":
+                unit_seats += int(dup.get("count") or 0)
+
+        # 不变量块必须逐字节相同（N12）。
+        for value, net in pairs:
+            inv = _invariants(net)
+            if _canonical(inv) != _canonical(anchor_inv):
+                diff = [k for k in INVARIANTS
+                        if _canonical(inv.get(k)) != _canonical(anchor_inv.get(k))]
+                errors.append(f"轴 {param} 样本 {value}: 不变量变化 {diff}")
+                break
+
+        official[param] = {"value_um": round(anchor_value, 6), "unit": "um"}
+        block_axes.append({
+            "param": param,
+            "kind": kind,
+            "unit": unit,
+            "lo_um": round(lo, 6),
+            "hi_um": round(hi, 6),
+            "anchor_um": round(anchor_value, 6),
+            "samples": [round(v, 6) for v in sorted(set(values))],
+            "affine_ok": True,
+            "max_residual_um": round(max_res, 9),
+        })
+
+    if errors:
+        raise NativeError("；".join(errors[:8]))
+
+    total_seats = sum(int(sd.get("n") or 0)
+                      for sd in (anchor.get("bridges") or {}).get("seeds") or []
+                      if isinstance(sd, dict))
+    if bridge_count is not None and int(bridge_count) != total_seats:
+        raise NativeError(
+            f"bridge_count={bridge_count} 与锚点桥座总数 {total_seats} 不符")
+
+    variables = {"official": official, "incidental": incidental}
+    param_count, expr_count = _count_expressions(recipes)
+    block = {
+        "schema": SCHEMA,
+        "grammar": GRAMMAR,
+        "units": {"length": "um"},
+        "axes": block_axes,
+        "variables_digest": _digest(variables),
+        "param_count": param_count,
+        "expr_count": expr_count,
+        "recipes": recipes,
+        "seats": {"unit": unit_seats, "total": total_seats},
+        "bridge_edge_um": round(edge, 6),
+        "audit": {k: _digest(anchor_inv.get(k)) for k in INVARIANTS},
+        "outside": "reexport",
+    }
+    block["fingerprint"] = fingerprint(block)
+    return {"variables": variables, "native_sweep": block,
+            "fingerprint": block["fingerprint"]}
+
+
+def _count_expressions(recipes: list[dict]) -> tuple[int, int]:
+    param_count = 0
+    expr_count = 0
+    for rec in recipes:
+        for prim in rec.get("primitives") or []:
+            try:
+                paths = _prim_paths(prim)
+            except NativeError:
+                continue          # 已由 _check_primitive 报未知类型
+            for path in paths:
+                param_count += 1
+                expr = _get_path(prim, path)
+                if isinstance(expr, str):
+                    try:
+                        if expr_variables(expr):
+                            expr_count += 1
+                    except NativeError:
+                        pass          # 已由 _check_primitive 报错
+    return param_count, expr_count
+
+
+def attach(netlist: dict, built: dict) -> dict:
+    """把 ``build_block`` 结果写回网表：variables + native_sweep。"""
+    netlist["variables"] = built["variables"]
+    netlist["native_sweep"] = built["native_sweep"]
+    return netlist
+
+
+# ---------------------------------------------------------------- 校验
+def _var_values(netlist: dict) -> tuple[dict, dict]:
+    doc = netlist.get("variables") or {}
+    if not isinstance(doc, dict):
+        raise NativeError("variables 必须是对象")
+    official = doc.get("official") or {}
+    incidental = doc.get("incidental") or {}
+    if not isinstance(official, dict) or not isinstance(incidental, dict):
+        raise NativeError("variables.official/incidental 必须是对象")
+
+    def flat(d):
+        out = {}
+        for k, v in d.items():
+            if isinstance(v, dict):
+                v = v.get("value_um")
+            try:
+                out[str(k)] = float(v)
+            except (TypeError, ValueError) as exc:
+                raise NativeError(f"变量 {k!r} 缺数值 value_um") from exc
+        return out
+
+    return flat(official), flat(incidental)
+
+
+def _check_expr(expr, values: dict, declared: set[str],
+                where: str, errors: list) -> set[str]:
+    if not isinstance(expr, str):
+        errors.append(f"{where}: 参数表达式必须是字符串")
+        return set()
+    used: set[str] = set()
+    try:
+        used = expr_variables(expr)
+        free = used - declared
+        if free:
+            errors.append(f"{where}: 自由变量 {sorted(free)}")
+            return used
+        eval(expr, values)
+    except NativeError as exc:
+        errors.append(f"{where}: {exc}")
+    return used
+
+
+def _check_primitive(prim: dict, values: dict, declared: set[str],
+                     where: str, errors: list) -> set[str]:
+    used: set[str] = set()
+    typ = prim.get("type")
+    if typ not in ("rectangle", "box", "arc", "polyline"):
+        errors.append(f"{where}: 未知图元类型 {typ!r}")
+        return used
+    paths = _prim_paths(prim)
+    anchor = prim.get("anchor")
+    if not isinstance(anchor, dict):
+        errors.append(f"{where}: 缺 anchor 数值")
+        return used
+    for path in paths:
+        expr = _get_path(prim, path)
+        used |= _check_expr(expr, values, declared,
+                            f"{where}.{'.'.join(map(str, path))}", errors)
+        try:
+            want = float(_prim_anchor(prim, path))
+        except (KeyError, TypeError, ValueError):
+            errors.append(f"{where}: anchor 缺 {path}")
+            continue
+        try:
+            got = eval(expr, values)
+        except NativeError:
+            continue
+        if abs(got - want) > AFFINE_TOL_UM:
+            errors.append(
+                f"{where}.{'.'.join(map(str, path))}: 锚点求值 {got:.9f} "
+                f"≠ anchor {want:.9f}")
+    if typ == "arc":
+        for key in ("start_deg", "sweep_deg"):
+            expr = prim.get(key)
+            if isinstance(expr, str) and expr_variables(expr):
+                errors.append(f"{where}: 圆弧角度 {key} 不得随变量变化")
+    return used
+
+
+def _find_metal_rect(recipes: list[dict], owner: str, run_edge) -> dict | None:
+    if run_edge is None:
+        return None
+    trace = next((r for r in recipes
+                  if r.get("owner") == owner and r.get("name") == f"trace_{owner}"),
+                 None)
+    if trace is None:
+        return None
+    name = f"trace_{owner}_r{run_edge}"
+    return next((p for p in trace.get("primitives") or []
+                 if p.get("name") == name), None)
+
+
+def _check_bridge_footprint(rec: dict, values: dict, netlist: dict,
+                            recipes: list[dict], axis_ranges: dict,
+                            edge: float, errors: list):
+    """包络两端：座数不变，桥板仍在宿主直段内，y 在中心线上。"""
+    dup = rec.get("duplicate") or {}
+    n = int(dup.get("count") or 0)
+    vec = dup.get("vector") or []
+    if len(vec) != 3:
+        errors.append(f"桥 {rec.get('name')}: duplicate.vector 须 3 个数")
+        return
+    rect = _find_metal_rect(recipes, rec.get("owner"), rec.get("run_edge"))
+    if rect is None:
+        errors.append(f"桥 {rec.get('name')}: 找不到宿主直段矩形")
+        return
+    sizes = ((netlist.get("bridges") or {}).get("sizes") or {}).get(
+        str(rec.get("size_key")))
+    if sizes is None:
+        errors.append(f"桥 {rec.get('name')}: bridges.sizes 缺 {rec.get('size_key')}")
+        return
+    a = float(sizes.get("a") or 0.0)
+    b = float(sizes.get("b") or 0.0)
+    plate = rec["primitives"][0]
+    owner = rec.get("owner") or ""
+    inst = next((i for i in netlist.get("instances") or []
+                 if isinstance(i, dict) and i.get("name") == owner), None)
+    if inst is None:
+        errors.append(f"桥 {rec.get('name')}: 找不到宿主 {owner!r}")
+        return
+    if abs(float(inst.get("orientation_deg") or 0.0)) > 1e-9:
+        errors.append(f"桥 {rec.get('name')}: 原生 footprint 只支持 0° 实例")
+        return
+    ox0 = float(inst.get("pos_x_um") or 0.0)
+    oy0 = float(inst.get("pos_y_um") or 0.0)
+    for param, rng in axis_ranges.items():
+        for value in (rng["lo_um"], rng["hi_um"]):
+            vals = dict(values)
+            vals[param] = value
+            try:
+                ox = ox0 + eval(rect["origin"][0], vals)
+                ow = eval(rect["size"][0], vals)
+                oy = oy0 + eval(rect["origin"][1], vals)
+                oh = eval(rect["size"][1], vals)
+                px = eval(plate["origin"][0], vals)
+                py = eval(plate["origin"][1], vals)
+                pitch = eval(vec[0], vals) if isinstance(vec[0], str) else float(vec[0])
+            except NativeError as exc:
+                errors.append(f"桥 {rec.get('name')} @{value}: {exc}")
+                continue
+            left, right = ox, ox + ow
+            run_y = oy + 0.5 * oh
+            for k in range(n):
+                x = px + 0.5 * a + k * pitch
+                if x - 0.5 * a < left + edge - 1e-3:
+                    errors.append(
+                        f"桥 {rec.get('name')} @{value}: 座 {x:.2f} 左净距 < {edge:g}")
+                    break
+                if x + 0.5 * a > right - edge + 1e-3:
+                    errors.append(
+                        f"桥 {rec.get('name')} @{value}: 座 {x:.2f} 右净距 < {edge:g}")
+                    break
+            if abs(py + 0.5 * b - run_y) > 1e-6:
+                errors.append(
+                    f"桥 {rec.get('name')} @{value}: y 不在宿主中心线 {run_y:.3f}")
+
+
+def validate(block: dict, netlist: dict) -> list[str]:
+    """离线校验 ``native_sweep`` 块；空列表 = 通过。
+
+    覆盖 schema、变量名、锚点一致、包络、图元表达式闭包、端口/特征不变量、
+    桥座数与完整 footprint。旧网表没有该块时直接通过。
+    """
+    if not block:
+        return []
+    errs: list[str] = []
+    if not isinstance(block, dict):
+        return ["native_sweep 必须是对象"]
+    if block.get("schema") != SCHEMA:
+        errs.append(f"native_sweep.schema={block.get('schema')!r}，期望 {SCHEMA}")
+    if block.get("grammar") != GRAMMAR:
+        errs.append("native_sweep.grammar 与 spec.NATIVE_GRAMMAR 不一致")
+    if (block.get("units") or {}).get("length") not in ("um", "µm"):
+        errs.append("native_sweep.units.length 必须是 um")
+    axes = block.get("axes")
+    if not isinstance(axes, list) or not axes:
+        errs.append("native_sweep.axes 不能为空")
+        return errs
+    recipes = block.get("recipes")
+    if not isinstance(recipes, list) or not recipes:
+        errs.append("native_sweep.recipes 不能为空")
+        return errs
+
+    try:
+        official, incidental = _var_values(netlist)
+    except NativeError as exc:
+        return errs + [str(exc)]
+    values = dict(incidental)
+    values.update(official)
+    declared = set(values)
+    if block.get("variables_digest") != _digest(netlist.get("variables") or {}):
+        errs.append("variables_digest 与网表 variables 不一致")
+
+    seen: set[str] = set()
+    axis_params: set[str] = set()
+    axis_ranges: dict[str, dict] = {}
+    for ax in axes:
+        if not isinstance(ax, dict):
+            errs.append("axis 不是对象")
+            continue
+        param = str(ax.get("param") or "")
+        m = AXIS_PARAM_RE.match(param)
+        if not m:
+            errs.append(f"轴名 {param!r} 非法")
+            continue
+        if param in seen:
+            errs.append(f"轴名重复 {param}")
+        seen.add(param)
+        axis_params.add(param)
+        kind, unit = m.group(1), int(m.group(2))
+        if ax.get("kind") != kind:
+            errs.append(f"轴 {param}: kind 须为 {kind!r}")
+        if int(ax.get("unit", -1)) != unit:
+            errs.append(f"轴 {param}: unit 与名字不符")
+        if param not in official:
+            errs.append(f"轴 {param}: 未出现在 variables.official")
+        try:
+            lo, hi = float(ax["lo_um"]), float(ax["hi_um"])
+            anchor = float(ax["anchor_um"])
+        except (KeyError, TypeError, ValueError):
+            errs.append(f"轴 {param}: 缺 lo_um/hi_um/anchor_um")
+            continue
+        if not lo <= anchor <= hi:
+            errs.append(f"轴 {param}: 锚点不在包络内")
+        samples = [float(v) for v in ax.get("samples") or []]
+        if len(samples) < 3:
+            errs.append(f"轴 {param}: 样本少于 3 个")
+        elif not (min(samples) <= lo + 1e-6 and max(samples) >= hi - 1e-6):
+            errs.append(f"轴 {param}: 样本未覆盖包络")
+        elif not any(abs(v - anchor) <= 1e-6 for v in samples):
+            errs.append(f"轴 {param}: 样本不含锚点")
+        if ax.get("affine_ok") is not True:
+            errs.append(f"轴 {param}: affine_ok 必须为 true")
+        if float(ax.get("max_residual_um", 1e9)) > AFFINE_TOL_UM:
+            errs.append(f"轴 {param}: 拟合残差超限")
+        if COUPLING_NAME_RE.search(param) and not spec.NATIVE_L_C_ALLOWED:
+            errs.append(f"轴 {param}: L_c 原生默认禁止")
+        axis_ranges[param] = {"lo_um": lo, "hi_um": hi}
+
+    # 端口/特征仍是数值（N15/N16）。
+    for p in netlist.get("ports") or []:
+        f = (p or {}).get("formula") or {}
+        for key in ("x_end_um", "y_um", "width_um", "gap_um"):
+            v = f.get(key)
+            if _is_num(v) and math.isfinite(float(v)):
+                continue
+            errs.append(f"端口 {(p or {}).get('name')}: formula.{key} 须为数值")
+        if "expr" in (p or {}):
+            errs.append(f"端口 {(p or {}).get('name')}: 不允许端口表达式")
+    for feat in netlist.get("features") or []:
+        xy = (feat or {}).get("xy")
+        if not (isinstance(xy, (list, tuple)) and len(xy) == 2
+                and all(_is_num(v) and math.isfinite(float(v)) for v in xy)):
+            errs.append(f"特征 {(feat or {}).get('class')}: xy 须为两个有限数值")
+        if "expr" in (feat or {}):
+            errs.append(f"特征 {(feat or {}).get('class')}: 不允许特征表达式")
+
+    used: set[str] = set()
+    for rec in recipes:
+        if not isinstance(rec, dict):
+            errs.append("recipe 不是对象")
+            continue
+        rname = rec.get("name") or "<unnamed>"
+        owner = rec.get("owner")
+        if rec.get("frame") not in ("local", "global"):
+            errs.append(f"配方 {rname}: frame 须为 local/global")
+        if rec.get("frame") == "local" and owner:
+            try:
+                _arm_instance(netlist, int(str(owner).split("_")[0][1:]))
+            except (NativeError, ValueError):
+                errs.append(f"配方 {rname}: owner {owner!r} 不在 instances")
+        prims = rec.get("primitives")
+        if not isinstance(prims, list) or not prims:
+            errs.append(f"配方 {rname}: primitives 不能为空")
+            continue
+        for pi, prim in enumerate(prims):
+            if not isinstance(prim, dict):
+                errs.append(f"配方 {rname}: primitives[{pi}] 不是对象")
+                continue
+            used |= _check_primitive(prim, values, declared,
+                                     f"{rname}.{prim.get('name', pi)}", errs)
+
+    param_count, expr_count = _count_expressions(recipes)
+    if int(block.get("param_count", -1)) != param_count:
+        errs.append(f"param_count={block.get('param_count')} 与配方 {param_count} 不符")
+    if int(block.get("expr_count", -1)) != expr_count:
+        errs.append(f"expr_count={block.get('expr_count')} 与配方 {expr_count} 不符")
+    dead = axis_params - used
+    if dead:
+        errs.append(f"死变量（未被任何图元参数引用）: {sorted(dead)}")
+
+    # 桥配方：座数、位置绑定、宿主直段 footprint。
+    seeds = (netlist.get("bridges") or {}).get("seeds") or []
+    seats = 0
+    bridge_recipes = [r for r in recipes if r.get("frame") == "global"]
+    for rec in bridge_recipes:
+        dup = rec.get("duplicate") or {}
+        n = int(dup.get("count") or 0)
+        if n <= 0:
+            errs.append(f"桥 {rec.get('name')}: duplicate.count 必须为正")
+            continue
+        seats += n
+        seg = str(rec.get("segment") or "")
+        sd = next((s for s in seeds if isinstance(s, dict)
+                   and str(s.get("segment")) == seg), None)
+        if sd is None:
+            errs.append(f"桥 {rec.get('name')}: 网表缺种子 {seg!r}")
+            continue
+        if int(sd.get("n") or 0) != n:
+            errs.append(f"桥 {rec.get('name')}: n={n} 与网表 {sd.get('n')} 不符")
+        plate = rec["primitives"][0] if rec.get("primitives") else {}
+        try:
+            sd_seed = sd.get("seed") or {}
+            got_x = eval(plate["origin"][0], values) + 0.5 * float(plate["size"][0])
+            got_y = eval(plate["origin"][1], values) + 0.5 * float(plate["size"][1])
+            if abs(got_x - float(sd_seed["s0_um"])) > 1e-6:
+                errs.append(f"桥 {rec.get('name')}: 锚点 x {got_x:.6f} ≠ s0 "
+                            f"{sd_seed['s0_um']}")
+            if abs(got_y - float(sd_seed["y_um"])) > 1e-6:
+                errs.append(f"桥 {rec.get('name')}: 锚点 y {got_y:.6f} ≠ y "
+                            f"{sd_seed['y_um']}")
+        except (KeyError, TypeError, ValueError, NativeError) as exc:
+            errs.append(f"桥 {rec.get('name')}: 锚点位置求值失败 {exc}")
+        edge = float(block.get("bridge_edge_um")
+                     or spec.BRIDGE_EDGE_CLEAR_UM)
+        _check_bridge_footprint(rec, values, netlist, recipes, axis_ranges,
+                                edge, errs)
+
+    total_seats = sum(int(sd.get("n") or 0) for sd in seeds if isinstance(sd, dict))
+    seat_block = block.get("seats") or {}
+    if int(seat_block.get("total", -1)) != total_seats:
+        errs.append(f"seats.total={seat_block.get('total')} 与网表 {total_seats} 不符")
+    if seat_block.get("unit") is not None and int(seat_block["unit"]) != seats:
+        errs.append(f"seats.unit={seat_block['unit']} 与桥配方 {seats} 不符")
+
+    # 不变量审计：网表当前值与 block.audit 一致。
+    inv = _invariants(netlist)
+    for key in INVARIANTS:
+        want = (block.get("audit") or {}).get(key)
+        if want is not None and want != _digest(inv.get(key)):
+            errs.append(f"audit.{key} 与网表不变量不一致")
+    return errs
+
+
+def contract_ok(netlist: dict) -> list[str]:
+    """方便渲染端/测试：校验网表里已有的 native_sweep（没有则通过）。"""
+    return validate(netlist.get("native_sweep"), netlist)

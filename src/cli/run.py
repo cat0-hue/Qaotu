@@ -114,6 +114,9 @@ def cmd_export(args) -> int:
             print(f"[参数] {exc}")
             return 2
     if design != "u10":
+        if getattr(args, "native_sweep", False):
+            print("[参数] --native-sweep 第一版只支持 u10 默认设计")
+            return 2
         hooks = {
             "sample": export_ir.export_sample_netlist,
             "swapped": export_ir.export_swapped_netlist,
@@ -195,6 +198,13 @@ def cmd_export(args) -> int:
         argv += ["--plan-from", args.plan_from]
     if getattr(args, "contract_v2", False):
         argv += ["--contract-v2"]
+    if getattr(args, "native_sweep", False):
+        argv += ["--native-sweep", "--native-axis", args.native_axis,
+                 "--native-unit", str(args.native_unit),
+                 "--native-lo", str(args.native_lo),
+                 "--native-hi", str(args.native_hi)]
+        if args.native_anchor is not None:
+            argv += ["--native-anchor", str(args.native_anchor)]
     return export_ir.main(argv)
 
 
@@ -303,6 +313,19 @@ def main(argv=None) -> int:
                     help="复用锚点网表的区间桥计划（bridges.seeds/sizes/plan）")
     p3.add_argument("--contract-v2", action="store_true",
                     help="启用声明式合同 v2（写 version:2 与 declarations 块）")
+    p3.add_argument("--native-sweep", dest="native_sweep", action="store_true",
+                    help="写 opt-in 的 native_sweep 图元配方（臂长/腔长轴）")
+    p3.add_argument("--native-axis", choices=("arm", "res_length"),
+                    default="arm",
+                    help="原生轴：arm=臂长 arm_i；res_length=腔长 res_length_i")
+    p3.add_argument("--native-unit", type=int, default=0,
+                    help="原生轴对应的单元号，默认 0")
+    p3.add_argument("--native-lo", type=float, default=None,
+                    help="原生轴下界（µm）")
+    p3.add_argument("--native-hi", type=float, default=None,
+                    help="原生轴上界（µm）")
+    p3.add_argument("--native-anchor", type=float, default=None,
+                    help="原生轴锚点（µm）；缺省取当前设计值")
     p3.add_argument("--out", default=None,
                     help="缺省 out/u<units>_netlist.json")
 
