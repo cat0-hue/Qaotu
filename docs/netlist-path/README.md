@@ -104,6 +104,7 @@ set PYTHONPATH=..;../..
 | [13-bridge-range-plan.md](13-bridge-range-plan.md) | 区间桥计划：设计、规则、实施步骤与原生扫参路线 |
 | [14-bridge-cache.md](14-bridge-cache.md) | 桥布局缓存：key、存储、命中行为与验证 |
 | [15-contract-v2.md](15-contract-v2.md) | 合同 v2 设计：声明式器件接入与原生 AEDT 扫参 |
+| [16-modeling-inventory.md](16-modeling-inventory.md) | u10 每一部分怎么建模：网表形态、渲染操作、实测点数与原生图元迁移建议 |
 | [inspect_netlist.py](inspect_netlist.py) | 离线检查器 |
 | [manifest.tsv](manifest.tsv) | 文件清单：层、角色、行数、是否生成 |
 
