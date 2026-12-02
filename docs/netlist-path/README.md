@@ -116,8 +116,8 @@ set PYTHONPATH=..;../..
   [14-bridge-cache.md](14-bridge-cache.md) 和区间计划
   [13-bridge-range-plan.md](13-bridge-range-plan.md) v1/v2 都已合并 main。
 - 合同 v2 见 [15-contract-v2.md](15-contract-v2.md)：声明化已合并 main；
-  native 图元配方离线层已合并，实时接线与 G2/G3 待内网。G1 已过
-  （表达式常数带 `um`）。
+  native 离线层和实时接线 `--native-build` 已合并。G2 最小探针 PASS，
+  完整 u10 内网构建与 G3 待做；G1 已过（表达式常数带 `um`）。
 - 联机结果记录于 2026-11-24（AEDT 2023 R1、PyAEDT 0.26.3）：
   无桥 58 个对象、有桥 1771 个对象、571 座桥板、74/74 倒角、
   Eigenmode Setup1、50 Ω RLC 端口；**未跑求解**。

@@ -11,11 +11,16 @@
 - `build_hfss.py --netlist X --dry-run`：打印计划摘要（片数 / unite / 倒角 /
   端口 / 桥），不启动 AEDT。`--ports` / `--bridges` 是 opt-in；不带时摘要报
   端口 0、桥 0 座。加 `--raw-etch` 打印 140 张构造片（默认 100 张，合并负片口径）。
+  加 `--native-build` 时摘要会显示原生变量、图元数和桥配方份数，静态片和桥
+  相应减少。
 - `build_hfss.py --check-api`：报告本地 pyaedt API 是否可用。
 - `build_hfss.py --check-native`：检查网表的 `native_sweep` 块；没有块时打印
   `[native] 没有 native_sweep，按数值锚点建静态模型` 并退出 0。
 - `build_hfss.py --check-plan` / `--require-plan`：检查 `bridges.plan`；
   `--require-plan` 要求网表必须带 plan。
+- `build_hfss.py --native-build`：opt-in 实时构建 native 配方；要求网表带
+  `native_sweep`。先写变量，再建图元并 unite，被配方覆盖的 sheets 和桥种子
+  跳过；失败即停，不回落成预计算 sheets。默认不传时路径不变。
 - 真实建模：`--netlist X --fresh --keep-etch [--bridges] --substrate --airbox
   --ports --port-termination lumped_rlc --solve`。可加 `--raw-etch`、
   `--no-fillet`、`--fillet-batch N`、`--no-unite-batch`、`--verify-booleans`、
