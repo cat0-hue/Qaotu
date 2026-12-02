@@ -1982,6 +1982,9 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
         steps.insert(2, native_step)
     by_op = {s.get("op"): s for s in steps}
     merged_groups = merged_etch_groups(data)
+    _, merged_plan, _, _ = merged_etch_plan(
+        data, raw_etch=bool((cfg or {}).get("raw_etch")))
+    circle_sheets = [s for s in merged_plan if s.get("circle")]
     result = {
         "steps": steps,
         "geometry": {"method": "constructive", "uses_segments": True},
@@ -1998,6 +2001,13 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
             "groups": len(merged_groups),
             "surfaces": sum(len(g.get("merged_surfaces") or [])
                             for g in merged_groups if g.get("status") == "ok"),
+            "circles": len(circle_sheets),
+            "circle_sheets": [{"name": s["name"],
+                               "center": s["circle"]["center"],
+                               "radius_um": s["circle"]["radius"],
+                               "fit_max_dev_um": s["circle"]["fit_max_dev_um"],
+                               "points": s["circle"]["points"]}
+                              for s in circle_sheets],
             "raw_etch_fallback": "--raw-etch",
         },
         "with_airbox": with_airbox,
@@ -2190,11 +2200,12 @@ def _ring_points_and_arcs(ring):
     return ring, None
 
 
-def add_sheet(modeler, name: str, rings: list, z_um: float):
+def add_sheet(modeler, name: str, rings: list, z_um: float, circle=None):
     """一次创建外环和全部内孔，再执行一次批量 subtract。
 
     每个 ring 可以是点列，也可以是 ``{"points": [...], "arc_segments": [...]}``。
-    带弧的环优先用原生直线/圆弧建面；建弧失败或无弧时回退点列，几何不变。
+    ``circle``（``circle_ring_fit`` 的返回值）只在整环确认是整圆时传入：
+    优先用 raw ``CreateCircle`` 建面；失败回退原生弧，再回退点列。
     同一张 sheet 的外环和孔可以各自有/没有弧。
     """
     norm = [_ring_points_and_arcs(r) for r in rings]
@@ -2202,7 +2213,11 @@ def add_sheet(modeler, name: str, rings: list, z_um: float):
         print(f"[warn] invalid outer ring: {name}")
         return None
 
-    def _make_ring(points, arcs, obj_name):
+    def _make_ring(points, arcs, obj_name, circle_fit=None):
+        if circle_fit:
+            made = _create_circle_ring(modeler, obj_name, circle_fit, z_um)
+            if made is not None:
+                return made
         if arcs:
             made = _create_arc_ring(modeler, obj_name, arcs, z_um)
             if made is not None:
@@ -2217,11 +2232,11 @@ def add_sheet(modeler, name: str, rings: list, z_um: float):
         return modeler.create_polyline(
             pts, close_surface=True, cover_surface=True, name=obj_name)
 
-    outer = _make_ring(norm[0][0], norm[0][1], name)
+    outer = _make_ring(norm[0][0], norm[0][1], name, circle)
     if not outer:
         print(f"[warn] sheet NOT created: {name}")
         return None
-    made = outer.name
+    made = getattr(outer, "name", outer)
 
     # 内孔集中创建，最后只调用一次布尔减法，避免每个孔都触发一次 AEDT 操作。
     holes = []
@@ -2232,7 +2247,7 @@ def add_sheet(modeler, name: str, rings: list, z_um: float):
             print(f"[warn] hole {i} failed: {name} -> sheet dropped")
             _delete_quietly(modeler, holes + [made])
             return None
-        holes.append(hobj.name)
+        holes.append(getattr(hobj, "name", hobj))
     if holes:
         ok = False
         try:
@@ -2354,6 +2369,32 @@ def _ensure_line_ends(segs):
     new = segs[:li] + [a, b] + segs[li + 1:]
     k = li + 1
     return new[k:] + new[:k]
+
+
+def _create_circle_ring(modeler, name, circle, z_um):
+    """raw ``CreateCircle`` 建整圆面；失败删半成品并返回 None（由调用方回退）。"""
+    try:
+        made = _raw_create_circle(modeler, circle["center"], circle["radius"],
+                                  z_um, name)
+    except Exception as exc:                            # noqa: BLE001
+        print(f"[circle] {name}: CreateCircle 失败 ({type(exc).__name__}: {exc})，"
+              "回退弧/折线")
+        try:
+            if name in list(modeler.object_names):
+                modeler.delete([name])
+        except Exception:                               # noqa: BLE001
+            pass
+        return None
+    if not isinstance(made, str) or not made:
+        print(f"[circle] {name}: CreateCircle 返回 {made!r}，回退弧/折线")
+        return None
+    if made != name:
+        print(f"[circle] {name}: CreateCircle 返回名 {made!r} 与请求名不同")
+    else:
+        print(f"[circle] {name}: CreateCircle r={circle['radius']:.6f}um "
+              f"center=({circle['center'][0]:.6f},{circle['center'][1]:.6f}) "
+              f"z={z_um:g}um")
+    return made
 
 
 def _create_arc_ring(modeler, name, segs, z_um):
@@ -3527,6 +3568,19 @@ def _raw_create_rectangle(modeler, origin, sizes, name, material=None):
     return modeler.oeditor.CreateRectangle(arg_1, _object_attributes(name, material))
 
 
+def _raw_create_circle(modeler, center, radius, z_um, name, material=None):
+    """raw ``oeditor.CreateCircle`` 建 Z 向整圆 sheet（模型单位 µm）。
+
+    pyaedt 1.9.0 的 ``create_circle`` 在 gRPC 下不稳，这里沿用 build_hfss
+    其他图元的 raw 风格；返回 AEDT 对象名（字符串）或失败时抛异常。
+    """
+    arg_1 = ["NAME:CircleParameters",
+             "XCenter:=", float(center[0]), "YCenter:=", float(center[1]),
+             "ZCenter:=", float(z_um), "Radius:=", float(radius),
+             "WhichAxis:=", "Z"]
+    return modeler.oeditor.CreateCircle(arg_1, _object_attributes(name, material))
+
+
 def _raw_create_box(modeler, origin, sizes, name, material):
     arg_1 = ["NAME:BoxParameters",
              "XPosition:=", origin[0], "YPosition:=", origin[1], "ZPosition:=", origin[2],
@@ -4022,6 +4076,145 @@ def _attach_ring_arcs(rings, local_ring):
     return out
 
 
+# 整圆识别：合并负片里的 Q 面是 1024 边正多边形（Shapely buffer 的离散圆），
+# 只有所有顶点、所有边的矢高、面积都落在下面的阈值内才换成 CreateCircle。
+# 0.05 µm 与导出端弧拟合的 ARC_GATE_DEV_UM 一致，不额外放水。
+CIRCLE_FIT_TOL_UM = 0.05
+CIRCLE_MIN_POINTS = 8
+
+
+def _ring_body_points(ring):
+    """去连续重复点、去闭合点，返回可索引的浮点点列。"""
+    body = []
+    for p in ring or []:
+        x, y = float(p[0]), float(p[1])
+        if not body or abs(x - body[-1][0]) > 1e-9 or abs(y - body[-1][1]) > 1e-9:
+            body.append((x, y))
+    if len(body) > 1 and abs(body[0][0] - body[-1][0]) <= 1e-9 \
+            and abs(body[0][1] - body[-1][1]) <= 1e-9:
+        body.pop()
+    return body
+
+
+def _solve3(mat, rhs):
+    """3x3 高斯消元；奇异返回 None。"""
+    m = [list(mat[i]) + [rhs[i]] for i in range(3)]
+    for col in range(3):
+        pivot = max(range(col, 3), key=lambda r: abs(m[r][col]))
+        if abs(m[pivot][col]) < 1e-18:
+            return None
+        m[col], m[pivot] = m[pivot], m[col]
+        pv = m[col][col]
+        for j in range(col, 4):
+            m[col][j] /= pv
+        for r in range(3):
+            if r == col:
+                continue
+            f = m[r][col]
+            if f:
+                for j in range(col, 4):
+                    m[r][j] -= f * m[col][j]
+    return [m[i][3] for i in range(3)]
+
+
+def _kasa_circle(pts):
+    """Kasa 代数最小二乘圆，返回 ``(cx, cy, r)``；退化返回 None。"""
+    n = len(pts)
+    if n < 3:
+        return None
+    sx = sy = sxx = syy = sxy = sxz = syz = sz = 0.0
+    for x, y in pts:
+        z = x * x + y * y
+        sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y
+        sxz += x * z; syz += y * z; sz += z
+    sol = _solve3([[sxx, sxy, sx], [sxy, syy, sy], [sx, sy, n]],
+                  [-sxz, -syz, -sz])
+    if not sol:
+        return None
+    d, e, f = sol
+    cx, cy = -d / 2.0, -e / 2.0
+    v = cx * cx + cy * cy - f
+    if v <= 0:
+        return None
+    return cx, cy, math.sqrt(v)
+
+
+def _polygon_area(pts):
+    area = 0.0
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:] + pts[:1]):
+        area += x0 * y1 - x1 * y0
+    return 0.5 * abs(area)
+
+
+def circle_ring_fit(ring, tol_um: float = CIRCLE_FIT_TOL_UM):
+    """点列外环 → 整圆参数；不是整圆返回 None。
+
+    判据（全部满足才返回）：
+    * 至少 ``CIRCLE_MIN_POINTS`` 个点；
+    * 所有顶点到拟合圆的径向偏差 ≤ ``tol_um``；
+    * 每条弦（相邻顶点连线）中点到拟合圆的偏差 ≤ ``tol_um``，防止把粗
+      多边形（顶点都在圆上、边却是长弦）当成整圆；
+    * 面积与 ``πr²`` 的差 ≤ ``2πr·tol_um``（由同一径向容差推出的面积带）。
+
+    返回 dict：``center`` / ``radius`` / ``fit_max_dev_um`` /
+    ``edge_sagitta_um`` / ``area_rel`` / ``points``。
+    """
+    pts = _ring_body_points(ring)
+    if len(pts) < CIRCLE_MIN_POINTS:
+        return None
+    fit = _kasa_circle(pts)
+    if fit is None:
+        return None
+    cx, cy, r = fit
+    if r <= 0:
+        return None
+    dev = max(abs(math.hypot(x - cx, y - cy) - r) for x, y in pts)
+    if dev > tol_um:
+        return None
+    sag = 0.0
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:] + pts[:1]):
+        mx, my = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+        sag = max(sag, abs(math.hypot(mx - cx, my - cy) - r))
+    if sag > tol_um:
+        return None
+    area = _polygon_area(pts)
+    area_gate = 2.0 * math.pi * r * tol_um
+    if abs(area - math.pi * r * r) > area_gate:
+        return None
+    return {"center": [cx, cy], "radius": r, "fit_max_dev_um": dev,
+            "edge_sagitta_um": sag, "area_rel": area / (math.pi * r * r) - 1.0,
+            "points": len(pts)}
+
+
+def _arcs_on_circle(segs, fit, tol_um: float = CIRCLE_FIT_TOL_UM) -> bool:
+    """弧段是否全部落在拟合圆上；任一段超出容差即返回 False。"""
+    cx, cy = fit["center"]
+    r = fit["radius"]
+    for s in segs or []:
+        kind = s.get("kind") or s.get("type")
+        if kind == "line":
+            for p in (s["p0"], s["p1"]):
+                if abs(math.hypot(p[0] - cx, p[1] - cy) - r) > tol_um:
+                    return False
+            mx = 0.5 * (s["p0"][0] + s["p1"][0])
+            my = 0.5 * (s["p0"][1] + s["p1"][1])
+            if abs(math.hypot(mx - cx, my - cy) - r) > tol_um:
+                return False
+            continue
+        if abs(float(s.get("r", 0.0)) - r) > tol_um:
+            return False
+        scx, scy = s.get("c") or (0.0, 0.0)
+        if math.hypot(scx - cx, scy - cy) > tol_um:
+            return False
+        for p in (s.get("p0"), s.get("p1")):
+            if p is None or abs(math.hypot(p[0] - cx, p[1] - cy) - r) > tol_um:
+                return False
+        mid, _sweep = _arc_mid(s)
+        if abs(math.hypot(mid[0] - cx, mid[1] - cy) - r) > tol_um:
+            return False
+    return True
+
+
 NEEDLE_MAX_DEG = 5.0
 
 
@@ -4163,12 +4356,21 @@ def merged_etch_plan(netlist: dict, raw_etch: bool = False):
                 failures.append(f"merged_etch {gid}: surface {k} 外环退化")
                 ok = False
                 break
+            # 整圆（无孔、点列 + 弧段都在同一圆上）标记出来，渲染端直接用
+            # raw CreateCircle；任何一项不满足都保持原有弧/折线路径。
+            circle = None
+            if len(rings) == 1:
+                circle = circle_ring_fit(rings[0])
+                if circle is not None and surf.get("arc_segments") \
+                        and not _arcs_on_circle(surf["arc_segments"], circle):
+                    print(f"[circle] {gid} surface {k}: 弧段偏离拟合圆，回退")
+                    circle = None
             # 合并面可带导出端拟合的弧段；没有或建弧失败时 add_sheet 回落点列。
             rings = _attach_ring_arcs(rings, surf)
             name = gid if len(surfaces) == 1 else f"{gid}_{k}"
             group_sheets.append({"name": name, "member": None, "chip": chip,
                                  "z_um": z, "rings": rings, "subtract": True,
-                                 "etch_group": gid})
+                                 "etch_group": gid, "circle": circle})
         if not ok:
             continue
         sheets.extend(group_sheets)
@@ -4590,6 +4792,7 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         "n_metal": sum(1 for s in sheets if not s["subtract"]),
         "n_etch": sum(1 for s in sheets if s["subtract"]) + len(merged_sheets),
         "n_merged_etch": len(merged_sheets),
+        "n_circle_sheets": sum(1 for s in merged_sheets if s.get("circle")),
         "n_etch_dropped": len(drop_names) if use_merged else 0,
         "n_replica_groups": len(replicas["groups"]),
         "n_replica_copies": 0,
@@ -4621,7 +4824,9 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         print(f"[render] 离线：{summary['n_sheets']} 张构造片，unite {len(steps)} 步，"
               f"倒角目标 {summary['fillet_targets']}，端口 {len(ports)}，"
               f"桥 {len(bridges)} 座（{summary['n_bridge_seeds']} 颗种子）"
-              f"{tail}。未连 AEDT（传 hfss= 或 cfg={{'connect': True}}）。")
+              f"{tail}；合并负片 {summary['n_merged_etch']} 张"
+              f"（圆面 {summary['n_circle_sheets']}）。"
+              "未连 AEDT（传 hfss= 或 cfg={'connect': True}）。")
         _perf_print(timings)
         return summary
 
@@ -4747,7 +4952,8 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                 if sh["chip"] not in chips:
                     failures.append(f"construct {sh['name']}: chip 不在网表")
                     continue
-                made = add_sheet(hfss.modeler, sh["name"], sh["rings"], sh["z_um"])
+                made = add_sheet(hfss.modeler, sh["name"], sh["rings"], sh["z_um"],
+                                 circle=sh.get("circle"))
                 if not made:
                     failures.append(f"construct {sh['name']}")
                     continue
@@ -4762,7 +4968,8 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                      sheets=len(sheets) + len(merged_sheets),
                      replicas=replicated, arcs=n_arc_sheets)
         print(f"[render] 构造 {len(sheets) + len(merged_sheets)} 张"
-              f"（合并负片 {len(merged_sheets)}，复制 {replicated} 张，"
+              f"（合并负片 {len(merged_sheets)}，圆面 {summary['n_circle_sheets']}，"
+              f"复制 {replicated} 张，"
               f"弧面 {n_arc_sheets} 张），"
               f"用时 {time.perf_counter() - t0:.1f}s", flush=True)
         # ---- 3) 减负片：地 − (负片 ∪ 金属)，再删负片 ----
