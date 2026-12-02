@@ -20,12 +20,126 @@ AEDT API Error 把 gRPC 会话带死。unite 存活检查和 subtract 形状校�
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 from Qaotu.src.tests.arch_hooks import run_as_script
 
 BUILD = Path(__file__).resolve().parents[1] / "out" / "build_hfss.py"
 NETLIST = Path(__file__).resolve().parents[1] / "exporters" / "netlist.py"
+CONTRIB = Path(__file__).resolve().parents[1] / "exporters" / "contribution.py"
+DECLARATIONS = Path(__file__).resolve().parents[1] / "exporters" / "declarations.py"
+
+#: 声明式路径禁止按这些设备标签分派；它们只应该出现在 registry/legacy_*。
+DEVICE_LITERALS = frozenset({
+    "purcell_filter", "meander_hanger", "cbit", "flip_unit", "qubit_moat"})
+
+#: 通用路径里禁止再引用的旧身份清单。
+FORBIDDEN_IDENTITY_NAMES = frozenset({
+    "KIND_ORDER", "REPLICA_KINDS", "SEGMENT_KINDS", "BUILTIN_FIT_KINDS",
+    "SEGMENT_INSTANCE_KINDS"})
+
+
+def _is_legacy(name: str) -> bool:
+    """``legacy_*`` 是唯一允许 old-kind 写法的函数名前缀。"""
+    return name.startswith("legacy_")
+
+
+def _function_nodes(source: str):
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            yield node
+
+
+def _kind_expr(node) -> bool:
+    """判断表达式是否在读设备 kind/label。"""
+    if isinstance(node, ast.Name) and node.id in ("kind", "label"):
+        return True
+    if isinstance(node, ast.Attribute) and node.attr in ("kind", "label"):
+        return True
+    return (isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and node.args[0].value in ("kind", "label"))
+
+
+def _literal_strings(node) -> set[str]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return {node.value}
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        out = set()
+        for elt in node.elts:
+            out |= _literal_strings(elt)
+        return out
+    return set()
+
+
+def kind_dispatch_hits(source: str) -> list[tuple[str, int, str]]:
+    """通用函数里按设备 kind/label 字面量比较的位置。"""
+    hits = []
+    for fn in _function_nodes(source):
+        if _is_legacy(fn.name):
+            continue
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.Compare):
+                continue
+            operands = [node.left] + list(node.comparators)
+            for k in range(len(operands) - 1):
+                a, b = operands[k], operands[k + 1]
+                if _kind_expr(a):
+                    found = _literal_strings(b) & DEVICE_LITERALS
+                elif _kind_expr(b):
+                    found = _literal_strings(a) & DEVICE_LITERALS
+                else:
+                    found = set()
+                if found:
+                    hits.append((fn.name, node.lineno, sorted(found)[0]))
+    return hits
+
+
+FSTRING_DEVICE_NAME_RE = re.compile(r"u\{[^}]*\}_")
+
+
+def name_parse_hits(source: str) -> list[tuple[str, int]]:
+    """通用函数里按 ``u{i}_*`` / ``u(\\d+)_*`` / ``startswith('u')`` 解析实例名。"""
+    hits = []
+    for fn in _function_nodes(source):
+        if _is_legacy(fn.name):
+            continue
+        seg = ast.get_source_segment(source, fn) or ""
+        if FSTRING_DEVICE_NAME_RE.search(seg):
+            hits.append((fn.name, fn.lineno))
+            continue
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Call):
+                func = node.func
+                if (isinstance(func, ast.Attribute) and func.attr == "startswith"
+                        and node.args and isinstance(node.args[0], ast.Constant)
+                        and node.args[0].value == "u"):
+                    hits.append((fn.name, node.lineno))
+                if (isinstance(func, ast.Attribute)
+                        and func.attr in ("search", "match", "fullmatch")
+                        and node.args and isinstance(node.args[0], ast.Constant)
+                        and isinstance(node.args[0].value, str)):
+                    pat = node.args[0].value
+                    if ("u(" in pat and "\\d" in pat) or "u\\d" in pat:
+                        hits.append((fn.name, node.lineno))
+    return hits
+
+
+def identity_reference_hits(source: str) -> list[tuple[str, int, str]]:
+    """通用函数里引用旧身份清单（KIND_ORDER/REPLICA_KINDS/...）。"""
+    hits = []
+    for fn in _function_nodes(source):
+        if _is_legacy(fn.name):
+            continue
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Name) and node.id in FORBIDDEN_IDENTITY_NAMES:
+                hits.append((fn.name, node.lineno, node.id))
+    return hits
 
 # 这些函数在长会话中途被调用，只能走 raw oeditor。
 GUARDED = {
@@ -90,6 +204,62 @@ def test_exporter_does_not_enumerate_component_names():
                        'f"u{i}_moat"', 're.search(r"u(\\d+)_"')
            if p in src]
     assert bad == [], f"导出端仍有名字枚举/解析：{bad}"
+
+
+def test_generic_paths_do_not_dispatch_on_device_kind():
+    """导出/渲染通用路径不得比较设备 kind/label 字面量。"""
+    for path in (NETLIST, CONTRIB, BUILD):
+        hits = kind_dispatch_hits(path.read_text(encoding="utf-8"))
+        assert hits == [], f"{path.name} 仍按 kind/label 字面量分派：{hits}"
+
+
+def test_generic_paths_do_not_parse_instance_names():
+    """导出/渲染通用路径不得用 ``u{i}_*``、``u(\\d+)_``、startswith('u') 解析。"""
+    for path in (NETLIST, CONTRIB, BUILD):
+        hits = name_parse_hits(path.read_text(encoding="utf-8"))
+        assert hits == [], f"{path.name} 仍解析实例名：{hits}"
+
+
+def test_identity_lists_left_generic_paths():
+    """KIND_ORDER / REPLICA_KINDS / SEGMENT_KINDS 等旧清单不得出现在通用函数。"""
+    for path in (NETLIST, CONTRIB, BUILD):
+        hits = identity_reference_hits(path.read_text(encoding="utf-8"))
+        assert hits == [], f"{path.name} 仍引用旧身份清单：{hits}"
+
+
+def test_kind_guard_catches_the_historical_writing():
+    """用历史真实写法证明会红：``inst.get("kind") == "cbit"``。"""
+    bad = '''
+def adapter(inst):
+    if inst.get("kind") == "cbit":
+        return True
+    return False
+'''
+    assert kind_dispatch_hits(bad) == [("adapter", 3, "cbit")]
+
+
+def test_name_guard_catches_the_historical_writing():
+    """用真实 bug 证明会红：``f"u{i}_res"`` 与 ``re.search(r"u(\\d+)_res")``。"""
+    bad = '''
+def adapter(i, name):
+    obj = f"u{i}_res"
+    m = re.search(r"u(\\d+)_res", name)
+    return obj, m
+'''
+    hits = name_parse_hits(bad)
+    assert ("adapter", 2) in hits, hits
+
+
+def test_legacy_functions_are_exempt():
+    """``legacy_*`` 是唯一白名单；同写法放进 legacy 函数不报。"""
+    legacy = '''
+def legacy_role(kind):
+    if kind == "purcell_filter":
+        return "bus_host"
+    return None
+'''
+    assert kind_dispatch_hits(legacy) == []
+
 
 
 def test_keep_etch_uses_declared_group():

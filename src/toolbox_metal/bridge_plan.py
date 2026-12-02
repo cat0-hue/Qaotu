@@ -98,7 +98,7 @@ def _arm_runs(ring, w):
 # ---------------------------------------------------------------- 总线
 def _bus_seeds(spans, keepouts, size_slots, hi, edge):
     """按联合禁区重排总线，返回新种子（替换锚点里的总线种子）。"""
-    buses = [s for s in spans if s.get("kind") == "bus"]
+    buses = [s for s in spans if (s.get("primitive") or s.get("kind")) == "bus"]
     if not buses:
         return []
     key = buses[0]["size_key"]
@@ -112,7 +112,7 @@ def _bus_seeds(spans, keepouts, size_slots, hi, edge):
         right = max(float(ko["x0_um"]), float(ko["x1_um"]))
         keep.append((right - hi - a2e, right + a2e))
     for span in spans:
-        if span.get("kind") != "stub":
+        if (span.get("primitive") or span.get("kind")) != "stub":
             continue
         half = float(span["R_um"]) + a2e
         xj = float(span["xj_um"])
@@ -146,7 +146,7 @@ def _arm_seeds(arm_seeds, spans, size_slots, hi, lo, anchor, edge):
     """臂座不动，按区间两端净距从紧端丢座。返回 (seeds, dropped, margins)。"""
     runs_by_unit = {}
     for span in spans:
-        if span.get("kind") != "resonator" or not span.get("ring"):
+        if (span.get("primitive") or span.get("kind")) != "resonator" or not span.get("ring"):
             continue
         runs_by_unit[span.get("unit")] = _arm_runs(
             span["ring"], float(span["trace_width_um"]))
@@ -236,7 +236,7 @@ def apply(anchor_seeds, spans, keepouts, size_slots, axes, edge_um):
     lo = float(ax["lo_um"])
     anchor = float(ax["anchor_um"])
 
-    bus_ids = {s["segment"] for s in spans if s.get("kind") == "bus"}
+    bus_ids = {s["segment"] for s in spans if (s.get("primitive") or s.get("kind")) == "bus"}
     new_bus = _bus_seeds(spans, keepouts, size_slots, hi, edge)
     rest = [s for s in anchor_seeds if s.get("segment") not in bus_ids]
     stub_seeds = [s for s in rest if s.get("unit") is None]

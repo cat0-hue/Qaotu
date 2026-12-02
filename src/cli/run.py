@@ -121,7 +121,8 @@ def cmd_export(args) -> int:
             "pf_only": export_ir.export_pf_only_netlist,
         }
         kwargs = dict(bridge_mode=args.bridge_mode,
-                      use_cache=not getattr(args, "no_cache", False))
+                      use_cache=not getattr(args, "no_cache", False),
+                      contract_v2=getattr(args, "contract_v2", False))
         if getattr(args, "coupling_range", None):
             try:
                 lo_s, hi_s = args.coupling_range.split(":")
@@ -192,6 +193,8 @@ def cmd_export(args) -> int:
             argv += ["--plan-anchor", str(args.plan_anchor)]
     if getattr(args, "plan_from", None):
         argv += ["--plan-from", args.plan_from]
+    if getattr(args, "contract_v2", False):
+        argv += ["--contract-v2"]
     return export_ir.main(argv)
 
 
@@ -298,6 +301,8 @@ def main(argv=None) -> int:
                     help="区间计划的锚点 L_c µm；缺省取 spec.COUPLING_LENGTHS")
     p3.add_argument("--plan-from", default=None,
                     help="复用锚点网表的区间桥计划（bridges.seeds/sizes/plan）")
+    p3.add_argument("--contract-v2", action="store_true",
+                    help="启用声明式合同 v2（写 version:2 与 declarations 块）")
     p3.add_argument("--out", default=None,
                     help="缺省 out/u<units>_netlist.json")
 

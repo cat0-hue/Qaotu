@@ -164,8 +164,26 @@ def exit_code_for(failures) -> int:
 
 # ---------------------------------------------------------------- JSON
 NETLIST_FORMATS = frozenset({"qaotu-netlist", "qsim8-netlist"})
-#: 图元来自导出端 ``sheets`` 的实例 kind；缺 sheets 是合同错误，不回落旧构造分支。
-SEGMENT_INSTANCE_KINDS = frozenset({"purcell_filter", "meander_hanger"})
+#: 旧网表没有 declarations 时的兼容 kind 集合；只在 ``legacy_*`` 里使用。
+LEGACY_SEGMENT_INSTANCE_KINDS = frozenset({"purcell_filter", "meander_hanger"})
+
+#: 渲染合同 R01–R13 的机器可读清单（与 ``exporters/contract_rules.py`` 同 ID）。
+#: 本文件要能单文件拷到建模机，所以不 import Qaotu；测试对照两份清单。
+RENDER_RULES = (
+    {"id": "R01", "check": "format_or_splice", "message": "not a qaotu netlist"},
+    {"id": "R02", "check": "instances_present", "message": "missing instances"},
+    {"id": "R03", "check": "splice_present", "message": "missing splice declaration"},
+    {"id": "R04", "check": "ports_present", "message": "missing ports"},
+    {"id": "R05", "check": "bus_host_role", "message": "missing bus_host instance"},
+    {"id": "R06", "check": "no_fillet_targets", "message": "absolute fillet_targets ..."},
+    {"id": "R07", "check": "units_length", "message": "units.length must be um"},
+    {"id": "R08", "check": "segment_sheets", "message": "<name>: ... 实例缺 sheets"},
+    {"id": "R09", "check": "port_formulas", "message": "port needs a formula, not only a baked quad"},
+    {"id": "R10", "check": "features_shape", "message": "features[..] ..."},
+    {"id": "R11", "check": "bridges_shape", "message": "bridges must be an object"},
+    {"id": "R12", "check": "replica_groups", "message": "replica_groups ..."},
+    {"id": "R13", "check": "chips_or_derived", "message": "missing chips / derived"},
+)
 
 
 def is_netlist(data: dict) -> bool:
@@ -181,8 +199,8 @@ def is_netlist(data: dict) -> bool:
 
 
 
-def _unit_count(data: dict) -> int:
-    """从 ``trace_u{i}_res`` 推断比特数（JSON 里没有直接的 units 字段）。"""
+def legacy_unit_count(data: dict) -> int:
+    """旧绝对坐标 JSON 从 ``trace_u{i}_res`` 推断比特数；网表路径不调用。"""
     idx = []
     for obj in data.get("objects", []):
         m = re.fullmatch(r"trace_u(\d+)_res", str(obj.get("name", "")))
@@ -194,6 +212,11 @@ def _unit_count(data: dict) -> int:
         return int(data.get("meta", {}).get("sweep", {}).get("units", 0)) or 1
     except Exception:                                   # noqa: BLE001
         return 1
+
+
+def _unit_count(data: dict) -> int:
+    """兼容入口；名字解析集中在 ``legacy_unit_count``。"""
+    return legacy_unit_count(data)
 
 
 
@@ -245,49 +268,186 @@ def _ports_contract(data: dict) -> list[str]:
     return bad
 
 
-def check_netlist(data: dict) -> list[str]:
-    """网表离线合同：不依赖绝对 fillet_targets，也不要求烤熟 rings。"""
-    errs = []
+def _declarations_map(data: dict) -> dict:
+    """v2 网的实例声明表；旧网表返回空 dict，走 ``legacy_*`` 兼容分支。"""
+    block = data.get("declarations")
+    if not isinstance(block, dict):
+        return {}
+    inst = block.get("instances")
+    return inst if isinstance(inst, dict) else {}
+
+
+def legacy_role_for_kind(kind: str) -> str | None:
+    """旧网表没有 declarations 时的角色回退。"""
+    if kind == "purcell_filter":
+        return "bus_host"
+    return "unit_member" if kind else None
+
+
+def legacy_contributor(inst: dict) -> str | None:
+    """旧网表没有 contributor 时按 kind/sheets 推断几何形态。"""
+    if (inst.get("sheets") is not None
+            or inst.get("kind") in LEGACY_SEGMENT_INSTANCE_KINDS):
+        return "segments"
+    if inst.get("local_contours"):
+        return "polygon"
+    return None
+
+
+def legacy_segment_kind(inst: dict) -> bool:
+    """构造段实例没有 ``sheets`` 视为合同错误（旧网表兼容）。"""
+    return inst.get("kind") in LEGACY_SEGMENT_INSTANCE_KINDS
+
+
+def legacy_arm_unit(inst: dict) -> int | None:
+    """旧网表从 ``u{i}_res`` 解析单元号；v2 读声明。"""
+    m = re.search(r"u(\d+)_res$", str(inst.get("name") or ""))
+    return int(m.group(1)) if m else None
+
+
+def _declared_role(data: dict, inst: dict) -> str | None:
+    """实例角色：优先 v2 声明，缺省回退旧 ``kind``。"""
+    name = str(inst.get("name") or "")
+    decl = _declarations_map(data).get(name)
+    if isinstance(decl, dict) and decl.get("role"):
+        return str(decl["role"])
+    return legacy_role_for_kind(str(inst.get("kind") or ""))
+
+
+def _declared_contributor(data: dict, inst: dict) -> str | None:
+    """几何形态：v2 声明 ``contributor``；旧网表按兼容集合回退。"""
+    name = str(inst.get("name") or "")
+    decl = _declarations_map(data).get(name)
+    if isinstance(decl, dict) and decl.get("contributor"):
+        return str(decl["contributor"])
+    return legacy_contributor(inst)
+
+
+def _declared_unit(data: dict, inst: dict) -> int | None:
+    """单元号：v2 声明 ``unit``；旧网表从名字解析。"""
+    name = str(inst.get("name") or "")
+    decl = _declarations_map(data).get(name)
+    if isinstance(decl, dict) and decl.get("unit") is not None:
+        return int(decl["unit"])
+    return legacy_arm_unit(inst)
+
+
+def _c_r01_format_or_splice(data: dict) -> list[str]:
     if data.get("format") not in NETLIST_FORMATS and "splice" not in data:
-        errs.append("not a qaotu netlist")
-    if "instances" not in data or not data["instances"]:
-        errs.append("missing instances")
-    if "splice" not in data:
-        errs.append("missing splice declaration")
-    if "bridges" not in data:
-        errs.append("missing bridges")
-    kinds = {i.get("kind") for i in data.get("instances") or []}
-    if "purcell_filter" not in kinds:
-        errs.append("missing purcell_filter instance")
+        return ["not a qaotu netlist"]
+    return []
+
+
+def _c_r02_instances(data: dict) -> list[str]:
+    return [] if data.get("instances") else ["missing instances"]
+
+
+def _c_r03_splice(data: dict) -> list[str]:
+    return [] if "splice" in data else ["missing splice declaration"]
+
+
+def _c_r04_ports(data: dict) -> list[str]:
+    return [] if data.get("ports") else ["missing ports"]
+
+
+def _c_r05_bus_host(data: dict) -> list[str]:
+    for inst in data.get("instances") or []:
+        if _declared_role(data, inst) == "bus_host":
+            return []
+    # 旧网表没有 declarations；保留历史失败信息，测试按它定位。
+    if not _declarations_map(data):
+        return ["missing purcell_filter instance"]
+    return ["missing bus_host instance"]
+
+
+def _c_r06_fillet_targets(data: dict) -> list[str]:
+    bad = []
     if "fillet_targets" in data:
-        errs.append("absolute fillet_targets must not be the contract")
+        bad.append("absolute fillet_targets must not be the contract")
     for name, info in (data.get("chips") or {}).items():
         if isinstance(info, dict) and "fillet_targets" in info:
-            errs.append(f"{name}: absolute fillet_targets")
-    errs.extend(_ports_contract(data))
+            bad.append(f"{name}: absolute fillet_targets")
+    return bad
+
+
+def _c_r07_units(data: dict) -> list[str]:
     units = data.get("units") or {}
-    if units.get("length") not in ("um", "µm"):
-        errs.append("units.length must be um")
+    return [] if units.get("length") in ("um", "µm") else ["units.length must be um"]
+
+
+def _c_r08_sheets(data: dict) -> list[str]:
+    bad: list[str] = []
     for inst in data.get("instances") or []:
-        errs.extend(_segment_sheets_contract(inst))
-    errs.extend(_features_contract(data))
-    errs.extend(_replica_contract(data))
+        bad.extend(_segment_sheets_contract(
+            inst, _declared_contributor(data, inst)))
+    return bad
+
+
+def _c_r09_port_formulas(data: dict) -> list[str]:
+    return [e for e in _ports_contract(data) if e != "missing ports"]
+
+
+def _c_r10_features(data: dict) -> list[str]:
+    return _features_contract(data)
+
+
+def _c_r11_bridges(data: dict) -> list[str]:
+    if "bridges" not in data:
+        return ["missing bridges"]
+    bridges = data.get("bridges")
+    if bridges is not None and not isinstance(bridges, dict):
+        return ["bridges must be an object with seeds/runs"]
+    return []
+
+
+def _c_r12_replica(data: dict) -> list[str]:
+    return _replica_contract(data)
+
+
+def _c_r13_chips(data: dict) -> list[str]:
+    return [] if (data.get("chips") or data.get("derived")) else ["missing chips / derived"]
+
+
+#: R01–R13 的实现；键必须与 ``RENDER_RULES`` 的 id 一致。
+RENDER_CHECKS = {
+    "R01": _c_r01_format_or_splice,
+    "R02": _c_r02_instances,
+    "R03": _c_r03_splice,
+    "R04": _c_r04_ports,
+    "R05": _c_r05_bus_host,
+    "R06": _c_r06_fillet_targets,
+    "R07": _c_r07_units,
+    "R08": _c_r08_sheets,
+    "R09": _c_r09_port_formulas,
+    "R10": _c_r10_features,
+    "R11": _c_r11_bridges,
+    "R12": _c_r12_replica,
+    "R13": _c_r13_chips,
+}
+
+
+def check_netlist(data: dict) -> list[str]:
+    """网表离线合同：按机器清单 R01–R13 跑，不依赖绝对 fillet_targets。"""
+    errs = []
+    if not isinstance(data, dict):
+        return ["not a qaotu netlist"]
+    for rule in RENDER_RULES:
+        errs.extend(RENDER_CHECKS[rule["id"]](data))
     return errs
 
 
 def _current_arm_runs(netlist: dict) -> dict:
     """当前设计各单元的运行段：(unit, run_k) -> (x_lo, x_hi)。
 
-    只用网表里的实例坐标，不 import Qaotu。实例名约定 ``u{i}_res``。
+    v2 从声明读 ``unit``；旧网表回退名字解析。不 import Qaotu。
     """
     runs = {}
     for inst in netlist.get("instances") or []:
-        if not isinstance(inst, dict) or inst.get("kind") != "meander_hanger":
+        if not isinstance(inst, dict):
             continue
-        m = re.search(r"u(\d+)_res$", str(inst.get("name") or ""))
-        if not m:
+        unit = _declared_unit(netlist, inst)
+        if unit is None:
             continue
-        unit = int(m.group(1))
         ox = float(inst.get("pos_x_um") or 0.0)
         for seg in inst.get("segments") or []:
             if not isinstance(seg, dict) or seg.get("role") != "arm":
@@ -320,7 +480,7 @@ def check_plan(netlist: dict) -> list[str]:
 
     cur_vals = [float(inst["coupling_length_um"])
                 for inst in netlist.get("instances") or []
-                if isinstance(inst, dict) and inst.get("kind") == "meander_hanger"
+                if isinstance(inst, dict)
                 and inst.get("coupling_length_um") is not None]
     if not cur_vals:
         return ["网表实例缺 coupling_length_um，无法核对 L_c"]
@@ -621,6 +781,12 @@ def collapse_pseudo_edges(rings, threshold_um, keep_min_edge_um):
     return out
 
 
+def legacy_primary_merge_group(merge: list):
+    """旧网表没有 ``primary`` 标记时按组名/成员找主金属组。"""
+    return next((g for g in merge if "stub" in str(g).lower()
+                 or g.get("name") == "pf_metal"), None)
+
+
 def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) -> dict:
     """构造式渲染的 dry-run 计划，不启动 AEDT，不依赖绝对 fillet_targets。"""
     if not is_netlist(data):
@@ -633,8 +799,9 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
                or splice.get("already_radiused")
                or ["already_radiused"])
     merge = splice.get("merge_groups") or []
-    pf_group = next((g for g in merge if "stub" in str(g).lower()
-                     or g.get("name") == "pf_metal"), None)
+    pf_group = next((g for g in merge if g.get("primary")), None)
+    if pf_group is None:
+        pf_group = legacy_primary_merge_group(merge)
     unite_order = (
         (pf_group or {}).get("members")
         or (pf_group or {}).get("order")
@@ -2544,8 +2711,8 @@ def check_closed_segments(segs, tol=1e-6):
     return True
 
 
-def _segment_sheets_contract(inst: dict) -> list[str]:
-    """实例图元配方 ``sheets`` 的基本形态；构造段实例不得缺省。
+def _segment_sheets_contract(inst: dict, contributor: str | None = None) -> list[str]:
+    """实例图元配方 ``sheets`` 的基本形态；段式实例不得缺省。
 
     与 exporters/netlist._segment_sheets_contract 同一套规则：name 唯一、
     subtract 是布尔、segments 首尾相接闭合。坏块拒绝进模型。
@@ -2553,7 +2720,8 @@ def _segment_sheets_contract(inst: dict) -> list[str]:
     name = inst.get("name") or "?"
     sheets = inst.get("sheets")
     if sheets is None:
-        if inst.get("kind") in SEGMENT_INSTANCE_KINDS:
+        if contributor == "segments" or (
+                contributor is None and legacy_segment_kind(inst)):
             return [f"{name}: {inst.get('kind')} 实例缺 sheets（渲染端不再按 kind 构造）"]
         return []
     if not isinstance(sheets, list) or not sheets:
@@ -2756,7 +2924,6 @@ def construct_sheets(netlist: dict):
     hyg = netlist.get("hygiene") or {}
     sheets = []
     for inst in netlist.get("instances") or []:
-        kind = inst.get("kind")
         name = inst["name"]
         frame = _inst_frame(inst)
         base = dict(inst=name, chip=inst.get("chip"), z_um=float(inst.get("z_um", 0.0)),
@@ -2769,9 +2936,6 @@ def construct_sheets(netlist: dict):
                                    subtract=bool(sh["subtract"]),
                                    segments=sh["segments"]))
             continue
-        if kind in SEGMENT_INSTANCE_KINDS:
-            raise ValueError(
-                f"instance {name}: kind={kind} 缺 sheets（渲染端不再按 kind 构造）")
         if inst.get("local_contours"):
             for row in inst["local_contours"]:
                 local_rings = row.get("local_rings") or []
@@ -2783,7 +2947,7 @@ def construct_sheets(netlist: dict):
                                        subtract=bool(row.get("subtract")),
                                        rings=_attach_ring_arcs(rings, lr)))
         else:
-            raise ValueError(f"instance {name}: kind={kind} 无构造器，也没有 local_contours")
+            raise ValueError(f"instance {name}: 缺 sheets 与 local_contours，无法构造")
     for sh in sheets:
         if sh.get("segments"):
             check_closed_segments(sh["segments"])
@@ -2877,11 +3041,11 @@ def sheet_global_rings(sheet: dict, sagitta_um: float = NETLIST_ARC_SAGITTA_UM):
 # ---------------- 特征类倒角目标（由参数算，不读烤熟坐标） ----------------
 
 def _purcell_filter(netlist: dict) -> dict:
-    """唯一的 PF 实例；缺失是网表合同错误，不抛 StopIteration。"""
+    """唯一的 bus_host 实例；缺失是网表合同错误，不抛 StopIteration。"""
     for i in netlist.get("instances") or []:
-        if i.get("kind") == "purcell_filter":
+        if _declared_role(netlist, i) == "bus_host":
             return i
-    raise ValueError("netlist contract: 缺 purcell_filter 实例")
+    raise ValueError("netlist contract: 缺 bus_host（purcell_filter）实例")
 
 
 def feature_fillet_targets(netlist: dict):
@@ -2971,34 +3135,51 @@ def netlist_bridge_items(netlist: dict):
     return items
 
 
+def legacy_merge_group_pairs(name: str, g: dict):
+    """旧网表没有 ``joins`` 时的成对 unite 顺序。"""
+    order = list(g.get("order") or g.get("members") or [])
+    grounds = [m for m in order if str(m).startswith("ground_")]
+    rest = [m for m in order if m not in grounds]
+    if len(grounds) != 1:
+        raise ValueError(f"merge group {g.get('name')}: 须恰有一个地成员")
+    gnd = grounds[0]
+    pairs = []
+    if "bus" in rest:
+        for m in rest:
+            if m != "bus":
+                pairs.append((name, "bus", m))
+        pairs.append((name, gnd, "bus"))
+    else:
+        for m in rest:
+            pairs.append((name, gnd, m))
+    return pairs
+
+
 def _merge_group_pairs(netlist: dict):
     """splice.merge_groups → [(group_key, blank, tool), ...]（成员名）。
 
-    这是成对 unite 顺序的唯一来源：``unite_steps`` 与 ``unite_batches`` 都从
-    它派生，保证批量视图展平后与逐对序列完全一致。
-    pf_metal：stub_i 先并进 bus，bus 再并进地；res_short_ground：每根 trace 并进地。
-    unite_with=None 的组（Q 层、Cbit 岛）不出步骤。
+    v2 组带显式 ``joins``，由组件/装配声明，渲染端只按它 unite；旧网表
+    没有 ``joins`` 时走 ``legacy_merge_group_pairs``。``unite_with=None``
+    的组（Q 层、Cbit 岛）不出步骤。
     """
     pairs = []
     for idx, g in enumerate((netlist.get("splice") or {}).get("merge_groups") or []):
         if not g.get("pairwise_unite"):
             continue
-        order = list(g.get("order") or g.get("members") or [])
-        grounds = [m for m in order if str(m).startswith("ground_")]
-        rest = [m for m in order if m not in grounds]
-        if len(grounds) != 1:
-            raise ValueError(f"merge group {g.get('name')}: 须恰有一个地成员")
-        gnd = grounds[0]
         # 组键带序号：组名缺失或重名时也不会让两个组的批跨组融合。
         name = f"{idx}:{g.get('name') or ''}"
-        if "bus" in rest:
-            for m in rest:
-                if m != "bus":
-                    pairs.append((name, "bus", m))
-            pairs.append((name, gnd, "bus"))
-        else:
-            for m in rest:
-                pairs.append((name, gnd, m))
+        joins = g.get("joins")
+        if isinstance(joins, list) and joins:
+            for join in joins:
+                if not isinstance(join, dict):
+                    raise ValueError(f"merge group {g.get('name')}: joins 项不是对象")
+                blank = str(join.get("blank") or "")
+                tools = join.get("tools")
+                if not blank or not isinstance(tools, list):
+                    raise ValueError(f"merge group {g.get('name')}: joins 缺 blank/tools")
+                pairs.extend((name, blank, str(tool)) for tool in tools)
+            continue
+        pairs.extend(legacy_merge_group_pairs(name, g))
     return pairs
 
 

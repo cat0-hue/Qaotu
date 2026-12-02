@@ -40,10 +40,44 @@ _USE_SPEC = object()
 def _declare(comp, kind: str, unit: int | None) -> None:
     """把组件在网表里的角色声明到 ``metadata``。
 
-    导出端只读这份声明，不按 ``u{i}_*`` 名字枚举。换组件类或改名后，
-    挂上同一份声明就能继续导出。
+    内置五类预填完整声明（schema=1）；默认导出仍走 v1，不序列化声明。
+    新器件在装配层写 ``schema: 2``，导出/渲染只读声明，不按 kind 或
+    组件名分支。
     """
-    comp.metadata["qaotu"] = {"kind": kind, "unit": unit}
+    from ..exporters.declarations import builtin_declaration
+    comp.metadata["qaotu"] = builtin_declaration(kind, unit)
+
+
+def _declare_design(design, *, schema: int = 1) -> None:
+    """设计级拓扑声明：特征顺序、倒角类、芯片裁切。
+
+    内置设计的倒角类与旧导出逐项一致；默认网表不序列化本块，v2 才在
+    ``declarations`` 里体现。新器件可覆盖或追加。
+    """
+    r = spec.POST_SPLICE_FILLET_UM
+
+    def _cls(name, order, per, count, after="unite_ground", method=None):
+        item = {"class": name, "radius_um": r, "after": after,
+                "per": per, "count_per": count, "order": order}
+        if method:
+            item["method"] = method
+        return item
+
+    design.metadata["qaotu"] = {
+        "schema": schema,
+        "feature_order": ["resonator", "cbit", "purcell_filter"],
+        "fillet": [
+            _cls("res_shorted_end_ground", 0, "unit", 2),
+            _cls("cbit_gap_CD", 1, "unit", 2),
+            _cls("tip_23deg", 2, "unit", 1),
+            _cls("stub_tip_ground", 3, "stub", 2),
+            _cls("stub_tip_metal", 4, "stub", 2),
+            _cls("stub_base_gap_CD", 5, "stub", 2),
+            _cls("pf_metal_AB", 6, "stub", 2,
+                 method="aedt_feature_edge"),
+        ],
+        "chips": {"q_trim_inset_um": 200.0},
+    }
 
 
 def _declare_ports(comp, design, pins) -> None:
@@ -183,6 +217,7 @@ def build_array(n_units: int | None = None,
         raise ValueError("n_units 至少为 1")
 
     design = DesignFlipChip({}, overwrite_enabled=True)
+    _declare_design(design)
     # Metal 默认 size_z 是 ±280 µm；这里改成与既有 HFSS 一致的 500 µm。
     design.chips[BASE_CHIP]["size"]["size_z"] = f"-{SUBSTRATE_THICKNESS}"
     design.chips[FLIP_CHIP]["size"]["size_z"] = SUBSTRATE_THICKNESS
@@ -472,6 +507,26 @@ def build_array(n_units: int | None = None,
     pf = PurcellFilter(design, "pf", options=_pfkw)
     _declare(pf, "purcell_filter", None)
     _declare_ports(pf, design, spec.PORT_PINS)
+    # 连接也在装配层声明：导出端只汇总，不再按 kind 合成。
+    for i in range(n_units):
+        _res = design.components[f"u{i}_res"]
+        _cbit_name = f"u{i}_cbit"
+        _cbit = (design.components[_cbit_name]
+                 if _cbit_name in design.components else None)
+        _conns = []
+        if _cbit is not None:
+            _conns.append({
+                "from": f"{_res.name}.end",
+                "to": f"{_cbit.name}.feed",
+                "rule": "centerline_align",
+            })
+        _conns.append({
+            "from": f"{_res.name}.coupling",
+            "to": f"{pf.name}.bus",
+            "rule": "coupled_not_united",
+            "gap_from": "bus",
+        })
+        _res.metadata["qaotu"]["connections"] = _conns
     print(f"[pf] L_bus={_lbus_final * 1e3:.1f} µm；"
           f"基准 u{_anchor_unit} 第一转弯 → 最近支节 "
           f"{_gap_anchor * 1e3:.1f} µm（{_anchor_source}）")
@@ -602,6 +657,7 @@ def build_pf_only(pf_opts: dict | None = None) -> DesignFlipChip:
     同样把 L_ext 放大到能盖住下排支节，保证下排两根不会被落在总线外。
     """
     design = DesignFlipChip({}, overwrite_enabled=True)
+    _declare_design(design)
     design.chips[BASE_CHIP]["size"]["size_z"] = f"-{SUBSTRATE_THICKNESS}"
     design.chips.pop(FLIP_CHIP, None)
 

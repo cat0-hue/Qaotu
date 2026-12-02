@@ -1,5 +1,65 @@
 # 变更说明
 
+## 2026-12-02 合同 v2 P4：渲染端按 role/sheets/joins
+
+- `build_hfss.check_netlist` R05 已按 `role=bus_host`；`_purcell_filter`、
+  `_current_arm_runs`、`_segment_sheets_contract` 读 v2 声明，旧网表走
+  `legacy_*` 兼容函数（角色、contributor、单元号、单位数）。
+- `construct_sheets` 只认 `sheets` / `local_contours`，不再按 kind 构造；
+  `_merge_group_pairs` 优先读 `splice.merge_groups[].joins`，`render_plan`
+  优先读 `primary` 组，旧网表保留原回退。
+- 扩展 `test_source_guards.py`：禁止通用路径比较设备 kind/label 字面量、
+  解析 `u{i}_*`/`u(\\d+)_res`、引用 `KIND_ORDER`/`SEGMENT_KINDS` 等旧清单；
+  `legacy_*` 精确白名单，并用历史写法自证守卫会红。
+- `test_declaration_contract` 新增 poly 新 label、段式新器件两个正例，
+  只靠声明通过导出/渲染合同。
+- 默认网表与四份交付逐字节不变；`VARIABLES.md` 的 `build_hfss.py`
+  脚本哈希同步。
+
+## 2026-12-02 合同 v2 P3：导出端按声明分派
+
+- `_declared_components` 只看 `role=bus_host` 与 `unit/slot`，不再要求
+  `kind`、不再按 kind 判重或枚举 PF。
+- `_contribution` 按 `contributor` 与 `sheets_recipe` 分派；新增
+  `segment_contribution`，声明式段器件自带 `segments + sheets`。
+  `column` 多边形组件的 Cbit 附加参数改由声明的 `extra_recipe` 触发。
+- `KIND_ORDER` / `REPLICA_KINDS` / `SEGMENT_KINDS` / `BUILTIN_FIT_KINDS`
+  删除；顺序读 `order`，复制组读 `replica`，段式实例读 `contributor`，
+  弧拟合读 `fit`。旧签名函数保留为兼容包装。
+- 连接从声明的 `connections` 汇总（旧网表按 slot 回退）；合并组、
+  倒角类、特征点顺序由设计/组件声明生成。v2 的 `merge_groups` 写显式
+  `joins` 与 `primary`，v1 不写。
+- 桥跨度字段改用 `primitive`；`bridge_plan` 同时接受旧 `kind`。
+- 默认 u10 / sample / swapped / pf_only 网表逐字节不变（u10 `3456f924…`、
+  571 座）。
+
+## 2026-12-02 合同 v2 P2：设备声明 schema 与 check_declarations
+
+- 新增 `exporters/declarations.py`：`schema/label/role/plane/contributor/
+  slot/order/fit/etch/extra/ports/features/keepouts/bridge_spans/
+  bridge_sizes/connections/merge/fillet/replica/chip_plan`；内置五类在
+  装配层预填（`schema: 1`，默认导出仍走 v1），新器件写 `schema: 2`。
+- `export_netlist(..., contract_v2=False)`：显式开关或任一组件
+  `schema >= 2` 时启用声明路径，写 `version: 2` 与顶层 `declarations`；
+  默认网表不写新字段。`--contract-v2` 已接入 `export_ir.main`、
+  `cli/run.py export` 和四个样片导出 hook。
+- `check_declarations` 按实例名报字段错误：必填项、枚举、重复 slot、
+  单 bus_host 锚点、连接目标、设计级 merge joins / fillet class 悬空。
+- 新增 `tests/test_declaration_contract.py`（12 例）并加入
+  `run_all.QUICK`（22 个）。默认 u10 哈希 `3456f924…` 不变。
+
+## 2026-12-02 合同 v2 P1：机器可读规则清单
+
+- 新增 `exporters/contract_rules.py`：导出规则 E01–E20、渲染规则 R01–R13，
+  每条带 `id/scope/check/message/default_bytes_impact`；`render_markdown()`
+  供文档生成，测试从清单读 ID，不再写死 16/19/20。
+- `exporters/netlist.check_netlist_contract` 改为按清单逐条调用
+  `EXPORT_CHECKS`；`out/build_hfss.check_netlist` 单文件维护同 ID 的
+  `RENDER_RULES` / `RENDER_CHECKS`，测试对照两份清单。
+- 新增 `tests/test_contract_registry.py` 并加入 `run_all.QUICK`（21 个）。
+- 默认网表逐字节不变：u10 `3456f924…`、571 座。`VARIABLES.md` 的
+  `build_hfss.py` 脚本哈希随本次修改同步。
+
 ## 2026-12-02 区间桥计划 v2（plan bundle）
 
 - 新增 `export_ir.merge_plan_bundle` / `load_plan_netlist` 与
