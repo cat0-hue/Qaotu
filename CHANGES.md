@@ -1,5 +1,21 @@
 # 变更说明
 
+## 2026-12-02 合同 v2 P4：渲染端按 role/sheets/joins
+
+- `build_hfss.check_netlist` R05 已按 `role=bus_host`；`_purcell_filter`、
+  `_current_arm_runs`、`_segment_sheets_contract` 读 v2 声明，旧网表走
+  `legacy_*` 兼容函数（角色、contributor、单元号、单位数）。
+- `construct_sheets` 只认 `sheets` / `local_contours`，不再按 kind 构造；
+  `_merge_group_pairs` 优先读 `splice.merge_groups[].joins`，`render_plan`
+  优先读 `primary` 组，旧网表保留原回退。
+- 扩展 `test_source_guards.py`：禁止通用路径比较设备 kind/label 字面量、
+  解析 `u{i}_*`/`u(\\d+)_res`、引用 `KIND_ORDER`/`SEGMENT_KINDS` 等旧清单；
+  `legacy_*` 精确白名单，并用历史写法自证守卫会红。
+- `test_declaration_contract` 新增 poly 新 label、段式新器件两个正例，
+  只靠声明通过导出/渲染合同。
+- 默认网表与四份交付逐字节不变；`VARIABLES.md` 的 `build_hfss.py`
+  脚本哈希同步。
+
 ## 2026-12-02 合同 v2 P3：导出端按声明分派
 
 - `_declared_components` 只看 `role=bus_host` 与 `unit/slot`，不再要求

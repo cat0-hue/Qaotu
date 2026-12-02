@@ -17,11 +17,43 @@ from __future__ import annotations
 
 from functools import lru_cache
 
+from qiskit_metal import Dict, draw
+from qiskit_metal.qlibrary.core import QComponent
+
 from Qaotu.src.designs.assemble import build_sample
 from Qaotu.src.exporters import declarations as D
 from Qaotu.src.exporters import export_ir
 from Qaotu.src.exporters import netlist as NL
-from Qaotu.src.tests.arch_hooks import run_as_script
+from Qaotu.src.tests.arch_hooks import load_build_hfss, run_as_script
+
+BH = load_build_hfss()
+
+
+class ProbeTrace(QComponent):
+    """测试用段式器件：只给 segments + sheets，不参与任何 kind 分支。"""
+
+    default_options = Dict(chip="C_chip", pos_x="1.2mm", pos_y="0.6mm",
+                           orientation="0")
+    component_metadata = Dict(short_name="probe_trace")
+    TOOLTIP = "declaration-only segment probe"
+
+    def make(self):
+        # 占位几何只用于芯片包围盒；网表几何来自 qaotu_segments/sheets。
+        geom = draw.Point(0.0, 0.0).buffer(0.001)
+        self.add_qgeometry("poly", {"probe_dummy": geom},
+                           chip=self.options.chip)
+
+    def qaotu_segments(self):
+        return [
+            {"type": "line", "p0": [0.0, 0.0], "p1": [20.0, 0.0]},
+            {"type": "line", "p0": [20.0, 0.0], "p1": [20.0, 10.0]},
+            {"type": "line", "p0": [20.0, 10.0], "p1": [0.0, 10.0]},
+            {"type": "line", "p0": [0.0, 10.0], "p1": [0.0, 0.0]},
+        ]
+
+    def qaotu_sheets(self, segments):
+        return [{"name": "probe_trace", "member": "probe_trace",
+                 "subtract": False, "segments": segments}]
 
 
 @lru_cache(maxsize=1)
@@ -174,6 +206,56 @@ def test_dangling_fillet_class_is_rejected():
                                 instance_names=set(decls),
                                 design_meta=design_meta)
     assert any("ghost_class" in e and "悬空" in e for e in errs), errs
+
+
+def test_new_polygon_device_uses_only_declaration():
+    """新 label + 新名字的 polygon 器件：导出/渲染都只读声明。"""
+    from Qaotu.src.qlibrary.qubit_moat import QubitMoat
+
+    design = build_sample()
+    probe = QubitMoat(design, "probe_poly", options=dict(
+        radius="20um", chip="Q_chip", pos_x="1.4mm", pos_y="0.8mm",
+        orientation="0"))
+    probe.metadata["qaotu"] = {
+        "schema": 2, "label": "probe_poly", "role": "loose",
+        "plane": "Q", "contributor": "polygon", "slot": "probe_poly",
+        "order": 9, "fit": "free", "etch": {"scope": "chip"},
+    }
+    data = export_ir.export_netlist(design, bridges=False, contract_v2=True)
+    inst = {i["name"]: i for i in data["instances"]}
+    assert inst["probe_poly"]["kind"] == "probe_poly"
+    assert inst["probe_poly"]["local_contours"]
+    assert data["declarations"]["instances"]["probe_poly"]["role"] == "loose"
+    assert NL.check_netlist_contract(data) == []
+    assert BH.check_netlist(data) == []
+    summary = BH.render_netlist(data)
+    assert summary["live"] is False
+    assert summary["failures"] == []
+
+
+def test_new_segments_device_uses_only_declaration():
+    """段式新器件：组件给 segments + sheets，导出/渲染不按 kind 构造。"""
+    design = build_sample()
+    probe = ProbeTrace(design, "probe_trace")
+    probe.metadata["qaotu"] = {
+        "schema": 2, "label": "probe_trace", "role": "loose",
+        "plane": "C", "contributor": "segments",
+        "sheets_recipe": "declared", "slot": "probe_trace",
+        "order": 9, "fit": "shared", "etch": {"scope": "chip"},
+    }
+    data = export_ir.export_netlist(design, bridges=False, contract_v2=True)
+    inst = {i["name"]: i for i in data["instances"]}
+    assert inst["probe_trace"]["kind"] == "probe_trace"
+    assert inst["probe_trace"]["sheets"][0]["name"] == "probe_trace"
+    assert data["declarations"]["instances"]["probe_trace"][
+        "contributor"] == "segments"
+    assert NL.check_netlist_contract(data) == []
+    assert BH.check_netlist(data) == []
+    sheets = BH.construct_sheets(data)
+    assert any(s["name"] == "probe_trace" for s in sheets)
+    summary = BH.render_netlist(data)
+    assert summary["live"] is False
+    assert summary["failures"] == []
 
 
 if __name__ == "__main__":
