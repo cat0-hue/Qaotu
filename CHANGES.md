@@ -5,9 +5,9 @@
 - `_native_set_variable` 改为空设计先 `NewProps`、已有变量再 `ChangedProps`。
   先 `ChangedProps` 试探会在 Message Manager 留下
   `Property 'arm_0' does not exist` 的红错。
-- `_merge_kept_etches` 对已经用组名命名的对象不再改名。改名到自己会触发
-  AEDT 的 `Name etch_C_chip is already used, use name etch_C_chip_2`，
-  实际对象变成 `_2`，`etch_keep` 仍指向旧名，网格步骤会漏掉它。
+- `_merge_kept_etches` 优先用已存在的组名对象（如 `etch_C_chip`）当 unite
+  的 blank，结果直接保留组名；不再把别的对象改名到已占用的组名。否则 AEDT
+  会把它变成 `etch_C_chip_2`，`etch_keep` 仍指向旧名，网格步骤漏对象。
 - 测试 fake 断言变量第一次写就是 `NewProps`，且没有 `ChangedProps` 试探。
 
 ## 2026-12-02 原生扫参：弧点表达式补单位

@@ -4992,10 +4992,15 @@ def _merge_kept_etches(hfss, chip, items, failures) -> list:
         groups.setdefault(group or f"etch_{chip}", []).append(name)
     out = []
     for key, members in sorted(groups.items()):
-        obj = members[0]
-        if len(members) > 1:
+        # 组名对象已经在 members 里时，用它当 unite 的 blank，结果直接保留
+        # 组名；否则 unite 后再改名。不要拿别的对象改名到已存在的组名，
+        # AEDT 会把它变成 etch_..._2，etch_keep 就指向不存在的旧名。
+        ordered = ([key] + [m for m in members if m != key]
+                   if key in members else list(members))
+        obj = ordered[0]
+        if len(ordered) > 1:
             try:
-                ok = hfss.modeler.unite(list(members))
+                ok = hfss.modeler.unite(ordered)
             except Exception as exc:                        # noqa: BLE001
                 ok = False
                 failures.append(f"unite etches {key}: {type(exc).__name__}: {exc}")

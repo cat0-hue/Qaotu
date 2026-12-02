@@ -369,6 +369,38 @@ def test_arc_point_expressions_carry_units_and_are_not_collinear():
         assert cross > 1.0, f"弧三点共线: {a} {b} {c}"
 
 
+def test_merge_kept_etches_uses_group_name_as_blank():
+    bh = load_build_hfss()
+    calls = []
+
+    class _Obj:
+        def __init__(self, name):
+            self.name = name
+
+    class _Modeler:
+        def __init__(self):
+            self.objs = {"gap_bus_pf": _Obj("gap_bus_pf"),
+                         "etch_C_chip": _Obj("etch_C_chip")}
+
+        def unite(self, names):
+            calls.append(list(names))
+            return True
+
+        def __getitem__(self, name):
+            return self.objs[name]
+
+    class _Hfss:
+        modeler = _Modeler()
+
+    failures = []
+    out = bh._merge_kept_etches(
+        _Hfss(), "C_chip",
+        [("gap_bus_pf", "etch_C_chip"), ("etch_C_chip", "etch_C_chip")],
+        failures)
+    assert calls and calls[0][0] == "etch_C_chip", calls
+    assert out == ["etch_C_chip"] and not failures, (out, failures)
+
+
 def test_fake_build_unites_and_registers():
     netlist, _, _ = _fixture()
     bh = load_build_hfss()
