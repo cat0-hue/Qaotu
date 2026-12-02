@@ -105,6 +105,8 @@ python check_model.py
 | `Part Attributes: Name etch_C_chip is already used, use name etch_C_chip_2` | `_merge_kept_etches` 对已经用组名命名的对象又改名到自己。`obj == key` 时跳过改名；否则 AEDT 自动加 `_2`，`etch_keep` 指向不存在的旧名，网格步骤漏对象 |
 | `position_list argument must contain at least 2 points for segment of type line` | `create_polyline` 的 `segment_type` 是逐段计数：Line 消耗 2 点，Arc 消耗 3 点（起点/中点/终点），总点数 = 1 + Σ；`close_surface=True` 自动收口。`inner=0` 的扇区是 4 点（圆心 + 弧三点）两段 `["Line","Arc"]`，不要再列一段没有点的 Line |
 | native 的圆弧在 AEDT 里画成尖折线（菱形/六边形） | `_native_arc_points` 的环形扇区首段不能是 Arc。从 a1 径向线的半径中点 M 起笔：`[M, I(a1), I(am), I(a0), O(a0), O(am), O(a1)]` + `["Line","Arc","Line","Arc"]`，收口由 `close_surface` 补 O(a1)→M；两段 Arc 必须保留，不能靠收口把弧变成弦。点数 = 1 + Line×1 + Arc×2 = 7 |
+| Q 合并负片仍是 polyline/弧，没走 `CreateCircle` | 只有 `merged_etch_plan` 标记了 `circle` 的面才走圆。条件是单一外环、无孔、`circle_ring_fit` 通过（Kasa 拟合后顶点径向偏差 ≤ `CIRCLE_FIT_TOL_UM`=0.05 µm、每条弦矢高 ≤0.05 µm、面积与 πr² 差 ≤2πr·0.05 µm²），且弧段的圆心/半径/端点/中点也落在同一圆上。任一条不满足就按设计回退，不要放宽阈值来“凑”圆 |
+| `[circle] ... CreateCircle 失败/返回非名字，回退弧/折线` | raw `CreateCircle` 在 gRPC 下失败或返回空值。对象名、z、subtract 不变，几何退到导出端弧段再退到折线；看 `[circle]` 行确认原因，不要改用 pyaedt `create_circle` 绕过 |
 | AEDT 报 `Arc points are collinear` 或 `CreatePolyline` 失败 | 弧点表达式里有纯数字乘积（如 `0.707 * 20`）没有 `um`，AEDT 按无量纲处理，三点被当成共线。半径是数值时先把乘积折成一个常数项，`to_aedt` 才会补 `um`；变量半径才保留乘积 |
 | native u0_res 最后才建，排在静态单元和 replica 之后 | local 配方必须随 `instances` 顺序就地建（实例 CS 里先画静态 sheets、再画该 owner 的 native 配方）；只有 global 桥配方留到 bridges 步。`render_netlist` 的实例循环不能只遍历 `by_inst`，native-only 实例也要在位置上出现 |
 | Eigenmode port has no excitation | expected: `--ports` assigns 50 Ω lumped RLC |

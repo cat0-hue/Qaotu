@@ -38,6 +38,26 @@
   `NATIVE_AFFINE_TOL_UM=1e-6`；交付物用 ±10 µm / 3 样本，实测 10 个单元
   全部通过仿射与 footprint 校验。
 
+## 2026-12-02 Q 合并负片整圆：raw CreateCircle，非整圆回退弧/折线
+
+- `out/build_hfss.py` 的 `merged_etch_plan` 现在识别整圆：面必须只有一个
+  外环、无孔；Kasa 最小二乘拟合后所有顶点径向偏差、每条弦的矢高都
+  ≤ 0.05 µm，面积与 πr² 的差 ≤ 2πr·0.05 µm²，且导出端的 arc_segments
+  全部落在同一圆上。满足才写 `circle` 标记；椭圆、圆角方、粗多边形、
+  带孔或弧偏离的面保持原路径。
+- 渲染端 `add_sheet` 优先用 raw `modeler.oeditor.CreateCircle`
+  （`NAME:CircleParameters`，XCenter/YCenter/ZCenter/Radius/WhichAxis="Z"）
+  建面；对象名、z、subtract 与 `etch_group` 语义不变。CreateCircle 抛错
+  或返回非名字时打印原因，回退现有弧拟合/折线。
+- `render_plan().merged_etch` 新增 `circles` / `circle_sheets`，dry-run
+  能直接看到圆面参数；`render_netlist` 摘要新增 `n_circle_sheets`。
+- u10 的 10 个 `etch_Q_chip_uN` 面识别为半径 176 µm 的整圆，拟合最大径向
+  偏差约 1.3e-6 µm、矢高 8.3e-4 µm、面积相对偏差 6.3e-6；AEDT 圆面点数
+  40 → 0。C 片 10 个合并非圆面不变。
+- 测试：`tests/test_merged_etch.py` 新增整圆/椭圆/圆角方/带孔/弧偏离的
+  识别与回退、raw CreateCircle 参数、失败回退、render_plan 圆面可见性，
+  以及关闭识别前后 sheet 名单/环/z/subtract/etch_group 完全一致。
+- 默认导出不变，三份交付网表哈希与 571 座不变。
 
 ## 2026-12-02 原生扫参：变量先建、keep-etch 不自改名
 
