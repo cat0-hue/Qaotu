@@ -100,7 +100,7 @@ def _run_build(netlist_path, *flags):
         [sys.executable, str(OUT / "build_hfss.py"), "--netlist",
          str(netlist_path), *flags],
         cwd=str(HERE), env=env, capture_output=True, text=True,
-        errors="replace")
+        encoding="utf-8", errors="replace")
 
 
 def test_native_build_requires_native_sweep():
