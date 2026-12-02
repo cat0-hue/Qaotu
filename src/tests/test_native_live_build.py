@@ -1,0 +1,257 @@
+# -*- coding: utf-8 -*-
+"""native build 实时接线的离线门禁。
+
+覆盖：
+
+* 默认 ``construct_sheets`` / ``render_plan`` / ``netlist_bridge_items`` 不变；
+* ``--native-build`` 计划：被配方覆盖的 trace/cut sheets 与臂桥种子不再出现，
+  并插入 ``native_build`` 步（在 subtract 之前）；
+* ``--native-build`` 用在没有 ``native_sweep`` 的网表上报错；
+* ``--dry-run --native-build`` 输出原生图元/变量/桥份数；
+* raw ChangeProperty 写变量（常数带 ``um``）；
+* 假 AEDT：配方图元 unite 成 member 名、cut 进 subtract 工具、桥按配方
+  DuplicateAlongLine；unite 失败立即中止。
+
+用法（Qaotu 工作树根目录）::
+
+    PYTHONPATH='..;.' python src/tests/test_native_live_build.py
+"""
+from __future__ import annotations
+
+import copy
+import fnmatch
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from Qaotu.src.exporters import export_ir
+from Qaotu.src.tests import test_native_sweep as NT
+from Qaotu.src.tests.arch_hooks import load_build_hfss, run_as_script
+
+HERE = Path(__file__).resolve().parents[2]
+OUT = HERE / "src" / "out"
+
+_FIXTURE = None
+
+
+def _fixture():
+    global _FIXTURE
+    if _FIXTURE is None:
+        _FIXTURE = NT._fixture()
+    return _FIXTURE
+
+
+# ---------------------------------------------------------------- 默认不变
+def test_default_paths_ignore_native_recipes():
+    netlist, built, _ = _fixture()
+    bh = load_build_hfss()
+    block = built["native_sweep"]
+    covered_sheets = bh.native_covered_sheet_names(netlist)
+    covered_bridges = bh.native_covered_bridge_segments(netlist)
+    assert covered_sheets == {"trace_u0_res", "cut_u0_res"}
+    assert covered_bridges == {r["segment"] for r in block["recipes"]
+                               if r.get("duplicate")}
+
+    all_sheets = bh.construct_sheets(netlist)
+    names = {s["name"] for s in all_sheets}
+    assert covered_sheets <= names
+    assert len(bh.construct_sheets(netlist, skip_names=covered_sheets)) == \
+        len(all_sheets) - len(covered_sheets)
+
+    all_items = bh.netlist_bridge_items(netlist)
+    skipped = bh.netlist_bridge_items(netlist, skip_segments=covered_bridges)
+    native_plates = bh.native_bridge_plate_count(netlist)
+    assert len(skipped) == len(all_items) - native_plates
+    assert native_plates == 17
+
+    # 默认 render_plan 不带 native_build 步、也不多出计划键。
+    plan = bh.render_plan(netlist)
+    assert "native_build" not in plan
+    assert [s["op"] for s in plan["steps"]] == [
+        "construct_segments", "hygiene", "subtract_etches", "unite",
+        "fillet", "ports", "bridges"]
+    assert plan["bridges"]["seeds"] == len(netlist["bridges"]["seeds"])
+
+
+def test_native_plan_skips_covered_sheets_and_seeds():
+    netlist, _, _ = _fixture()
+    bh = load_build_hfss()
+    plan = bh.render_plan(netlist, cfg={"native_build": True,
+                                        "with_bridges": True})
+    step = plan["native_build"]
+    assert step["op"] == "native_build"
+    assert step["recipes"] == 6
+    assert step["primitives"] == 44
+    assert step["bridge_plates"] == 17
+    assert step["variables"] == {"arm_0": "845.937um"}
+    ops = [s["op"] for s in plan["steps"]]
+    assert ops.index("native_build") < ops.index("subtract_etches")
+    # 4 个臂桥种子被配方覆盖，只剩静态总线/支节种子。
+    assert plan["bridges"]["seeds"] == 6
+
+
+# ---------------------------------------------------------------- CLI
+def _run_build(netlist_path, *flags):
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    return subprocess.run(
+        [sys.executable, str(OUT / "build_hfss.py"), "--netlist",
+         str(netlist_path), *flags],
+        cwd=str(HERE), env=env, capture_output=True, text=True,
+        encoding="utf-8", errors="replace")
+
+
+def test_native_build_requires_native_sweep():
+    netlist, _, _ = _fixture()
+    static = copy.deepcopy(netlist)
+    static.pop("native_sweep")
+    with tempfile.TemporaryDirectory(prefix="qaotu-native-live-") as td:
+        path = Path(td) / "static.json"
+        export_ir._write_json(static, path)
+        r = _run_build(path, "--dry-run", "--native-build")
+        assert r.returncode == 2, r.stdout + r.stderr
+        assert "需要网表带 native_sweep" in r.stdout
+
+
+def test_dry_run_native_build_summary():
+    netlist, _, _ = _fixture()
+    with tempfile.TemporaryDirectory(prefix="qaotu-native-live-") as td:
+        path = Path(td) / "native.json"
+        export_ir._write_json(netlist, path)
+        r = _run_build(path, "--dry-run", "--native-build", "--bridges")
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "[native] 变量 arm_0=845.937um" in r.stdout
+        assert "[native] 桥配方份数 17" in r.stdout
+        assert "原生配方 6 个 / 图元 44 / 桥板 17" in r.stdout
+        assert "13 张构造片" in r.stdout
+        assert "桥 141 座" in r.stdout
+
+
+# ---------------------------------------------------------------- fake AEDT
+class _FakeOeditor:
+    def __init__(self, modeler):
+        self.modeler = modeler
+        self.changes = []
+
+    def ChangeProperty(self, arg):
+        self.changes.append(arg)
+
+    def GetMatchedObjectName(self, pattern):
+        return [n for n in self.modeler.objects if fnmatch.fnmatch(n, pattern)]
+
+
+class _FakeModeler:
+    def __init__(self):
+        self.objects: set[str] = set()
+        self.coordinate_systems: set[str] = {"Global"}
+        self.wcs = "Global"
+        self.unite_ok = True
+        self.oeditor = _FakeOeditor(self)
+
+    def register(self, name):
+        self.objects.add(name)
+        return name
+
+    def set_working_coordinate_system(self, name):
+        if name not in self.coordinate_systems:
+            raise KeyError(name)
+        self.wcs = name
+
+    def create_coordinate_system(self, origin=None, reference_cs=None,
+                                 name=None, mode=None, x_pointing=None,
+                                 y_pointing=None):
+        self.coordinate_systems.add(name)
+        return name
+
+    def create_polyline(self, pts, **kwargs):
+        name = kwargs.get("name")
+        self.register(name)
+        self.last_polyline = (pts, kwargs)
+        return name
+
+    def unite(self, names):
+        if not self.unite_ok:
+            return False
+        for n in names[1:]:
+            self.objects.discard(n)
+        return True
+
+    def duplicate_along_line(self, names, vector, clones=2,
+                             duplicate_assignment=False):
+        for name in names:
+            for k in range(1, int(clones)):
+                self.register(f"{name}_{k}")
+        return True
+
+
+class _FakeHfss:
+    def __init__(self):
+        self.modeler = _FakeModeler()
+
+
+def _fake_build(bh, netlist, unite_ok=True):
+    hfss = _FakeHfss()
+    hfss.modeler.unite_ok = unite_ok
+    metals: dict = {}
+    etches: dict = {}
+    name_of: dict = {}
+    failures: list = []
+    old_rect, old_box = bh._raw_create_rectangle, bh._raw_create_box
+
+    def rect(modeler, origin, sizes, name, material=None):
+        modeler.register(name)
+        return name
+
+    def box(modeler, origin, sizes, name, material):
+        modeler.register(name)
+        return name
+
+    bh._raw_create_rectangle, bh._raw_create_box = rect, box
+    try:
+        out = bh.build_native_recipes(
+            hfss, netlist, metals=metals, etches=etches,
+            name_of=name_of, failures=failures, with_bridges=True)
+    finally:
+        bh._raw_create_rectangle, bh._raw_create_box = old_rect, old_box
+    return hfss, out, metals, etches, name_of, failures
+
+
+def test_fake_build_unites_and_registers():
+    netlist, _, _ = _fixture()
+    bh = load_build_hfss()
+    hfss, out, metals, etches, name_of, failures = _fake_build(bh, netlist)
+    assert "trace_u0_res" in hfss.modeler.objects
+    assert "cut_u0_res" in hfss.modeler.objects
+    assert "trace_u0_res__trace_u0_res_r1" not in hfss.modeler.objects
+    assert name_of["u0_res"] == "trace_u0_res"
+    assert "trace_u0_res" in metals["C_chip"]
+    assert any(name == "cut_u0_res" for name, _ in etches["C_chip"])
+    assert out["bridge_plates"] == 17
+    # 4 个配方 × (plate + 2 posts) 的复制件都在。
+    assert "AB_res_run0_u0_plate_3" in hfss.modeler.objects
+    assert "AB_res_run3_u0_post0_5" in hfss.modeler.objects
+    # 变量用 raw ChangeProperty 写入且带 um。
+    calls = hfss.modeler.oeditor.changes
+    assert calls
+    assert any("arm_0" in str(c) and "845.936913um" in str(c) for c in calls)
+    # 图元顶点表达式也带 um。
+    pts, kwargs = hfss.modeler.last_polyline
+    assert kwargs.get("segment_type")
+    assert any("um" in str(v) for p in pts for v in p)
+
+
+def test_fake_build_fails_fast_on_unite():
+    netlist, _, _ = _fixture()
+    bh = load_build_hfss()
+    try:
+        _fake_build(bh, netlist, unite_ok=False)
+    except bh.NativeError as exc:
+        assert "unite 失败" in str(exc)
+    else:
+        raise AssertionError("unite 失败必须中止，不能回退预计算 sheets")
+
+
+if __name__ == "__main__":
+    run_as_script(globals())
