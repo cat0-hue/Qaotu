@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """并行跑 Qaotu 离线套件。
 
-套件本身就是独立进程，彼此只读网表/源码，可以并行。默认跑全部 26 个；
+套件本身就是独立进程，彼此只读网表/源码，可以并行。默认跑全部 27 个；
 ``--quick`` 只跑合同、计划、回归、合并负片、守卫、复制组、只建 PF、
-布桥缓存、GUI 面板、变更说明和测试注册这 20 个。
+布桥缓存、GUI 面板、变更说明和测试注册这 21 个。
 
 用法（仓库任意目录）::
 
@@ -29,6 +29,7 @@ REPO = HERE.parents[3]              # .../qiskit-metal-main
 
 QUICK = [
     "test_netlist_contract",
+    "test_contract_registry",
     "test_export_no_modeling",
     "test_bridge_cache",
     "test_render_plan",

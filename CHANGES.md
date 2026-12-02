@@ -1,5 +1,17 @@
 # 变更说明
 
+## 2026-12-02 合同 v2 P1：机器可读规则清单
+
+- 新增 `exporters/contract_rules.py`：导出规则 E01–E20、渲染规则 R01–R13，
+  每条带 `id/scope/check/message/default_bytes_impact`；`render_markdown()`
+  供文档生成，测试从清单读 ID，不再写死 16/19/20。
+- `exporters/netlist.check_netlist_contract` 改为按清单逐条调用
+  `EXPORT_CHECKS`；`out/build_hfss.check_netlist` 单文件维护同 ID 的
+  `RENDER_RULES` / `RENDER_CHECKS`，测试对照两份清单。
+- 新增 `tests/test_contract_registry.py` 并加入 `run_all.QUICK`（21 个）。
+- 默认网表逐字节不变：u10 `3456f924…`、571 座。`VARIABLES.md` 的
+  `build_hfss.py` 脚本哈希随本次修改同步。
+
 ## 2026-12-02 区间桥计划 v2（plan bundle）
 
 - 新增 `export_ir.merge_plan_bundle` / `load_plan_netlist` 与

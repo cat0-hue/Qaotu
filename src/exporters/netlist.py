@@ -23,6 +23,7 @@ from .. import spec
 from ..toolbox_metal import bridge_cache as BC
 from ..toolbox_metal import bridges as BR
 from ..toolbox_metal import cpw
+from . import contract_rules as CR
 from .contribution import (
     SEGMENT_KINDS,
     instance_features,
@@ -1734,67 +1735,176 @@ def export_netlist(design=None, *, bridges: bool = True,
     return data
 
 
-def check_netlist_contract(data: dict) -> list[str]:
-    """第 2.1 节最小合同。空列表 = 通过。"""
-    bad: list[str] = []
-    if not isinstance(data, dict):
-        return ["网表不是对象"]
+def _c01_netlist_is_object(data: dict) -> list[str]:
+    return [] if isinstance(data, dict) else ["网表不是对象"]
+
+
+def _c02_format(data: dict) -> list[str]:
     if data.get("format") not in FORMATS:
-        bad.append(f"缺 format={FORMAT}（旧值 qsim8-netlist 兼容）")
-    if "splice" not in data:
-        bad.append("拼接声明必须与段写在同一份文件")
+        return [f"缺 format={FORMAT}（旧值 qsim8-netlist 兼容）"]
+    return []
+
+
+def _c03_splice_present(data: dict) -> list[str]:
+    return [] if "splice" in data else ["拼接声明必须与段写在同一份文件"]
+
+
+def _c04_instances_present(data: dict) -> list[str]:
     if "instances" not in data or not data["instances"]:
-        bad.append("缺段与实例")
+        return ["缺段与实例"]
+    return []
+
+
+def _c05_connections_present(data: dict) -> list[str]:
     if "connections" not in data:
-        bad.append("缺连接")
-    elif not data["connections"] and any(
-            i.get("kind") == "meander_hanger"
-            for i in data.get("instances") or []):
-        bad.append("缺连接")
-    if "bridges" not in data:
-        bad.append("缺种子桥")
+        return ["缺连接"]
+    if data["connections"]:
+        return []
+    # 有单元成员却没有一条连接：旧路径按 meander_hanger，v2 按声明。
+    for inst in data.get("instances") or []:
+        if inst.get("kind") == "meander_hanger":
+            return ["缺连接"]
+    for decl in (data.get("declarations") or {}).get("instances", {}).values():
+        if isinstance(decl, dict) and decl.get("connections"):
+            return ["缺连接"]
+    return []
+
+
+def _c06_bridges_present(data: dict) -> list[str]:
+    return [] if "bridges" in data else ["缺种子桥"]
+
+
+def _c07_units_length(data: dict) -> list[str]:
     units = data.get("units") or {}
     if units.get("length") not in ("um", "µm"):
-        bad.append("单位未标注为 um")
+        return ["单位未标注为 um"]
+    return []
+
+
+def _c08_no_top_fillet_targets(data: dict) -> list[str]:
     if "fillet_targets" in data:
-        bad.append("不得把绝对 fillet_targets 当作合同")
+        return ["不得把绝对 fillet_targets 当作合同"]
+    return []
+
+
+def _c09_no_chip_fillet_targets(data: dict) -> list[str]:
+    bad = []
     chips = data.get("chips") or {}
     for name, info in chips.items() if isinstance(chips, dict) else []:
         if isinstance(info, dict) and "fillet_targets" in info:
             bad.append(f"{name} 含绝对 fillet_targets")
+    return bad
+
+
+def _c10_no_modeling_steps(data: dict) -> list[str]:
     if "aedt_commands" in data or "modeling_steps" in data:
-        bad.append("网表含建模步骤列表")
+        return ["网表含建模步骤列表"]
+    return []
+
+
+def _c11_stub_and_bus_visible(data: dict) -> list[str]:
     inst = data.get("instances") or []
-    segs = []
+    segs = list(data.get("segments") or [])
     for i in inst:
         segs.extend(i.get("segments") or [])
+    roles = {str(s.get("role")) for s in segs if isinstance(s, dict)}
+    if {"bus", "stub"} <= roles:
+        return []
+    # 旧网表可能没有 role：保留历史 id 子串扫描作为兼容分支。
     ids = [s.get("id") or s.get("name") for s in segs]
     ids += [i.get("name") or i.get("id") for i in inst]
     has_stub = any("stub" in str(x) for x in ids)
     has_bus = any(str(x) in ("bus", "feed_L", "feed_M", "feed_R")
                   or str(x).startswith("feed_") for x in ids)
-    if not (has_stub and has_bus):
-        bad.append("不能只交付已并好的 bus_pf")
+    return [] if (has_stub and has_bus) else ["不能只交付已并好的 bus_pf"]
+
+
+def _c12_fillet_classes_declared(data: dict) -> list[str]:
     splice = data.get("splice") or {}
     classes = (splice.get("fillet_feature_classes")
                or (splice.get("fillet") or {}).get("classes"))
-    if not classes:
-        bad.append("缺倒角特征类")
+    return [] if classes else ["缺倒角特征类"]
+
+
+def _c13_bridges_shape(data: dict) -> list[str]:
     bridges = data.get("bridges")
     if not isinstance(bridges, dict) or not (
             bridges.get("seeds") is not None or bridges.get("runs") is not None):
         if data.get("bridges") is not None:
             # 允许种子为空（-- 无桥），但结构必须是字典
             if not isinstance(bridges, dict):
-                bad.append("桥必须以种子+座数结构表达")
-    if not (data.get("chips") or data.get("derived")):
-        bad.append("缺芯片与派生参数")
-    for i in inst:
-        bad.extend(_segment_sheets_contract(i))
-    bad.extend(_ports_contract(data))
-    bad.extend(_features_contract(data))
-    bad.extend(_merged_etch_contract(data))
-    bad.extend(_replica_contract(data))
+                return ["桥必须以种子+座数结构表达"]
+    return []
+
+
+def _c14_chips_or_derived(data: dict) -> list[str]:
+    return [] if (data.get("chips") or data.get("derived")) else ["缺芯片与派生参数"]
+
+
+def _c15_segment_sheets(data: dict) -> list[str]:
+    bad: list[str] = []
+    for inst in data.get("instances") or []:
+        bad.extend(_segment_sheets_contract(inst))
+    return bad
+
+
+def _c16_ports(data: dict) -> list[str]:
+    return _ports_contract(data)
+
+
+def _c17_feature_classes(data: dict) -> list[str]:
+    return _feature_class_contract(data)
+
+
+def _c18_feature_xy(data: dict) -> list[str]:
+    return _feature_xy_contract(data)
+
+
+def _c19_merged_etches(data: dict) -> list[str]:
+    return _merged_etch_contract(data)
+
+
+def _c20_replica_groups(data: dict) -> list[str]:
+    return _replica_contract(data)
+
+
+#: E01–E20 的实现；键必须与 ``contract_rules.EXPORT_RULES`` 的 ``id`` 一致。
+EXPORT_CHECKS = {
+    "E01": _c01_netlist_is_object,
+    "E02": _c02_format,
+    "E03": _c03_splice_present,
+    "E04": _c04_instances_present,
+    "E05": _c05_connections_present,
+    "E06": _c06_bridges_present,
+    "E07": _c07_units_length,
+    "E08": _c08_no_top_fillet_targets,
+    "E09": _c09_no_chip_fillet_targets,
+    "E10": _c10_no_modeling_steps,
+    "E11": _c11_stub_and_bus_visible,
+    "E12": _c12_fillet_classes_declared,
+    "E13": _c13_bridges_shape,
+    "E14": _c14_chips_or_derived,
+    "E15": _c15_segment_sheets,
+    "E16": _c16_ports,
+    "E17": _c17_feature_classes,
+    "E18": _c18_feature_xy,
+    "E19": _c19_merged_etches,
+    "E20": _c20_replica_groups,
+}
+
+
+def check_netlist_contract(data: dict) -> list[str]:
+    """按机器清单跑导出合同；空列表 = 通过。
+
+    规则 ID、失败摘要见 ``contract_rules.EXPORT_RULES``。检查实现集中在
+    本模块，顺序与清单一致；新增规则必须两边同时登记，测试会对照。
+    """
+    if not isinstance(data, dict):
+        # E01 之后的所有规则都假设 dict；提前返回避免属性错误掩盖真因。
+        return _c01_netlist_is_object(data)
+    bad: list[str] = []
+    for rule in CR.EXPORT_RULES:
+        bad.extend(EXPORT_CHECKS[rule.id](data))
     return bad
 
 
@@ -1883,16 +1993,19 @@ def _finite2(xy) -> bool:
         return False
 
 
-def _features_contract(data: dict) -> list[str]:
-    """顶层 ``features``：class 须已声明、xy 两个有限数、chip 非空；缺省视为空。"""
-    feats = data.get("features")
+def _declared_fillet_classes(data: dict) -> set:
     splice = data.get("splice") or {}
-    classes = {c.get("class") for c in
-               ((splice.get("fillet") or {}).get("classes")
-                or splice.get("fillet_feature_classes") or [])
-               if isinstance(c, dict)}
+    return {c.get("class") for c in
+            ((splice.get("fillet") or {}).get("classes")
+             or splice.get("fillet_feature_classes") or [])
+            if isinstance(c, dict)}
+
+
+def _feature_class_contract(data: dict) -> list[str]:
+    """E17：声明了倒角特征类就必须有目标，且每个 class 已声明。"""
+    classes = _declared_fillet_classes(data)
+    feats = data.get("features")
     if classes and not feats:
-        # 声明了倒角特征类却没有目标 = 渲染端会静默少倒角；按合同错误拒绝。
         return [f"缺少 features（已声明 {len(classes)} 个倒角特征类）"]
     if feats is None:
         return []
@@ -1908,6 +2021,18 @@ def _features_contract(data: dict) -> list[str]:
             bad.append(f"features[{k}] 缺 class")
         elif cls not in classes:
             bad.append(f"features[{k}]: class {cls!r} 不在 splice.fillet.classes")
+    return bad
+
+
+def _feature_xy_contract(data: dict) -> list[str]:
+    """E18：特征点坐标是两个有限数，chip 非空。"""
+    feats = data.get("features")
+    if not isinstance(feats, list):
+        return []
+    bad: list[str] = []
+    for k, f in enumerate(feats):
+        if not isinstance(f, dict):
+            continue
         if not _finite2(f.get("xy")):
             bad.append(f"features[{k}]: xy 须是两个有限数值")
         if not f.get("chip"):

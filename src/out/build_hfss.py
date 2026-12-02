@@ -167,6 +167,24 @@ NETLIST_FORMATS = frozenset({"qaotu-netlist", "qsim8-netlist"})
 #: 图元来自导出端 ``sheets`` 的实例 kind；缺 sheets 是合同错误，不回落旧构造分支。
 SEGMENT_INSTANCE_KINDS = frozenset({"purcell_filter", "meander_hanger"})
 
+#: 渲染合同 R01–R13 的机器可读清单（与 ``exporters/contract_rules.py`` 同 ID）。
+#: 本文件要能单文件拷到建模机，所以不 import Qaotu；测试对照两份清单。
+RENDER_RULES = (
+    {"id": "R01", "check": "format_or_splice", "message": "not a qaotu netlist"},
+    {"id": "R02", "check": "instances_present", "message": "missing instances"},
+    {"id": "R03", "check": "splice_present", "message": "missing splice declaration"},
+    {"id": "R04", "check": "ports_present", "message": "missing ports"},
+    {"id": "R05", "check": "bus_host_role", "message": "missing bus_host instance"},
+    {"id": "R06", "check": "no_fillet_targets", "message": "absolute fillet_targets ..."},
+    {"id": "R07", "check": "units_length", "message": "units.length must be um"},
+    {"id": "R08", "check": "segment_sheets", "message": "<name>: ... 实例缺 sheets"},
+    {"id": "R09", "check": "port_formulas", "message": "port needs a formula, not only a baked quad"},
+    {"id": "R10", "check": "features_shape", "message": "features[..] ..."},
+    {"id": "R11", "check": "bridges_shape", "message": "bridges must be an object"},
+    {"id": "R12", "check": "replica_groups", "message": "replica_groups ..."},
+    {"id": "R13", "check": "chips_or_derived", "message": "missing chips / derived"},
+)
+
 
 def is_netlist(data: dict) -> bool:
     """干净网表（步骤 1 新路径），与现行绝对坐标 JSON 区分。"""
@@ -245,33 +263,142 @@ def _ports_contract(data: dict) -> list[str]:
     return bad
 
 
-def check_netlist(data: dict) -> list[str]:
-    """网表离线合同：不依赖绝对 fillet_targets，也不要求烤熟 rings。"""
-    errs = []
+def _declarations_map(data: dict) -> dict:
+    """v2 网的实例声明表；旧网表返回空 dict，走 ``legacy_*`` 兼容分支。"""
+    block = data.get("declarations")
+    if not isinstance(block, dict):
+        return {}
+    inst = block.get("instances")
+    return inst if isinstance(inst, dict) else {}
+
+
+def _declared_role(data: dict, inst: dict) -> str | None:
+    """实例角色：优先 v2 声明，缺省回退旧 ``kind``。"""
+    name = str(inst.get("name") or "")
+    decl = _declarations_map(data).get(name)
+    if isinstance(decl, dict) and decl.get("role"):
+        return str(decl["role"])
+    kind = str(inst.get("kind") or "")
+    if kind == "purcell_filter":
+        return "bus_host"
+    if kind:
+        return "unit_member"
+    return None
+
+
+def _declared_contributor(data: dict, inst: dict) -> str | None:
+    """几何形态：v2 声明 ``contributor``；旧网表按 kind 兼容。"""
+    name = str(inst.get("name") or "")
+    decl = _declarations_map(data).get(name)
+    if isinstance(decl, dict) and decl.get("contributor"):
+        return str(decl["contributor"])
+    if inst.get("sheets") is not None or inst.get("kind") in SEGMENT_INSTANCE_KINDS:
+        return "segments"
+    if inst.get("local_contours"):
+        return "polygon"
+    return None
+
+
+def _c_r01_format_or_splice(data: dict) -> list[str]:
     if data.get("format") not in NETLIST_FORMATS and "splice" not in data:
-        errs.append("not a qaotu netlist")
-    if "instances" not in data or not data["instances"]:
-        errs.append("missing instances")
-    if "splice" not in data:
-        errs.append("missing splice declaration")
-    if "bridges" not in data:
-        errs.append("missing bridges")
-    kinds = {i.get("kind") for i in data.get("instances") or []}
-    if "purcell_filter" not in kinds:
-        errs.append("missing purcell_filter instance")
+        return ["not a qaotu netlist"]
+    return []
+
+
+def _c_r02_instances(data: dict) -> list[str]:
+    return [] if data.get("instances") else ["missing instances"]
+
+
+def _c_r03_splice(data: dict) -> list[str]:
+    return [] if "splice" in data else ["missing splice declaration"]
+
+
+def _c_r04_ports(data: dict) -> list[str]:
+    return [] if data.get("ports") else ["missing ports"]
+
+
+def _c_r05_bus_host(data: dict) -> list[str]:
+    for inst in data.get("instances") or []:
+        if _declared_role(data, inst) == "bus_host":
+            return []
+    # 旧网表没有 declarations；保留历史失败信息，测试按它定位。
+    if not _declarations_map(data):
+        return ["missing purcell_filter instance"]
+    return ["missing bus_host instance"]
+
+
+def _c_r06_fillet_targets(data: dict) -> list[str]:
+    bad = []
     if "fillet_targets" in data:
-        errs.append("absolute fillet_targets must not be the contract")
+        bad.append("absolute fillet_targets must not be the contract")
     for name, info in (data.get("chips") or {}).items():
         if isinstance(info, dict) and "fillet_targets" in info:
-            errs.append(f"{name}: absolute fillet_targets")
-    errs.extend(_ports_contract(data))
+            bad.append(f"{name}: absolute fillet_targets")
+    return bad
+
+
+def _c_r07_units(data: dict) -> list[str]:
     units = data.get("units") or {}
-    if units.get("length") not in ("um", "µm"):
-        errs.append("units.length must be um")
+    return [] if units.get("length") in ("um", "µm") else ["units.length must be um"]
+
+
+def _c_r08_sheets(data: dict) -> list[str]:
+    bad: list[str] = []
     for inst in data.get("instances") or []:
-        errs.extend(_segment_sheets_contract(inst))
-    errs.extend(_features_contract(data))
-    errs.extend(_replica_contract(data))
+        bad.extend(_segment_sheets_contract(inst))
+    return bad
+
+
+def _c_r09_port_formulas(data: dict) -> list[str]:
+    return [e for e in _ports_contract(data) if e != "missing ports"]
+
+
+def _c_r10_features(data: dict) -> list[str]:
+    return _features_contract(data)
+
+
+def _c_r11_bridges(data: dict) -> list[str]:
+    if "bridges" not in data:
+        return ["missing bridges"]
+    bridges = data.get("bridges")
+    if bridges is not None and not isinstance(bridges, dict):
+        return ["bridges must be an object with seeds/runs"]
+    return []
+
+
+def _c_r12_replica(data: dict) -> list[str]:
+    return _replica_contract(data)
+
+
+def _c_r13_chips(data: dict) -> list[str]:
+    return [] if (data.get("chips") or data.get("derived")) else ["missing chips / derived"]
+
+
+#: R01–R13 的实现；键必须与 ``RENDER_RULES`` 的 id 一致。
+RENDER_CHECKS = {
+    "R01": _c_r01_format_or_splice,
+    "R02": _c_r02_instances,
+    "R03": _c_r03_splice,
+    "R04": _c_r04_ports,
+    "R05": _c_r05_bus_host,
+    "R06": _c_r06_fillet_targets,
+    "R07": _c_r07_units,
+    "R08": _c_r08_sheets,
+    "R09": _c_r09_port_formulas,
+    "R10": _c_r10_features,
+    "R11": _c_r11_bridges,
+    "R12": _c_r12_replica,
+    "R13": _c_r13_chips,
+}
+
+
+def check_netlist(data: dict) -> list[str]:
+    """网表离线合同：按机器清单 R01–R13 跑，不依赖绝对 fillet_targets。"""
+    errs = []
+    if not isinstance(data, dict):
+        return ["not a qaotu netlist"]
+    for rule in RENDER_RULES:
+        errs.extend(RENDER_CHECKS[rule["id"]](data))
     return errs
 
 
