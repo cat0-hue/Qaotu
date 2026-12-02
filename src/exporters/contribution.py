@@ -31,8 +31,9 @@ class Part:
     rings: list[dict] = field(default_factory=list)
 
 
-#: 从构造段而非多边形轮廓序列化的 kind。
-SEGMENT_KINDS = frozenset({"purcell_filter", "meander_hanger"})
+#: 段式实例的图元配方注册表；新器件只能引用已注册配方或自带 sheets。
+SEGMENT_RECIPES = frozenset({"cpw.purcell_filter", "cpw.meander_hanger",
+                             "declared"})
 
 
 def _truthy(v) -> bool:
@@ -69,6 +70,8 @@ class InstanceContribution:
     bridge_spans: list[dict] = field(default_factory=list)
     #: 桥尺寸槽：``size_key -> (w_um, gap_um)``，解析器据此算 ``BR.size_of``。
     bridge_sizes: dict = field(default_factory=dict)
+    #: 新段式器件自带的图元配方；内置 PF/谐振器仍由 ``segment_sheets`` 生成。
+    declared_sheets: list = field(default_factory=list)
 
 
 def etch_group_for(chip: str, layer: str, unit) -> str:
@@ -78,17 +81,18 @@ def etch_group_for(chip: str, layer: str, unit) -> str:
     return f"etch_{chip}"
 
 
-def polygon_contribution(design, comp, name: str, kind: str,
-                         already_radiused, unit=None) -> InstanceContribution:
-    """执行旧 ``_polygon_instance`` 的几何工作，返回贡献记录。"""
+def polygon_contribution_from_decl(design, comp, name: str, decl: dict,
+                                   unit=None, already_radiused=None
+                                   ) -> InstanceContribution:
+    """执行多边形组件的几何工作，返回贡献记录（不认 kind）。"""
     from . import netlist as nl
 
     ox = nl._um(design, comp.options.pos_x)
     oy = nl._um(design, comp.options.pos_y)
     ang = nl._orient_deg(comp)
     chip = str(comp.options.chip)
-    policy = nl.fit_policy_for(
-        kind, (getattr(comp, "metadata", None) or {}).get("qaotu"))
+    kind = str(decl.get("label") or name)
+    policy = nl.fit_policy_for_decl(decl)
     parts = []
     for _, row in comp.qgeometry_table("poly").iterrows():
         is_metal = not bool(row["subtract"])
@@ -119,8 +123,11 @@ def polygon_contribution(design, comp, name: str, kind: str,
             local_rings.append(lr)
         parts.append(Part(row=str(row["name"]), subtract=bool(row["subtract"]),
                           rings=local_rings))
-    layer = ("Q" if "Q" in chip or "Flip" in chip
-             or kind in ("flip_unit", "qubit_moat") else "C")
+    layer = decl.get("plane") or ("Q" if "Q" in chip or "Flip" in chip else "C")
+    extra_recipe = decl.get("extra_recipe")
+    if already_radiused is None:
+        already_radiused = ["cbit_neck_AB"] if extra_recipe == "cbit" else False
+    etch = decl.get("etch") or {}
     contrib = InstanceContribution(
         name=name,
         kind=kind,
@@ -132,19 +139,32 @@ def polygon_contribution(design, comp, name: str, kind: str,
         orientation_deg=ang,
         already_radiused=already_radiused,
         parts=parts,
-        etch_group=etch_group_for(chip, layer, unit),
+        etch_group=etch.get("group") or etch_group_for(chip, layer, unit),
     )
-    if kind == "cbit":
+    if extra_recipe == "cbit":
         contrib.extra["object_name"] = name
         contrib.extra["neck_fillet_um"] = nl._opt_um(design, comp, "neck_fillet")
         # 渲染端算 Cbit 脖子–圆盘缝 C/D 角（特征类 cbit_gap_CD）用的参数
         for key in ("r_pad", "feed_width", "gap"):
             contrib.extra[f"{key}_um"] = nl._opt_um(design, comp, key)
+    for key, value in (decl.get("extra") or {}).items():
+        contrib.extra.setdefault(key, value)
     return contrib
 
 
-def pf_contribution(design, comp, name: str) -> InstanceContribution:
-    """把旧 ``_pf_instance`` 的计算搬进贡献记录（参数与段原样）。"""
+def polygon_contribution(design, comp, name: str, kind: str,
+                         already_radiused, unit=None) -> InstanceContribution:
+    """旧签名兼容：``kind`` 只用来构造一份等价声明。"""
+    from .declarations import legacy_decl
+    decl = legacy_decl(kind, unit, name)
+    return polygon_contribution_from_decl(
+        design, comp, name, decl, unit=unit,
+        already_radiused=already_radiused)
+
+
+def pf_contribution_from_decl(design, comp, name: str, decl: dict
+                              ) -> InstanceContribution:
+    """把总线 + 支节的构造段写进贡献记录（配方 ``cpw.purcell_filter``）。"""
     from . import netlist as nl
 
     pf = comp
@@ -198,20 +218,22 @@ def pf_contribution(design, comp, name: str) -> InstanceContribution:
     spans = []
     for seg in segments:
         if seg["role"] == "bus":
-            spans.append({"kind": "bus", "segment": seg["id"],
+            spans.append({"primitive": "bus", "segment": seg["id"],
                           "x0_um": seg["x0_um"], "x1_um": seg["x1_um"],
                           "size_key": key_bus})
         elif seg["role"] == "stub":
-            spans.append({"kind": "stub", "segment": seg["id"],
+            spans.append({"primitive": "stub", "segment": seg["id"],
                           "xj_um": seg["xj_um"], "side": seg["side"],
                           "sy": seg["sy"], "length_um": seg["length_um"],
                           "d_um": seg["d_um"], "R_um": seg["R_um"],
                           "size_key": key_stub})
+    _layer = decl.get("plane") or "C"
+    _etch = decl.get("etch") or {}
     return InstanceContribution(
         name=name,
-        kind="purcell_filter",
+        kind=str(decl.get("label") or name),
         chip=str(pf.options.chip),
-        layer="C",
+        layer=_layer,
         z_um=nl._chip_z_um(design, str(pf.options.chip)),
         pos_x_um=nl._opt_um(design, pf, "pos_x", 0.0) or 0.0,
         pos_y_um=nl._opt_um(design, pf, "pos_y", 0.0) or 0.0,
@@ -233,10 +255,18 @@ def pf_contribution(design, comp, name: str) -> InstanceContribution:
             "stub_offset_um": off,
             "L1_um": L1, "L2_um": L2, "L3_um": L3, "L4_um": L4,
         },
-        etch_group=etch_group_for(str(pf.options.chip), "C", None),
+        etch_group=(_etch.get("group")
+                    or etch_group_for(str(pf.options.chip), _layer, None)),
         bridge_spans=spans,
         bridge_sizes={key_bus: (w, gb), key_stub: (ws, gs)},
     )
+
+
+def pf_contribution(design, comp, name: str) -> InstanceContribution:
+    """旧签名兼容：构造一份总线宿主声明。"""
+    from .declarations import legacy_decl
+    decl = legacy_decl("purcell_filter", None, name)
+    return pf_contribution_from_decl(design, comp, name, decl)
 
 
 def _trace_ring_um(comp):
@@ -251,9 +281,9 @@ def _trace_ring_um(comp):
     return None
 
 
-def resonator_contribution(design, comp, name: str,
-                           unit=None) -> InstanceContribution:
-    """把旧 ``_resonator_instance`` 的计算搬进贡献记录（参数与段原样）。"""
+def resonator_contribution_from_decl(design, comp, name: str, decl: dict,
+                                     unit=None) -> InstanceContribution:
+    """把蛇形谐振腔的构造段写进贡献记录（配方 ``cpw.meander_hanger``）。"""
     from . import netlist as nl
 
     res = comp
@@ -333,7 +363,7 @@ def resonator_contribution(design, comp, name: str,
         "x_range_expanded": [kx0 - margin, kx1 + margin],
     }
     span = {
-        "kind": "resonator",
+        "primitive": "resonator",
         "unit": unit,
         "ring": _trace_ring_um(res),
         "trace_width_um": w,
@@ -341,11 +371,13 @@ def resonator_contribution(design, comp, name: str,
         "end_clear_um": float(spec.BRIDGE_END_CLEAR_RES_UM),
         "keepout": keepout,
     }
-    return InstanceContribution(
+    _layer = decl.get("plane") or "C"
+    _etch = decl.get("etch") or {}
+    contrib = InstanceContribution(
         name=name,
-        kind="meander_hanger",
+        kind=str(decl.get("label") or name),
         chip=str(res.options.chip),
-        layer="C",
+        layer=_layer,
         z_um=nl._chip_z_um(design, str(res.options.chip)),
         pos_x_um=ox,
         pos_y_um=oy,
@@ -372,10 +404,70 @@ def resonator_contribution(design, comp, name: str,
             "pin_overlap_um": nl._opt_um(design, res, "pin_overlap", 0.0) or 0.0,
             "mirror": _truthy(res.options.get("mirror", False)),
         },
-        etch_group=etch_group_for(str(res.options.chip), "C", None),
+        etch_group=(_etch.get("group")
+                    or etch_group_for(str(res.options.chip), _layer, None)),
         keepouts=[keepout],
         bridge_spans=[span],
         bridge_sizes={BR.pick_size(w + 2 * g): (w, g)},
+    )
+    return contrib
+
+
+def resonator_contribution(design, comp, name: str,
+                           unit=None) -> InstanceContribution:
+    """旧签名兼容：构造一份单元成员声明。"""
+    from .declarations import legacy_decl
+    decl = legacy_decl("meander_hanger", unit, name)
+    return resonator_contribution_from_decl(design, comp, name, decl, unit=unit)
+
+
+def segment_contribution(design, comp, name: str, decl: dict,
+                         unit=None) -> InstanceContribution:
+    """声明式段式器件：组件给 ``segments`` + ``sheets``，导出端只序列化。
+
+    配方名 ``declared`` 时 sheets 由组件方法或 ``declaration.extra`` 提供；
+    导出端不按 kind 构造任何几何。
+    """
+    from . import netlist as nl
+
+    chip = str(getattr(comp.options, "chip", "C_chip"))
+    layer = decl.get("plane") or ("Q" if "Q" in chip or "Flip" in chip else "C")
+    extra = dict(decl.get("extra") or {})
+    segments = extra.pop("segments", None)
+    sheets = extra.pop("sheets", None)
+    if callable(getattr(comp, "qaotu_segments", None)):
+        segments = comp.qaotu_segments()
+    if callable(getattr(comp, "qaotu_sheets", None)):
+        sheets = comp.qaotu_sheets(segments)
+    segments = list(segments or [])
+    sheets = list(sheets or [])
+    if not segments:
+        raise ValueError(f"{name}: contributor=segments 但没有段声明")
+    if not sheets:
+        raise ValueError(f"{name}: contributor=segments 但没有 sheets 配方")
+    etch = decl.get("etch") or {}
+    out_extra = {"object_name": name}
+    for key, value in extra.items():
+        out_extra.setdefault(key, value)
+    return InstanceContribution(
+        name=name,
+        kind=str(decl.get("label") or name),
+        chip=chip,
+        layer=layer,
+        z_um=nl._chip_z_um(design, chip),
+        pos_x_um=nl._opt_um(design, comp, "pos_x", 0.0) or 0.0,
+        pos_y_um=nl._opt_um(design, comp, "pos_y", 0.0) or 0.0,
+        orientation_deg=nl._orient_deg(comp),
+        already_radiused=decl.get("already_radiused", False),
+        parts=[],
+        segments=segments,
+        extra=out_extra,
+        etch_group=(etch.get("group")
+                    or etch_group_for(chip, layer, unit)),
+        keepouts=list(decl.get("keepouts") or []),
+        bridge_spans=list(decl.get("bridge_spans") or []),
+        bridge_sizes=dict(decl.get("bridge_sizes") or {}),
+        declared_sheets=sheets,
     )
 
 
@@ -401,18 +493,19 @@ def _segment_instance(contrib: InstanceContribution) -> dict:
     return inst
 
 
-def segment_sheets(inst: dict) -> list[dict]:
-    """PF / 谐振器实例的图元配方：渲染端可直接逐张建面。
+def segment_sheets(inst: dict, decl: dict | None = None) -> list[dict]:
+    """段式实例的图元配方；按声明的 ``sheets_recipe`` 选择已注册配方。
 
-    返回 ``[{name, member, subtract, segments}]``，命名与旧渲染
-    ``construct_sheets`` 完全一致；``member`` 是被 unite / 合并组引用的名字，
-    负片为 ``None``。``segments`` 是渲染端 ``add_polyline_segments`` 直接吃的
-    段列表（直线 + 圆弧，µm，实例局部坐标）。几何来自 ``toolbox_metal.cpw``，
-    与 ``out/build_hfss`` 的 bare-``out/`` 副本由测试逐点钉住。
+    内置配方 ``cpw.purcell_filter`` / ``cpw.meander_hanger`` 逐张生成；
+    ``declared`` 直接把实例自带的 ``sheets`` 原样返回。新器件只能引用
+    已注册配方（开放决策 7），否则明确报错。
     """
-    kind = inst.get("kind")
+    decl = decl or {}
+    recipe = decl.get("sheets_recipe")
     name = inst["name"]
-    if kind == "purcell_filter":
+    if recipe in (None, "declared") and inst.get("sheets") is not None:
+        return list(inst["sheets"])
+    if recipe == "cpw.purcell_filter":
         sheets = [
             {"name": f"bus_{name}", "member": "bus", "subtract": False,
              "segments": cpw.pf_bus_segments(inst, False)},
@@ -428,7 +521,7 @@ def segment_sheets(inst: dict) -> list[dict]:
             sheets.append({"name": f"gap_{sid}_{name}", "member": None, "subtract": True,
                            "segments": cpw.pf_stub_segments(inst, seg, True)})
         return sheets
-    if kind == "meander_hanger":
+    if recipe == "cpw.meander_hanger":
         obj = inst.get("object_name") or f"trace_{name}"
         return [
             {"name": obj, "member": name, "subtract": False,
@@ -436,7 +529,7 @@ def segment_sheets(inst: dict) -> list[dict]:
             {"name": f"cut_{name}", "member": None, "subtract": True,
              "segments": cpw.resonator_segments(inst, True)},
         ]
-    raise ValueError(f"{name}: kind={kind} 没有构造段配方")
+    raise ValueError(f"{name}: 没有注册的段配方 {recipe!r}")
 
 
 # ---------------- 倒角特征点（网表顶层 features） ----------------
@@ -482,21 +575,26 @@ def cbit_features(inst: dict, classes) -> list[dict]:
             for sx in (-1, 1)]
 
 
-def instance_features(inst: dict, classes) -> list[dict]:
-    """一个实例贡献的特征点；无特征的 kind 返回空。"""
-    kind = inst.get("kind")
-    if kind == "purcell_filter":
-        return pf_features(inst, classes)
-    if kind == "meander_hanger":
-        return resonator_features(inst, classes)
-    if kind == "cbit":
-        return cbit_features(inst, classes)
-    return []
+#: 特征点配方注册表。顺序即旧渲染端的汇总顺序（谐振器 → Cbit → PF）。
+FEATURE_RECIPES = {
+    "resonator": resonator_features,
+    "cbit": cbit_features,
+    "purcell_filter": pf_features,
+}
 
 
-def to_instance(contrib: InstanceContribution) -> dict:
-    """序列化成 v1 实例 dict；键与顺序与旧实现按 kind 逐一相同。"""
-    if contrib.kind in SEGMENT_KINDS:
+def instance_features(inst: dict, classes, recipe: str | None = None) -> list[dict]:
+    """一个实例贡献的特征点；配方由声明给出，未声明则不贡献。"""
+    fn = FEATURE_RECIPES.get(str(recipe or ""))
+    if fn is None:
+        return []
+    return fn(inst, classes)
+
+
+def to_instance(contrib: InstanceContribution, decl: dict | None = None) -> dict:
+    """序列化成 v1 实例 dict；几何形态只看声明 ``contributor``。"""
+    contributor = (decl or {}).get("contributor")
+    if contributor == "segments" or (contributor is None and contrib.segments):
         return _segment_instance(contrib)
     inst = {
         "name": contrib.name,

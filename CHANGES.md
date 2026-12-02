@@ -1,5 +1,22 @@
 # 变更说明
 
+## 2026-12-02 合同 v2 P3：导出端按声明分派
+
+- `_declared_components` 只看 `role=bus_host` 与 `unit/slot`，不再要求
+  `kind`、不再按 kind 判重或枚举 PF。
+- `_contribution` 按 `contributor` 与 `sheets_recipe` 分派；新增
+  `segment_contribution`，声明式段器件自带 `segments + sheets`。
+  `column` 多边形组件的 Cbit 附加参数改由声明的 `extra_recipe` 触发。
+- `KIND_ORDER` / `REPLICA_KINDS` / `SEGMENT_KINDS` / `BUILTIN_FIT_KINDS`
+  删除；顺序读 `order`，复制组读 `replica`，段式实例读 `contributor`，
+  弧拟合读 `fit`。旧签名函数保留为兼容包装。
+- 连接从声明的 `connections` 汇总（旧网表按 slot 回退）；合并组、
+  倒角类、特征点顺序由设计/组件声明生成。v2 的 `merge_groups` 写显式
+  `joins` 与 `primary`，v1 不写。
+- 桥跨度字段改用 `primitive`；`bridge_plan` 同时接受旧 `kind`。
+- 默认 u10 / sample / swapped / pf_only 网表逐字节不变（u10 `3456f924…`、
+  571 座）。
+
 ## 2026-12-02 合同 v2 P2：设备声明 schema 与 check_declarations
 
 - 新增 `exporters/declarations.py`：`schema/label/role/plane/contributor/

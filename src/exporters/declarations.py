@@ -42,6 +42,17 @@ BUILTIN_DECLARATIONS = {
         "etch": {"scope": "chip"},
         "feature_recipe": "purcell_filter",
         "chip_plan": {"q_trim_inset_um": 200.0, "q_trim_source": "L_bus"},
+        "fillet": [
+            {"class": "stub_tip_ground", "order": 3, "after": "unite_ground",
+             "per": "stub", "count_per": 2},
+            {"class": "stub_tip_metal", "order": 4, "after": "unite_ground",
+             "per": "stub", "count_per": 2},
+            {"class": "stub_base_gap_CD", "order": 5, "after": "unite_ground",
+             "per": "stub", "count_per": 2},
+            {"class": "pf_metal_AB", "order": 6, "after": "unite_ground",
+             "per": "stub", "count_per": 2,
+             "method": "aedt_feature_edge"},
+        ],
     },
     "meander_hanger": {
         "label": "meander_hanger",
@@ -54,6 +65,12 @@ BUILTIN_DECLARATIONS = {
         "fit": "shared",
         "etch": {"scope": "chip"},
         "feature_recipe": "resonator",
+        "fillet": [
+            {"class": "res_shorted_end_ground", "order": 0,
+             "after": "unite_ground", "per": "unit", "count_per": 2},
+            {"class": "tip_23deg", "order": 2, "after": "unite_ground",
+             "per": "unit", "count_per": 1},
+        ],
     },
     "cbit": {
         "label": "cbit",
@@ -65,6 +82,11 @@ BUILTIN_DECLARATIONS = {
         "fit": "shared",
         "etch": {"scope": "chip"},
         "feature_recipe": "cbit",
+        "extra_recipe": "cbit",
+        "fillet": [
+            {"class": "cbit_gap_CD", "order": 1, "after": "unite_ground",
+             "per": "unit", "count_per": 2},
+        ],
     },
     "flip_unit": {
         "label": "flip_unit",
@@ -88,6 +110,19 @@ BUILTIN_DECLARATIONS = {
         "etch": {"scope": "unit"},
     },
 }
+
+#: 旧网表没有 declaration 时的兼容集合，由内置声明推导，不再手写 kind 清单。
+LEGACY_SEGMENT_KINDS = frozenset(
+    kind for kind, decl in BUILTIN_DECLARATIONS.items()
+    if decl.get("contributor") == "segments")
+LEGACY_REPLICA_KINDS = frozenset(
+    kind for kind, decl in BUILTIN_DECLARATIONS.items()
+    if decl.get("replica"))
+#: 旧网表里必须带 connections 的单元成员（不含总线宿主）。
+LEGACY_CONNECTION_KINDS = frozenset(
+    kind for kind, decl in BUILTIN_DECLARATIONS.items()
+    if decl.get("role") == "unit_member"
+    and decl.get("slot") == "resonator")
 
 #: 除 ``label`` 外允许缺省的字段；缺失时按这里补默认值。
 DEFAULT_FIELDS = {
@@ -168,7 +203,12 @@ def normalize(meta: dict | None, name: str | None = None) -> dict | None:
     base = BUILTIN_DECLARATIONS.get(kind, {})
     for key, value in base.items():
         decl.setdefault(key, _copy_value(value))
+    # 旧导入组件没有内置声明：保持旧行为（fit=free、plane 由芯片推断）。
+    if "fit" not in decl:
+        decl["fit"] = "shared" if base else "free"
     for key, value in DEFAULT_FIELDS.items():
+        if key == "fit":
+            continue
         decl.setdefault(key, _copy_value(value))
     decl.setdefault("schema", schema_of(meta))
     if not decl.get("label"):
@@ -180,12 +220,17 @@ def normalize(meta: dict | None, name: str | None = None) -> dict | None:
         unit = decl.get("unit")
         decl["role"] = ("bus_host" if kind == "purcell_filter"
                         else "unit_member" if unit is not None else "loose")
-    if not decl.get("plane"):
-        decl["plane"] = "Q" if kind in ("flip_unit", "qubit_moat") else "C"
+    if not decl.get("plane") and base:
+        decl["plane"] = base.get("plane")
     if not decl.get("contributor"):
         decl["contributor"] = ("segments"
                                if decl.get("sheets_recipe") else "polygon")
     return decl
+
+
+def legacy_decl(kind: str, unit: int | None, name: str | None = None) -> dict:
+    """旧签名调用（测试/兼容层）构造声明；新路径不调用。"""
+    return normalize({"kind": kind, "unit": unit, "label": kind}, name)
 
 
 def declaration_payload(declarations: dict[str, dict]) -> dict:
@@ -430,6 +475,9 @@ def _check_design_meta(meta: dict, instance_names: set[str],
     """设计级拓扑：feature_order / merge_groups / fillet_classes / chips。"""
     bad: list[str] = []
     known_fillet = {str(c) for c in meta.get("fillet_classes") or []}
+    known_fillet |= {
+        str(item.get("class")) for item in meta.get("fillet") or []
+        if isinstance(item, dict) and item.get("class")}
     groups = meta.get("merge_groups")
     if groups is not None:
         if not isinstance(groups, list):

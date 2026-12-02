@@ -48,6 +48,38 @@ def _declare(comp, kind: str, unit: int | None) -> None:
     comp.metadata["qaotu"] = builtin_declaration(kind, unit)
 
 
+def _declare_design(design, *, schema: int = 1) -> None:
+    """设计级拓扑声明：特征顺序、倒角类、芯片裁切。
+
+    内置设计的倒角类与旧导出逐项一致；默认网表不序列化本块，v2 才在
+    ``declarations`` 里体现。新器件可覆盖或追加。
+    """
+    r = spec.POST_SPLICE_FILLET_UM
+
+    def _cls(name, order, per, count, after="unite_ground", method=None):
+        item = {"class": name, "radius_um": r, "after": after,
+                "per": per, "count_per": count, "order": order}
+        if method:
+            item["method"] = method
+        return item
+
+    design.metadata["qaotu"] = {
+        "schema": schema,
+        "feature_order": ["resonator", "cbit", "purcell_filter"],
+        "fillet": [
+            _cls("res_shorted_end_ground", 0, "unit", 2),
+            _cls("cbit_gap_CD", 1, "unit", 2),
+            _cls("tip_23deg", 2, "unit", 1),
+            _cls("stub_tip_ground", 3, "stub", 2),
+            _cls("stub_tip_metal", 4, "stub", 2),
+            _cls("stub_base_gap_CD", 5, "stub", 2),
+            _cls("pf_metal_AB", 6, "stub", 2,
+                 method="aedt_feature_edge"),
+        ],
+        "chips": {"q_trim_inset_um": 200.0},
+    }
+
+
 def _declare_ports(comp, design, pins) -> None:
     """把端口公式声明到 ``metadata["qaotu"]["ports"]``（数值，µm）。
 
@@ -185,6 +217,7 @@ def build_array(n_units: int | None = None,
         raise ValueError("n_units 至少为 1")
 
     design = DesignFlipChip({}, overwrite_enabled=True)
+    _declare_design(design)
     # Metal 默认 size_z 是 ±280 µm；这里改成与既有 HFSS 一致的 500 µm。
     design.chips[BASE_CHIP]["size"]["size_z"] = f"-{SUBSTRATE_THICKNESS}"
     design.chips[FLIP_CHIP]["size"]["size_z"] = SUBSTRATE_THICKNESS
@@ -624,6 +657,7 @@ def build_pf_only(pf_opts: dict | None = None) -> DesignFlipChip:
     同样把 L_ext 放大到能盖住下排支节，保证下排两根不会被落在总线外。
     """
     design = DesignFlipChip({}, overwrite_enabled=True)
+    _declare_design(design)
     design.chips[BASE_CHIP]["size"]["size_z"] = f"-{SUBSTRATE_THICKNESS}"
     design.chips.pop(FLIP_CHIP, None)
 

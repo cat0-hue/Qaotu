@@ -26,11 +26,11 @@ from ..toolbox_metal import cpw
 from . import contract_rules as CR
 from . import declarations as D
 from .contribution import (
-    SEGMENT_KINDS,
     instance_features,
-    pf_contribution,
-    polygon_contribution,
-    resonator_contribution,
+    pf_contribution_from_decl,
+    polygon_contribution_from_decl,
+    resonator_contribution_from_decl,
+    segment_contribution,
     segment_sheets,
     to_instance,
 )
@@ -187,20 +187,25 @@ FIT_FREE = FitPolicy(
     sym_rel=ARC_GATE_SYM_REL_FREE, haus_um=ARC_GATE_HAUS_UM,
     min_reduction=ARC_MIN_REDUCTION, merged_max_segments=None)
 
-BUILTIN_FIT_KINDS = frozenset(
-    {"meander_hanger", "cbit", "flip_unit", "qubit_moat", "purcell_filter"})
-
-
 def fit_policy_for(kind: str, meta: dict | None = None) -> FitPolicy:
-    """按 kind 选策略；``metadata["qaotu"]["fit"]`` 可显式覆盖。"""
+    """旧签名兼容：按 kind/``metadata['qaotu'].fit`` 选策略。"""
     override = (meta or {}).get("fit")
     if override is not None:
-        if override == "free":
-            return FIT_FREE
-        if override == "shared":
-            return FIT_SHARED
-        raise ValueError(f"metadata['qaotu'].fit 须为 free/shared，实际 {override!r}")
-    return FIT_SHARED if kind in BUILTIN_FIT_KINDS else FIT_FREE
+        return _fit_policy(override)
+    return FIT_SHARED if kind in D.BUILTIN_DECLARATIONS else FIT_FREE
+
+
+def fit_policy_for_decl(decl: dict) -> FitPolicy:
+    """按声明选弧拟合门禁；缺省 shared（内置预填保证）。"""
+    return _fit_policy(decl.get("fit") or "shared")
+
+
+def _fit_policy(name: str) -> FitPolicy:
+    if name == "free":
+        return FIT_FREE
+    if name == "shared":
+        return FIT_SHARED
+    raise ValueError(f"metadata['qaotu'].fit 须为 free/shared，实际 {name!r}")
 
 
 def _solve3(mat, rhs):
@@ -665,13 +670,9 @@ def _hygienic_rings(local_rings, threshold_um, keep_min_edge_um):
     return out
 
 
-KIND_ORDER = {"meander_hanger": 0, "cbit": 1, "flip_unit": 2, "qubit_moat": 3}
-
-
-def _ordered_kinds(kinds: dict) -> list[tuple[str, tuple[str, object, dict]]]:
-    """一个单元的实例顺序：已知 kind 按旧顺序，未知 kind 按声明顺序。"""
-    return sorted(kinds.items(),
-                  key=lambda kv: KIND_ORDER.get(kv[0], len(KIND_ORDER)))
+def _ordered_members(members: list) -> list:
+    """按声明 ``order`` 排单元成员；同序号保持声明顺序（稳定排序）。"""
+    return sorted(members, key=lambda m: m[2].get("order", 0))
 
 
 def _raw_declarations(design) -> dict[str, dict]:
@@ -700,62 +701,67 @@ def _v2_requested(design, contract_v2: bool) -> bool:
 def _declared_components(design):
     """读 ``QComponent.metadata["qaotu"]`` 声明，返回网表所需的组件集合。
 
-    返回 ``(pf_name, pf_comp, pf_meta, units, loose)``：``units`` 是
-    ``[{"unit": i, "kinds": {kind: (name, comp, meta)}}]``，按 unit 升序；
-    ``loose`` 是没有单元归属的 ``(name, comp, kind, meta)``，按声明顺序。
-    没有声明的组件不导出；声明冲突或缺少 PF 时报错。单元不再强制要求
-    ``meander_hanger``，只要至少声明了一个组件；只剩 PF 的设计（无任何
-    unit）也允许，此时 ``units`` 为空列表。
+    返回 ``(host_name, host_comp, host_decl, units, loose)``：``units`` 是
+    ``[{"unit": i, "members": [(name, comp, decl), ...]}]``，按 unit 升序；
+    ``loose`` 是没有单元归属的 ``(name, comp, decl)``，按声明顺序。
+    没有声明的组件不导出；声明冲突或缺少 ``role=bus_host`` 时报错。
+    单元只按 ``slot`` 判重，不认 ``kind`` 或组件名。
     """
-    declared = []
-    seen = set()
+    declared: list[tuple[str, object, dict]] = []
+    raw = _raw_declarations(design)
     for name, comp in design.components.items():
-        meta = (getattr(comp, "metadata", None) or {}).get("qaotu")
+        name = str(name)
+        meta = raw.get(name)
         if not meta:
             continue
-        kind = meta.get("kind")
-        unit = meta.get("unit")
-        if not isinstance(kind, str) or not kind:
-            raise ValueError(f"{name}: metadata['qaotu'] 缺 kind")
-        if unit is not None and not isinstance(unit, int):
-            raise ValueError(f"{name}: metadata['qaotu'].unit 须是整数或 None")
-        if (kind, unit) in seen:
-            raise ValueError(f"kind={kind} unit={unit} 声明了两次")
-        seen.add((kind, unit))
-        declared.append((name, comp, kind, unit, meta))
+        decl = D.normalize(meta, name)
+        declared.append((name, comp, decl))
 
-    pfs = [(n, c, m) for n, c, k, _, m in declared if k == "purcell_filter"]
-    if len(pfs) != 1:
-        raise ValueError(f"须恰好声明一个 purcell_filter，实际 {len(pfs)} 个")
-    pf_name, pf_comp, pf_meta = pfs[0]
+    hosts = [item for item in declared
+             if item[2].get("role") == "bus_host"]
+    if len(hosts) != 1:
+        raise ValueError(
+            f"须恰好声明一个 role=bus_host（锚点），实际 {len(hosts)} 个")
+    host_name, host_comp, host_decl = hosts[0]
 
-    by_unit: dict[int, dict] = {}
-    loose: list[tuple[str, object, str, dict]] = []
-    for name, comp, kind, unit, meta in declared:
-        if kind == "purcell_filter":
+    by_unit: dict[int, list] = {}
+    loose: list[tuple[str, object, dict]] = []
+    for name, comp, decl in declared:
+        if decl is host_decl:
             continue
-        if unit is None:
-            loose.append((name, comp, kind, meta))
-            continue
-        by_unit.setdefault(unit, {})[kind] = (name, comp, meta)
+        unit = decl.get("unit")
+        if decl.get("role") == "unit_member" and unit is not None:
+            if not isinstance(unit, int):
+                raise ValueError(f"{name}: unit 须是整数或 None")
+            by_unit.setdefault(unit, []).append((name, comp, decl))
+        else:
+            loose.append((name, comp, decl))
 
     units = []
     for unit in sorted(by_unit):
-        kinds = by_unit[unit]
-        if not kinds:
-            raise ValueError(f"u{unit}: 没有声明任何组件")
-        units.append({"unit": unit, "kinds": kinds})
-    return pf_name, pf_comp, pf_meta, units, loose
+        members = by_unit[unit]
+        seen: dict[str, str] = {}
+        for name, _comp, decl in members:
+            slot = str(decl.get("slot") or "")
+            if slot in seen:
+                raise ValueError(
+                    f"unit={unit} 的 slot {slot!r} 声明了两次"
+                    f"（{seen[slot]} / {name}）")
+            seen[slot] = name
+        units.append({"unit": unit, "members": _ordered_members(members)})
+    return host_name, host_comp, host_decl, units, loose
 
 
-def _contribution(design, name: str, comp, kind: str, unit):
-    """按声明的 kind 分派贡献函数；未内置的 kind 走多边形通用路径。"""
-    if kind == "purcell_filter":
-        return pf_contribution(design, comp, name)
-    if kind == "meander_hanger":
-        return resonator_contribution(design, comp, name, unit=unit)
-    already = ["cbit_neck_AB"] if kind == "cbit" else False
-    return polygon_contribution(design, comp, name, kind, already, unit=unit)
+def _contribution(design, name: str, comp, decl: dict, unit):
+    """按声明能力分派贡献函数；几何形态只看 ``contributor`` / 配方名。"""
+    recipe = decl.get("sheets_recipe")
+    if recipe == "cpw.purcell_filter":
+        return pf_contribution_from_decl(design, comp, name, decl)
+    if recipe == "cpw.meander_hanger":
+        return resonator_contribution_from_decl(design, comp, name, decl, unit=unit)
+    if decl.get("contributor") == "segments":
+        return segment_contribution(design, comp, name, decl, unit=unit)
+    return polygon_contribution_from_decl(design, comp, name, decl, unit=unit)
 
 
 def _polygon_in_world(local_rings, frame):
@@ -825,15 +831,16 @@ def _shares_boundary(merged, instances):
         return True
 
 
-def merge_etches(instances: list[dict], hygiene: dict | None = None) -> list[dict]:
+def merge_etches(instances: list[dict], hygiene: dict | None = None,
+                 decls: dict[str, dict] | None = None) -> list[dict]:
     """把 local_contours 的 subtract 负片按组做精确 Shapely union。
 
     只合并已离散的 ``local_rings``；renderer 的 segment 原生弧负片不在
     这里，保持 raw。任一环非法/union 失败 → 该组 ``status="fallback"``、
     ``merged_surfaces=[]``，渲染端整组回退原始路径。
 
-    组内只要有一个实例的 kind 不在 ``BUILTIN_FIT_KINDS``，该组合并面走
-    free 拟合；若 free 面与组内段式负片共边，退回 shared（保住
+    组内只要有一个实例声明 ``fit=free``（旧网表回退内置 kind 集合），该组
+    合并面走 free 拟合；若 free 面与组内段式负片共边，退回 shared（保住
     ``--keep-etch`` 的 Unite 严格重合）。
     """
     hyg = hygiene or {}
@@ -861,7 +868,11 @@ def merge_etches(instances: list[dict], hygiene: dict | None = None) -> list[dic
         elif b["chip"] != chip or abs(b["z_um"] - z) > 1e-9:
             raise ValueError(f"{group}: 同组实例的 chip/z 不一致（{b['chip']} vs {chip}）")
         b["members"].append(inst)
-        if inst.get("kind") not in BUILTIN_FIT_KINDS:
+        decl = (decls or {}).get(str(inst.get("name"))) or {}
+        if decl:
+            if decl.get("fit") == "free":
+                b["free_fit"] = True
+        elif inst.get("kind") not in D.BUILTIN_DECLARATIONS:
             b["free_fit"] = True
         # segment 原生弧负片的名字由实例 ``sheets`` 声明，不再按 kind 拼。
         b["raw_parts"].extend(
@@ -939,83 +950,149 @@ def merge_etches(instances: list[dict], hygiene: dict | None = None) -> list[dic
 _merge_etches_impl = merge_etches
 
 
-def _connections(units: list[dict], pf_name: str) -> list[dict]:
-    out = []
-    for u in units:
-        res = u["kinds"].get("meander_hanger")
-        if res is None:
+def _connections(instances: list[dict], decls: dict[str, dict],
+                 host_name: str) -> list[dict]:
+    """汇总组件声明的连接；旧网表回退按 slot 合成同形连接。"""
+    out: list[dict] = []
+    for inst in instances:
+        decl = decls.get(str(inst.get("name"))) or {}
+        for conn in decl.get("connections") or []:
+            out.append(dict(conn))
+    if out:
+        return out
+    # 兼容：v1 声明没有 connections 时，按 slot 还原旧规则。
+    by_unit: dict[int, dict[str, str]] = {}
+    for name, decl in decls.items():
+        unit = decl.get("unit")
+        slot = decl.get("slot")
+        if unit is None or not slot:
             continue
-        cbit = u["kinds"].get("cbit")
+        by_unit.setdefault(int(unit), {})[str(slot)] = name
+    for unit in sorted(by_unit):
+        slots = by_unit[unit]
+        res = slots.get("resonator")
+        if not res:
+            continue
+        cbit = slots.get("cbit")
         if cbit is not None:
-            out.append({
-                "from": f"{res[0]}.end",
-                "to": f"{cbit[0]}.feed",
-                "rule": "centerline_align",
-            })
-        out.append({
-            "from": f"{res[0]}.coupling",
-            "to": f"{pf_name}.bus",
-            "rule": "coupled_not_united",
-            "gap_from": "bus",
-        })
+            out.append({"from": f"{res}.end", "to": f"{cbit}.feed",
+                        "rule": "centerline_align"})
+        out.append({"from": f"{res}.coupling", "to": f"{host_name}.bus",
+                    "rule": "coupled_not_united", "gap_from": "bus"})
     return out
 
 
-def _splice(units: list[dict], pf: dict,
-            keepouts=None, seed_cs=None) -> dict:
+def _slot_names(units: list[dict], slot: str) -> list[str]:
+    out = []
+    for u in units:
+        for name, _comp, decl in u["members"]:
+            if decl.get("slot") == slot:
+                out.append(name)
+    return out
+
+
+def _fillet_classes_from_design(items: list) -> list[dict]:
+    out = []
+    for item in items:
+        if not isinstance(item, dict) or not item.get("class"):
+            continue
+        entry = {
+            "class": item["class"],
+            "radius_um": float(item.get("radius_um",
+                                        spec.POST_SPLICE_FILLET_UM)),
+            "after": item.get("after", "unite_ground"),
+            "per": item.get("per", "unit"),
+            "count_per": int(item.get("count_per", 1)),
+        }
+        if item.get("method"):
+            entry["method"] = item["method"]
+        out.append(entry)
+    return out
+
+
+def _fillet_classes_from_decls(decls: dict[str, dict]) -> list[dict]:
+    items = []
+    seen = set()
+    for decl in decls.values():
+        for item in decl.get("fillet") or []:
+            cls = item.get("class") if isinstance(item, dict) else item
+            if not cls or cls in seen:
+                continue
+            seen.add(cls)
+            items.append({
+                "class": cls,
+                "radius_um": spec.POST_SPLICE_FILLET_UM,
+                "after": (item.get("after", "unite_ground")
+                          if isinstance(item, dict) else "unite_ground"),
+                "per": (item.get("per", "unit")
+                        if isinstance(item, dict) else "unit"),
+                "count_per": (int(item.get("count_per", 1))
+                              if isinstance(item, dict) else 1),
+                "method": (item.get("method") if isinstance(item, dict) else None),
+                "_order": (item.get("order", 0) if isinstance(item, dict) else 0),
+            })
+    items.sort(key=lambda e: e["_order"])
+    out = []
+    for e in items:
+        e.pop("_order", None)
+        if e.get("method") is None:
+            e.pop("method", None)
+        out.append(e)
+    return out
+
+
+def _splice(units: list[dict], pf: dict, decls: dict[str, dict],
+            design_meta: dict | None = None,
+            keepouts=None, seed_cs=None, v2: bool = False) -> dict:
     n_units = len(units)
-    res_names = [u["kinds"]["meander_hanger"][0] for u in units
-                 if "meander_hanger" in u["kinds"]]
-    cbit_names = [u["kinds"]["cbit"][0] for u in units if "cbit" in u["kinds"]]
+    res_names = _slot_names(units, "resonator")
+    cbit_names = _slot_names(units, "cbit")
     stub_ids = [s["id"] for s in pf["segments"] if s["role"] == "stub"]
-    bus_ids = [s["id"] for s in pf["segments"] if s["role"] == "bus"]
-    n_stubs = pf["n_stubs"]
+    n_stubs = int(pf.get("n_stubs", len(stub_ids)))
     members = stub_ids + ["bus", "ground_C_chip"]
-    fillet_classes = [
-        {"class": "res_shorted_end_ground", "radius_um": spec.POST_SPLICE_FILLET_UM,
-         "after": "unite_ground", "per": "unit", "count_per": 2},
-        {"class": "cbit_gap_CD", "radius_um": spec.POST_SPLICE_FILLET_UM,
-         "after": "unite_ground", "per": "unit", "count_per": 2},
-        {"class": "tip_23deg", "radius_um": spec.POST_SPLICE_FILLET_UM,
-         "after": "unite_ground", "per": "unit", "count_per": 1},
-        {"class": "stub_tip_ground", "radius_um": spec.POST_SPLICE_FILLET_UM,
-         "after": "unite_ground", "per": "stub", "count_per": 2},
-        {"class": "stub_tip_metal", "radius_um": spec.POST_SPLICE_FILLET_UM,
-         "after": "unite_ground", "per": "stub", "count_per": 2},
-        {"class": "stub_base_gap_CD", "radius_um": spec.POST_SPLICE_FILLET_UM,
-         "after": "unite_ground", "per": "stub", "count_per": 2},
-        # 用户 11-24 决定：PF T 结 A/B 金属角也倒 1.5 µm，在 AEDT 里 unite 后沿边倒，
-        # 导出端不预倒；点位 (xj ± w_stub/2, sy·w/2) 由渲染端从段参数算。
-        {"class": "pf_metal_AB", "radius_um": spec.POST_SPLICE_FILLET_UM,
-         "after": "unite_ground", "per": "stub", "count_per": 2,
-         "method": "aedt_feature_edge"},
-    ]
+    meta = design_meta or {}
+    if meta.get("fillet"):
+        fillet_classes = _fillet_classes_from_design(meta["fillet"])
+    else:
+        fillet_classes = _fillet_classes_from_decls(decls)
     pending = []
-    merge_groups = [
-        {
-            "name": "pf_metal",
-            "description": "stub → bus → ground",
-            "pairwise_unite": True,
-            "members": members,
-            "order": members,
-        },
-    ]
+    pf_group = {
+        "name": "pf_metal",
+        "description": "stub → bus → ground",
+        "pairwise_unite": True,
+        "members": members,
+        "order": members,
+    }
+    if v2:
+        pf_group["primary"] = True
+        pf_group["joins"] = [
+            {"blank": "bus", "tools": stub_ids},
+            {"blank": "ground_C_chip", "tools": ["bus"]},
+        ]
+    merge_groups = [pf_group]
     if res_names:
-        merge_groups.append({
+        group = {
             "name": "res_short_ground",
             "description": "谐振器耦合段近端与地共边（短路端）→ 与地 unite",
             "pairwise_unite": True,
             "members": res_names + ["ground_C_chip"],
             "order": res_names + ["ground_C_chip"],
-        })
+        }
+        if v2:
+            group["joins"] = [{"blank": "ground_C_chip", "tools": res_names}]
+        merge_groups.append(group)
     if cbit_names:
-        merge_groups.append({
+        pads = [f"{n}.pad" for n in cbit_names]
+        group = {
             "name": "cbit_pad_ground",
             "description": "Cbit 焊盘经颈部接谐振器末端（与旧 JSON unite_with=ground_C_chip 一致）→ 与地 unite",
             "pairwise_unite": True,
-            "members": [f"{n}.pad" for n in cbit_names] + ["ground_C_chip"],
-            "order": [f"{n}.pad" for n in cbit_names] + ["ground_C_chip"],
-        })
+            "members": pads + ["ground_C_chip"],
+            "order": pads + ["ground_C_chip"],
+        }
+        if v2:
+            group["joins"] = [{"blank": "ground_C_chip", "tools": pads}]
+        merge_groups.append(group)
     merge_groups.append({
         "name": "q_layer",
         "unite_with": None,
@@ -1095,8 +1172,8 @@ def _resolve_bridges(spans: list[dict], keepouts: list[dict],
                 for k in keepouts]
     seeds = []
     for span in spans:
-        kind = span.get("kind")
-        if kind == "bus":
+        primitive = span.get("primitive") or span.get("kind")
+        if primitive == "bus":
             lo, hi = sorted((span["x0_um"], span["x1_um"]))
             grid, pitch = BR.spread(lo, hi)
             for iv in _cut_intervals(lo, hi, bus_keep):
@@ -1115,7 +1192,7 @@ def _resolve_bridges(spans: list[dict], keepouts: list[dict],
                     "orientation": "x",
                     "grid": "segment_fixed_pitch",
                 })
-        elif kind == "stub":
+        elif primitive == "stub":
             # 支节水平段：区间按从小到大排（左侧支节 x 递减）
             d, R = span["d_um"], span["R_um"]
             length = span["length_um"]
@@ -1127,7 +1204,7 @@ def _resolve_bridges(spans: list[dict], keepouts: list[dict],
             seeds.append(_seed_from_spread(
                 span["segment"], tuple(sorted((x0, x1))), span["size_key"],
                 yc=yc, extra={"group": span["segment"], "side": int(side)}))
-        elif kind == "resonator":
+        elif primitive == "resonator":
             # exact 时每腔按自己的臂长出种子；奇数排穿插规则写入种子
             if bridge_mode == "template" and span.get("unit") != first_unit:
                 continue
@@ -1164,7 +1241,7 @@ def _resolve_bridges(spans: list[dict], keepouts: list[dict],
                     "group": f"{seg}_u{unit}",
                 })
         else:
-            raise ValueError(f"未知桥跨度类型 {kind!r}")
+            raise ValueError(f"未知桥跨度类型 {primitive!r}")
     # 渲染端（不 import QM / lib）建桥要的尺寸：按首次使用的槽宽收紧 s。
     sizes = {}
     dropped: dict[str, str] = {}
@@ -1251,10 +1328,8 @@ def _declared_ports(instances: list[dict], meta_of: dict) -> list[dict]:
 FLIP_INSET_UM = 200.0     # 与旧 export_ir 相同：顶片两端各从支节 x=±L_bus/2 内缩一个桥间距
 
 
-def _chip_ground_extents_um(design, pf_comp) -> dict:
-    """地面范围 = 旧 export_ir 的算法（复刻，不是整片 die）：
-    各片几何包围盒 + BUFFER_UM（qm_tables.chip_extent_um, use_die=False）；
-    Q 片（Flip 层）再按旧规则裁切：x = ±(L_bus/2 − 200 µm)，y 与 C 片地面同宽。"""
+def _chip_ground_extents_um(design, host_comp, host_decl) -> dict:
+    """地面范围 = 各片几何包围盒 + BUFFER_UM；Q 片裁切由声明的 chip_plan 决定。"""
     from ..toolbox_metal.qm_tables import chip_extent_um, iterate_rows
     records = iterate_rows(design)
     have = {r["chip"] for r in records}
@@ -1264,22 +1339,28 @@ def _chip_ground_extents_um(design, pf_comp) -> dict:
         raise ValueError(f"芯片 {missing} 没有任何几何记录，无法按包围盒 + 缓冲定地面范围")
     ext = {chip: [round(float(v), 4) for v in chip_extent_um(design, chip, records, False)]
            for chip in design.chips}
-    pf = pf_comp
+    plan = (host_decl or {}).get("chip_plan") or {}
     q_chips = [q for q in ("Q_chip", "Q") if q in ext]
     c = ext.get("C_chip") or ext.get("C")
-    if q_chips and (pf is None or c is None):
-        # 不静默跳过裁切：Q 片范围由 L_bus 和 C 片地面决定，缺一样就报错
-        raise ValueError("设计里没有 pf（PurcellFilter）或 C 片，无法按旧规则裁切 Q 片地面")
+    if q_chips and (host_comp is None or c is None):
+        # 不静默跳过裁切：Q 片范围由 chip_plan 和 C 片地面决定，缺一样就报错
+        raise ValueError("设计里没有 bus_host 或 C 片，无法按声明裁切 Q 片地面")
     if q_chips:
-        lbus = _um(design, pf.options.L_bus)
+        if not plan:
+            raise ValueError("bus_host 缺 chip_plan，无法裁切 Q 片地面")
+        inset = float(plan.get("q_trim_inset_um", FLIP_INSET_UM))
+        source = plan.get("q_trim_source", "L_bus")
+        if source != "L_bus" or not hasattr(host_comp.options, "L_bus"):
+            raise ValueError(f"chip_plan.q_trim_source {source!r} 不支持")
+        lbus = _um(design, host_comp.options.L_bus)
         for q in q_chips:
-            ext[q] = [round(-0.5 * lbus + FLIP_INSET_UM, 4), c[1],
-                      round(0.5 * lbus - FLIP_INSET_UM, 4), c[3]]
+            ext[q] = [round(-0.5 * lbus + inset, 4), c[1],
+                      round(0.5 * lbus - inset, 4), c[3]]
     return ext
 
 
-def _chips(design, pf_comp) -> dict:
-    ext = _chip_ground_extents_um(design, pf_comp)
+def _chips(design, host_comp, host_decl) -> dict:
+    ext = _chip_ground_extents_um(design, host_comp, host_decl)
     out = {}
     for chip in design.chips:
         out[chip] = {
@@ -1300,7 +1381,6 @@ def _chips(design, pf_comp) -> dict:
 # =====================================================================
 
 REPLICA_TOL_UM = 1e-6
-REPLICA_KINDS = frozenset({"flip_unit"})
 
 
 def _replica_hash(obj) -> str:
@@ -1344,11 +1424,16 @@ def _replica_runs(items: list[dict]) -> list[list[dict]]:
     return runs
 
 
-def _replica_groups(instances: list[dict]) -> list[dict]:
-    """找出可以“建一套 + 沿 +x 复制”的实例组。只认 FlipUnit。"""
+def _replica_groups(instances: list[dict],
+                    decls: dict[str, dict] | None = None) -> list[dict]:
+    """找出可以“建一套 + 沿 +x 复制”的实例组；只看声明的 ``replica``。"""
     buckets: dict[tuple, list[dict]] = {}
     for inst in instances:
-        if inst.get("kind") not in REPLICA_KINDS:
+        decl = (decls or {}).get(str(inst.get("name")))
+        if decl is not None:
+            if not decl.get("replica"):
+                continue
+        elif inst.get("kind") not in D.LEGACY_REPLICA_KINDS:
             continue
         contours = inst.get("local_contours") or []
         if not contours:
@@ -1492,17 +1577,22 @@ def _default_design():
     )
 
 
-def _features(instances: list[dict], splice: dict) -> list[dict]:
-    """顶层 ``features``：按旧渲染端顺序（谐振器 → Cbit → PF）汇总，只留已声明类。"""
+def _features(instances: list[dict], splice: dict, decls: dict[str, dict],
+              design_meta: dict | None = None) -> list[dict]:
+    """顶层 ``features``：按配方顺序（谐振器 → Cbit → PF）汇总。"""
     classes = {c.get("class") for c in
                ((splice.get("fillet") or {}).get("classes")
                 or splice.get("fillet_feature_classes") or [])
                if isinstance(c, dict) and c.get("class")}
+    order = ((design_meta or {}).get("feature_order")
+             or ["resonator", "cbit", "purcell_filter"])
     out: list[dict] = []
-    for kind in ("meander_hanger", "cbit", "purcell_filter"):
+    for recipe in order:
         for inst in instances:
-            if inst.get("kind") == kind:
-                out.extend(instance_features(inst, classes))
+            decl = decls.get(str(inst.get("name"))) or {}
+            if decl.get("feature_recipe") != recipe:
+                continue
+            out.extend(instance_features(inst, classes, recipe))
     return out
 
 
@@ -1572,12 +1662,14 @@ def _bridges_with_plan(spans, keepouts, size_slots, mode, first_unit, contribs,
             else float(plan_edge_um))
 
     for c in contribs:
-        if c.kind == "meander_hanger" and abs(float(c.orientation_deg or 0.0)) > 1e-9:
+        if (any((s.get("primitive") or s.get("kind")) == "resonator"
+                for s in c.bridge_spans)
+                and abs(float(c.orientation_deg or 0.0)) > 1e-9):
             raise ValueError(
                 f"{c.name}: 旋转 {c.orientation_deg}°，区间桥计划只支持 0°")
 
     units = sorted({s["unit"] for s in spans
-                    if s.get("kind") == "resonator"
+                    if (s.get("primitive") or s.get("kind")) == "resonator"
                     and s.get("unit") is not None})
     margin = float(spec.BRIDGE_KEEPOUT_MARGIN_UM)
     anchor_by_unit = {}
@@ -1600,7 +1692,7 @@ def _bridges_with_plan(spans, keepouts, size_slots, mode, first_unit, contribs,
     anchor_spans = []
     for s in spans:
         s2 = dict(s)
-        if s.get("kind") == "resonator":
+        if (s.get("primitive") or s.get("kind")) == "resonator":
             s2["keepout"] = _anchor_keepout(
                 s["keepout"], anchor_by_unit.get(s.get("unit"), axis_anchor),
                 margin)
@@ -1657,28 +1749,33 @@ def export_netlist(design=None, *, bridges: bool = True,
             design_meta=_design_declaration_meta(design))
         if derrs:
             raise ValueError("设备声明合同失败: " + "; ".join(derrs))
-    pf_name, pf_comp, pf_meta, units, loose = _declared_components(design)
+    design_meta = _design_declaration_meta(design)
+    host_name, host_comp, host_decl, units, loose = _declared_components(design)
     n_units = len(units)
-    contribs = [pf_contribution(design, pf_comp, pf_name)]
-    pf = to_instance(contribs[0])
-    instances: list[dict] = [pf]
-    meta_of: dict[str, dict] = {pf_name: pf_meta}
-    for name, comp, kind, meta in loose:
-        meta_of[name] = meta
-        c = _contribution(design, name, comp, kind, None)
-        contribs.append(c)
-        instances.append(to_instance(c))
-    for u in units:
-        for kind, (name, comp, meta) in _ordered_kinds(u["kinds"]):
-            meta_of[name] = meta
-            c = _contribution(design, name, comp, kind, u["unit"])
-            contribs.append(c)
-            instances.append(to_instance(c))
 
-    # 构造段实例（PF / 谐振器）附加图元配方：渲染端优先按 ``sheets`` 逐张建面。
-    for inst in instances:
-        if inst.get("kind") in SEGMENT_KINDS:
-            inst["sheets"] = segment_sheets(inst)
+    def _make(name, comp, decl, unit):
+        meta_of[name] = decl
+        c = _contribution(design, name, comp, decl, unit)
+        contribs.append(c)
+        inst = to_instance(c, decl)
+        # 构造段实例立即挂图元配方；声明式段器件直接用自己的 sheets。
+        if c.declared_sheets:
+            inst["sheets"] = list(c.declared_sheets)
+        elif decl.get("contributor") == "segments":
+            inst["sheets"] = segment_sheets(inst, decl)
+        instances.append(inst)
+        return c
+
+    contribs: list = []
+    instances: list[dict] = []
+    meta_of: dict[str, dict] = {}
+    _make(host_name, host_comp, host_decl, None)
+    pf = instances[0]
+    for name, comp, decl in loose:
+        _make(name, comp, decl, None)
+    for u in units:
+        for name, comp, decl in u["members"]:
+            _make(name, comp, decl, u["unit"])
 
     # 禁区 / 桥跨度由组件声明，导出端只做通用解析。
     keepouts = [ko for c in contribs for ko in c.keepouts]
@@ -1723,7 +1820,8 @@ def export_netlist(design=None, *, bridges: bool = True,
                in {"bus", "bus_pf"} for s in flat_segments):
         flat_segments.append({
             "id": "bus", "name": "bus", "role": "bus",
-            "parts": [s["id"] for s in pf["segments"] if s["role"] == "bus"],
+            "parts": [s["id"] for s in pf.get("segments") or []
+                      if s["role"] == "bus"],
         })
 
     hygiene_block = {
@@ -1732,9 +1830,11 @@ def export_netlist(design=None, *, bridges: bool = True,
         "keep_min_edge_um": spec.HYGIENE_KEEP_EDGE_UM,
         "when": "pre_boolean",
     }
-    splice = _splice(units, pf, keepouts=keepouts, seed_cs=seed_cs)
-    features = _features(instances, splice) + _declared_features(instances, meta_of)
-    replica_groups = _replica_groups(instances)
+    splice = _splice(units, pf, meta_of, design_meta=design_meta,
+                     keepouts=keepouts, seed_cs=seed_cs, v2=v2)
+    features = (_features(instances, splice, meta_of, design_meta)
+                + _declared_features(instances, meta_of))
+    replica_groups = _replica_groups(instances, meta_of)
     data = {
         "format": FORMAT,
         "version": FORMAT_VERSION,
@@ -1749,18 +1849,18 @@ def export_netlist(design=None, *, bridges: bool = True,
         "variables": {},
         "instances": instances,
         "segments": flat_segments,
-        "connections": _connections(units, pf_name),
+        "connections": _connections(instances, meta_of, host_name),
         "splice": splice,
         "features": features,
         "bridges": bridge_block,
         "ports": _declared_ports(instances, meta_of),
-        "chips": _chips(design, pf_comp),
+        "chips": _chips(design, host_comp, host_decl),
         "hygiene": hygiene_block,
         "replica_groups": replica_groups,
         "derived": {
             "n_units": n_units,
-            "L_ext_um": pf["L_ext_um"],
-            "L_bus_um": pf["L_bus_um"],
+            "L_ext_um": pf.get("L_ext_um", 0.0),
+            "L_bus_um": pf.get("L_bus_um", 0.0),
             "pitch_um": _um(design, spec.PITCH),
         },
     }
@@ -1770,7 +1870,8 @@ def export_netlist(design=None, *, bridges: bool = True,
         data["meta"]["version"] = 2
         data["declarations"] = D.declaration_payload(decls)
     if merge_etches:
-        data["merged_etches"] = _merge_etches_impl(instances, hygiene_block)
+        data["merged_etches"] = _merge_etches_impl(instances, hygiene_block,
+                                                   meta_of)
     errs = check_netlist_contract(data)
     if errs:
         raise ValueError("网表合同失败: " + "; ".join(errs))
@@ -1802,9 +1903,9 @@ def _c05_connections_present(data: dict) -> list[str]:
         return ["缺连接"]
     if data["connections"]:
         return []
-    # 有单元成员却没有一条连接：旧路径按 meander_hanger，v2 按声明。
+    # 有单元成员却没有一条连接：旧路径按兼容集合，v2 按声明。
     for inst in data.get("instances") or []:
-        if inst.get("kind") == "meander_hanger":
+        if inst.get("kind") in D.LEGACY_CONNECTION_KINDS:
             return ["缺连接"]
     for decl in (data.get("declarations") or {}).get("instances", {}).values():
         if isinstance(decl, dict) and decl.get("connections"):
@@ -1883,10 +1984,22 @@ def _c14_chips_or_derived(data: dict) -> list[str]:
     return [] if (data.get("chips") or data.get("derived")) else ["缺芯片与派生参数"]
 
 
+def _decl_of(data: dict, inst: dict) -> dict:
+    block = data.get("declarations")
+    if not isinstance(block, dict):
+        return {}
+    insts = block.get("instances")
+    if not isinstance(insts, dict):
+        return {}
+    return insts.get(str(inst.get("name"))) or {}
+
+
 def _c15_segment_sheets(data: dict) -> list[str]:
     bad: list[str] = []
     for inst in data.get("instances") or []:
-        bad.extend(_segment_sheets_contract(inst))
+        decl = _decl_of(data, inst)
+        bad.extend(_segment_sheets_contract(
+            inst, decl.get("contributor") if decl else None))
     return bad
 
 
@@ -1950,12 +2063,14 @@ def check_netlist_contract(data: dict) -> list[str]:
     return bad
 
 
-def _segment_sheets_contract(inst: dict) -> list[str]:
-    """实例图元配方 ``sheets`` 的基本形态；构造段实例不得缺省。"""
+def _segment_sheets_contract(inst: dict, contributor: str | None = None) -> list[str]:
+    """实例图元配方 ``sheets`` 的基本形态；段式实例不得缺省。"""
     name = inst.get("name") or "?"
     sheets = inst.get("sheets")
     if sheets is None:
-        if inst.get("kind") in SEGMENT_KINDS:
+        if contributor == "segments" or (
+                contributor is None
+                and inst.get("kind") in D.LEGACY_SEGMENT_KINDS):
             return [f"{name}: {inst.get('kind')} 实例缺 sheets（导出端须声明图元配方）"]
         return []
     if not isinstance(sheets, list) or not sheets:
