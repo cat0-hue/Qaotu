@@ -275,6 +275,133 @@ def check_netlist(data: dict) -> list[str]:
     return errs
 
 
+def _current_arm_runs(netlist: dict) -> dict:
+    """当前设计各单元的运行段：(unit, run_k) -> (x_lo, x_hi)。
+
+    只用网表里的实例坐标，不 import Qaotu。实例名约定 ``u{i}_res``。
+    """
+    runs = {}
+    for inst in netlist.get("instances") or []:
+        if not isinstance(inst, dict) or inst.get("kind") != "meander_hanger":
+            continue
+        m = re.search(r"u(\d+)_res$", str(inst.get("name") or ""))
+        if not m:
+            continue
+        unit = int(m.group(1))
+        ox = float(inst.get("pos_x_um") or 0.0)
+        for seg in inst.get("segments") or []:
+            if not isinstance(seg, dict) or seg.get("role") != "arm":
+                continue
+            sid = str(seg.get("id") or "")
+            if not sid.startswith("res_run") or "x0_local_um" not in seg:
+                continue
+            try:
+                k = int(sid[len("res_run"):])
+            except ValueError:
+                continue
+            a = ox + float(seg["x0_local_um"])
+            b = ox + float(seg["x1_local_um"])
+            runs.setdefault(unit, {})[k] = (min(a, b), max(a, b))
+    return runs
+
+
+def check_plan(netlist: dict) -> list[str]:
+    """按当前值复查区间桥计划。没有 ``bridges.plan`` 的旧网表返回空表。"""
+    br = netlist.get("bridges") or {}
+    plan = br.get("plan")
+    if not plan:
+        return []
+    errs = []
+    axis = next((a for a in plan.get("axes") or []
+                 if isinstance(a, dict) and a.get("param") == "L_c"), None)
+    if axis is None:
+        return ["plan 缺 L_c 轴"]
+    lo, hi = float(axis["lo_um"]), float(axis["hi_um"])
+
+    cur_vals = [float(inst["coupling_length_um"])
+                for inst in netlist.get("instances") or []
+                if isinstance(inst, dict) and inst.get("kind") == "meander_hanger"
+                and inst.get("coupling_length_um") is not None]
+    if not cur_vals:
+        return ["网表实例缺 coupling_length_um，无法核对 L_c"]
+    tol = 1e-3                       # µm；桥座本来就贴边界，容纳浮点与 6 位取整
+    for cur in cur_vals:
+        if not (lo - tol <= cur <= hi + tol):
+            errs.append(f"当前 L_c={cur:g} 不在区间 [{lo:g},{hi:g}]，需重导")
+
+    edge = float(plan.get("edge_um") or 0.0)
+    sizes = br.get("sizes") or {}
+    seeds = br.get("seeds") or []
+    bus_seeds = [s for s in seeds if s.get("grid") == "segment_fixed_pitch"]
+    arm_seeds = [s for s in seeds if s.get("unit") is not None]
+    bus_key = bus_seeds[0]["size_key"] if bus_seeds else None
+    a_bus = (0.5 * float(sizes[bus_key]["a"])
+             if bus_key in sizes else None)
+
+    keep = []
+    if a_bus is not None:
+        for ko in br.get("keepouts") or []:
+            if ko.get("kind") != "coupling":
+                continue
+            x0, x1 = sorted((float(ko["x0_um"]), float(ko["x1_um"])))
+            keep.append((x0 - a_bus - edge, x1 + a_bus + edge))
+        for seg in netlist.get("segments") or []:
+            if seg.get("role") != "stub":
+                continue
+            xj, r = float(seg["xj_um"]), float(seg["R_um"])
+            half = r + a_bus + edge
+            keep.append((xj - half, xj + half))
+
+    for sd in bus_seeds:
+        key = str(sd["size_key"])
+        if key not in sizes:
+            errs.append(f"bridges.sizes 缺 {key}")
+            continue
+        s0 = float(sd["seed"]["s0_um"])
+        p = float(sd.get("pitch") or 0.0)
+        n = int(sd.get("n") or 0)
+        for k in range(n):
+            x = s0 + k * p
+            for a, b in keep:
+                if a + tol < x < b - tol:
+                    errs.append(
+                        f"总线桥座 {x:.2f} 落在禁区 [{a:.2f},{b:.2f}]"
+                        f"（{sd.get('segment')}）")
+                    break
+
+    runs = _current_arm_runs(netlist)
+    for sd in arm_seeds:
+        seg = str(sd.get("segment") or "")
+        if "_run" not in seg:
+            continue
+        try:
+            k = int(seg.split("_run", 1)[1].split("_", 1)[0])
+        except ValueError:
+            continue
+        iv = runs.get(sd.get("unit"), {}).get(k)
+        if iv is None:
+            errs.append(f"臂桥种子 {seg} 找不到当前运行段")
+            continue
+        key = str(sd["size_key"])
+        if key not in sizes:
+            errs.append(f"bridges.sizes 缺 {key}")
+            continue
+        a = 0.5 * float(sizes[key]["a"])
+        s0 = float(sd["seed"]["s0_um"])
+        p = float(sd.get("pitch") or 0.0)
+        n = int(sd.get("n") or 0)
+        for kk in range(n):
+            x = s0 + kk * p
+            left = (x - a) - iv[0]
+            right = iv[1] - (x + a)
+            if left < edge - tol:
+                errs.append(f"臂桥座 {x:.2f} 左端净距 {left:.2f} < {edge:g}（{seg}）")
+            if right < edge - tol:
+                errs.append(f"臂桥座 {x:.2f} 右端净距 {right:.2f} < {edge:g}（{seg}）")
+    return errs
+
+
+
 # ---------------- replica_groups：模板 + DuplicateAlongLine ----------------
 # 与 exporters/netlist.py 的同名校验保持一份独立实现：本文件要能单文件
 # 拷到建模机运行，不能 import Qaotu。
@@ -3564,6 +3691,10 @@ def main(argv=None) -> int:
     ap.add_argument("--no-fillet", action="store_true",
                     help="仅 --netlist：跳过 unite 后的 1.5 µm 特征类倒角")
     ap.add_argument("--check", action="store_true", help="only validate the JSON")
+    ap.add_argument("--check-plan", dest="check_plan", action="store_true",
+                    help="按当前 L_c 复查 bridges.plan（区间/禁区/臂端净距）；旧网表直接通过")
+    ap.add_argument("--require-plan", dest="require_plan", action="store_true",
+                    help="要求网表带 bridges.plan，否则报错退出")
     ap.add_argument("--check-api", action="store_true",
                     help="only check the local pyaedt API (no AEDT)")
     ap.add_argument("--dry-run", action="store_true", help="print the plan, no AEDT")
@@ -3692,6 +3823,21 @@ def _main_netlist(args) -> int:
             print("  -", e)
         return 1
     print(f"[check] netlist ok: {len(data['instances'])} instances")
+    plan = (data.get("bridges") or {}).get("plan")
+    plan_errs = []
+    if getattr(args, "require_plan", False) and not plan:
+        plan_errs.append("--require-plan：网表没有 bridges.plan")
+    if plan:
+        # 区间网表构建前一律按当前值复查；只读网表，不连 AEDT。
+        plan_errs.extend(check_plan(data))
+    if plan_errs:
+        print(f"[plan] {len(plan_errs)} problem(s):")
+        for e in plan_errs[:40]:
+            print("  -", e)
+        return 1
+    if getattr(args, "check_plan", False):
+        print("[plan] ok: 桥座在区间内" if plan else "[plan] 网表没有 plan，跳过")
+        return 0
     if args.check:
         return 0
     if args.dry_run:

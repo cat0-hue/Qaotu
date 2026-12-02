@@ -227,10 +227,29 @@ def main(argv=None) -> int:
                     help="exact=逐单元布桥(0误差)；template=u0模板复制(快)")
     ap.add_argument("--no-cache", action="store_true",
                     help="不复用布桥布局缓存，强制重新计算")
+    ap.add_argument("--coupling-range", default=None,
+                    help="lo:hi，显式开启区间桥计划（一套桥座覆盖该 L_c 区间）")
+    ap.add_argument("--bridge-edge-um", type=float,
+                    default=spec.BRIDGE_EDGE_CLEAR_UM,
+                    help="区间计划的桥板到禁区净距 µm，默认 12")
+    ap.add_argument("--plan-anchor", type=float, default=None,
+                    help="区间计划的锚点 L_c µm；缺省取 spec.COUPLING_LENGTHS")
     ap.add_argument("--out", default=None, help="缺省 out/u<units>_netlist.json")
     ap.add_argument("--netlist", nargs="?", const="AUTO", default=None,
                     help="已退役：网表是唯一输出，本参数被忽略")
     args = ap.parse_args(argv)
+
+    plan_range = None
+    if args.coupling_range:
+        try:
+            _lo, _hi = args.coupling_range.split(":")
+            plan_range = (float(_lo), float(_hi))
+        except ValueError:
+            print(f"[参数] --coupling-range 需要 lo:hi，收到 {args.coupling_range!r}")
+            return 2
+        if not plan_range[0] < plan_range[1]:
+            print(f"[参数] --coupling-range 需要 lo<hi，收到 {args.coupling_range!r}")
+            return 2
 
     res_lengths = None
     freqs = None
@@ -295,7 +314,10 @@ def main(argv=None) -> int:
         return 3
 
     data = export_netlist(design, bridges=True, bridge_mode=args.bridge_mode,
-                          use_cache=not args.no_cache)
+                          use_cache=not args.no_cache,
+                          plan_range=plan_range,
+                          plan_anchor=args.plan_anchor,
+                          plan_edge_um=args.bridge_edge_um)
     out = Path(args.out) if args.out else OUT / f"u{args.units}_netlist.json"
     _write_json(data, out)
     n_bridges = sum(int(s.get("n") or 0) for s in data["bridges"].get("seeds") or [])

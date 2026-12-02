@@ -122,6 +122,16 @@ def cmd_export(args) -> int:
         }
         kwargs = dict(bridge_mode=args.bridge_mode,
                       use_cache=not getattr(args, "no_cache", False))
+        if getattr(args, "coupling_range", None):
+            try:
+                lo_s, hi_s = args.coupling_range.split(":")
+                kwargs["plan_range"] = (float(lo_s), float(hi_s))
+            except ValueError:
+                print(f"[参数] --coupling-range 需要 lo:hi，收到 "
+                      f"{args.coupling_range!r}")
+                return 2
+            kwargs["plan_anchor"] = args.plan_anchor
+            kwargs["plan_edge_um"] = args.bridge_edge_um
         if design == "pf_only":
             kwargs["pf_opts"] = export_ir.merge_pf_opts(
                 overrides, n=args.n, lbus=args.lbus, l_stub=args.l_stub)
@@ -162,6 +172,11 @@ def cmd_export(args) -> int:
         argv += ["--bridges"]
     if getattr(args, "no_cache", False):
         argv += ["--no-cache"]
+    if getattr(args, "coupling_range", None):
+        argv += ["--coupling-range", args.coupling_range,
+                 "--bridge-edge-um", str(args.bridge_edge_um)]
+        if args.plan_anchor is not None:
+            argv += ["--plan-anchor", str(args.plan_anchor)]
     return export_ir.main(argv)
 
 
@@ -259,6 +274,13 @@ def main(argv=None) -> int:
                     help="exact=逐单元布桥(0误差)；template=u0模板复制(快)")
     p3.add_argument("--no-cache", action="store_true",
                     help="不复用布桥布局缓存，强制重新计算")
+    p3.add_argument("--coupling-range", default=None,
+                    help="lo:hi，显式开启区间桥计划（一套桥座覆盖该 L_c 区间）")
+    p3.add_argument("--bridge-edge-um", type=float,
+                    default=spec.BRIDGE_EDGE_CLEAR_UM,
+                    help="区间计划的桥板到禁区净距 µm，默认 12")
+    p3.add_argument("--plan-anchor", type=float, default=None,
+                    help="区间计划的锚点 L_c µm；缺省取 spec.COUPLING_LENGTHS")
     p3.add_argument("--out", default=None,
                     help="缺省 out/u<units>_netlist.json")
 
