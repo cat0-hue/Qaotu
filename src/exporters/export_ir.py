@@ -225,6 +225,8 @@ def main(argv=None) -> int:
     ap.add_argument("--bridge-mode", choices=("exact", "template"),
                     default=spec.BRIDGE_MODE,
                     help="exact=逐单元布桥(0误差)；template=u0模板复制(快)")
+    ap.add_argument("--no-cache", action="store_true",
+                    help="不复用布桥布局缓存，强制重新计算")
     ap.add_argument("--out", default=None, help="缺省 out/u<units>_netlist.json")
     ap.add_argument("--netlist", nargs="?", const="AUTO", default=None,
                     help="已退役：网表是唯一输出，本参数被忽略")
@@ -292,7 +294,8 @@ def main(argv=None) -> int:
         print("   → 请检查组件名 / 参数名 / 行名，或更新本文件的 REQUIRED_* 列表")
         return 3
 
-    data = export_netlist(design, bridges=True, bridge_mode=args.bridge_mode)
+    data = export_netlist(design, bridges=True, bridge_mode=args.bridge_mode,
+                          use_cache=not args.no_cache)
     out = Path(args.out) if args.out else OUT / f"u{args.units}_netlist.json"
     _write_json(data, out)
     n_bridges = sum(int(s.get("n") or 0) for s in data["bridges"].get("seeds") or [])

@@ -20,6 +20,7 @@ from shapely.geometry import Polygon
 from shapely.ops import unary_union
 
 from .. import spec
+from ..toolbox_metal import bridge_cache as BC
 from ..toolbox_metal import bridges as BR
 from ..toolbox_metal import cpw
 from .contribution import (
@@ -1034,14 +1035,33 @@ def _splice(units: list[dict], pf: dict,
     }
 
 
+_CACHE_WARNED = False
+
+
 def _resolve_bridges(spans: list[dict], keepouts: list[dict],
                      size_slots: dict, bridge_mode: str,
-                     first_unit=None) -> dict:
+                     first_unit=None, use_cache=True, cache_dir=None) -> dict:
     """把组件声明的桥跨度解析成种子（原 ``_bridge_seeds`` 的通用版）。
 
     总线 / 支节 / 谐振器一律按 span 顺序处理，尺寸取自声明的 ``size_slots``；
     不再按组件名或 PF 参数分支。输出结构与旧实现逐字段相同。
+
+    ``use_cache`` 时按全部布桥输入算 key，命中直接复用缓存块；未命中照常
+    计算并写缓存。缓存只省重复计算，不改变返回结构。
     """
+    global _CACHE_WARNED
+    cache_key = None
+    if use_cache:
+        cache_key = BC.key(spans, keepouts, size_slots, bridge_mode, first_unit)
+        cached = BC.load(cache_key, cache_dir)
+        if cached is not None:
+            block = {k: v for k, v in cached.items() if k != "schema"}
+            n_seeds = len(block.get("seeds") or [])
+            seats = sum(int(s.get("n") or 0) for s in block.get("seeds") or [])
+            print(f"[bridges] cache hit {cache_key[:8]} "
+                  f"seats={seats} seeds={n_seeds}")
+            return block
+
     # 总线：整段按固定 pitch 排座（与现行布桥 ``bridge_layout`` 同一网格），
     # 再剔除落在耦合禁区（含 margin）里的座；剩下的连续座按自由区间分组，
     # 每组一颗种子 + 座数（DuplicateAlongLine 等距复制）。不重新均分，
@@ -1143,7 +1163,7 @@ def _resolve_bridges(spans: list[dict], keepouts: list[dict],
             print(f"[bridges] 槽宽 {w_ + 2 * g_:.1f} µm 没有标准桥，"
                   f"该段不声明桥：{why}")
         seeds = [sd for sd in seeds if sd["size_key"] not in dropped]
-    return {
+    block = {
         "mode": "seed_duplicate_along_line",
         "layout_mode": bridge_mode,
         "pitch_um": BR.PITCH,
@@ -1151,6 +1171,13 @@ def _resolve_bridges(spans: list[dict], keepouts: list[dict],
         "seeds": seeds,
         "keepouts": keepouts,
     }
+    if cache_key is not None:
+        if BC.store(cache_key, block, cache_dir):
+            print(f"[bridges] cache miss {cache_key[:8]} -> stored")
+        elif not _CACHE_WARNED:
+            _CACHE_WARNED = True
+            print("[bridges] 布桥缓存写入失败，本次导出继续")
+    return block
 
 
 def _declared_ports(instances: list[dict], meta_of: dict) -> list[dict]:
@@ -1483,10 +1510,11 @@ def _declared_features(instances: list[dict], meta_of: dict) -> list[dict]:
 
 def export_netlist(design=None, *, bridges: bool = True,
                    bridge_mode: str | None = None, merge_etches: bool = True,
-                   **kwargs) -> dict:
+                   use_cache: bool = True, cache_dir=None, **kwargs) -> dict:
     """从已摆好的设计序列化干净网表。不执行建模操作。
 
-    ``design is None`` 时按 ``spec`` 组装默认阵列。
+    ``design is None`` 时按 ``spec`` 组装默认阵列。``use_cache`` 只作用于
+    布桥布局：同样输入直接复用 ``bridges`` 块，默认导出字节不变。
     """
     if design is None:
         design = _default_design()
@@ -1523,7 +1551,8 @@ def export_netlist(design=None, *, bridges: bool = True,
     first_unit = units[0]["unit"] if units else None
     if bridges:
         bridge_block = _resolve_bridges(spans, keepouts, size_slots,
-                                        mode, first_unit)
+                                        mode, first_unit,
+                                        use_cache=use_cache, cache_dir=cache_dir)
     else:
         bridge_block = {"mode": "seed_duplicate_along_line",
                         "layout_mode": mode, "pitch_um": BR.PITCH,

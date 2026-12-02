@@ -26,6 +26,9 @@ out/sweep/
 ex-review-scratch/
 aedt-live-*/
 
+# 布桥布局缓存（可重建）
+src/out/.cache/
+
 # GUI 本地状态与核对报告（panel_state.json 仍受版本控制）
 src/out/panel_build_state.json
 src/out/panel_pf_params.json
