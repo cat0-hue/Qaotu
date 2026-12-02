@@ -562,6 +562,851 @@ def check_plan(netlist: dict) -> list[str]:
 
 
 
+# =====================================================================
+# 原生扫参：arith1 表达式 + 图元配方（自包含副本）
+#
+# 与 Qaotu/src/toolbox_metal/native_sweep.py 由 parity 测试逐点对照。
+# 本文件要能单文件拷到建模机运行，不能 import Qaotu；这里只做离线读取、
+# 校验与「固定操作枚举」解释，不启动 AEDT。
+#
+# 渲染端是薄解释器：图元配方只认 Draw（CreateRectangle / CreateBox /
+# CreatePolyline）和 DuplicateAlongLine；遇到未知类型直接报错，不回落成
+# 第二套多边形分解。静态几何仍走现有 sheets / local_contours，默认路径不变。
+# =====================================================================
+
+NATIVE_SCHEMA = 1
+NATIVE_GRAMMAR = {
+    "name": "arith1",
+    "version": 1,
+    "max_len": 256,
+    "max_tokens": 64,
+    "max_depth": 8,
+}
+NATIVE_AFFINE_TOL_UM = 1e-6
+NATIVE_AXIS_RE = re.compile(r"^(arm|res_length)_(\d+)$")
+NATIVE_COUPLING_RE = re.compile(
+    r"(coupling|clength|\bcl\b|l_c(oup)?|coupling_length)", re.I)
+
+#: 固定操作枚举：图元类型 → AEDT Draw 操作。
+NATIVE_DRAW_OPS = {
+    "rectangle": "CreateRectangle",
+    "box": "CreateBox",
+    "arc": "CreatePolyline",
+    "polyline": "CreatePolyline",
+}
+#: 配方级操作：Draw + DuplicateAlongLine；unite/subtract 仍由现有步骤执行。
+NATIVE_RECIPE_OPS = ("Draw", "DuplicateAlongLine")
+
+NATIVE_INVARIANTS = (
+    "ports", "features", "chips", "bridge_keepouts", "splice_keepouts",
+    "merge_groups", "fillet_classes", "merged_etches",
+)
+
+_NATIVE_TOKEN_RE = re.compile(
+    r"\s*(?:(\d+(?:\.\d+)?)|([A-Za-z_][A-Za-z0-9_]*)|([-+*/()]))")
+_NATIVE_PREC = {"+": 1, "-": 1, "*": 2, "/": 2}
+
+
+class NativeError(ValueError):
+    """原生扫参块 / 表达式 / 图元配方不合法。"""
+
+
+def _native_tokenize(expr: str) -> list:
+    if not isinstance(expr, str):
+        raise NativeError(f"expression must be a string, got {type(expr).__name__}")
+    if not expr.strip():
+        raise NativeError("expression is empty")
+    if len(expr) > NATIVE_GRAMMAR["max_len"]:
+        raise NativeError(f"expression length {len(expr)} > {NATIVE_GRAMMAR['max_len']}")
+    toks = []
+    i, n = 0, len(expr)
+    while i < n:
+        m = _NATIVE_TOKEN_RE.match(expr, i)
+        if not m or m.end() == i:
+            raise NativeError(f"illegal character {expr[i]!r}")
+        toks.append(m.group(1) or m.group(2) or m.group(3))
+        if len(toks) > NATIVE_GRAMMAR["max_tokens"]:
+            raise NativeError(f"too many tokens (> {NATIVE_GRAMMAR['max_tokens']})")
+        i = m.end()
+    return toks
+
+
+class _NativeParser:
+    def __init__(self, toks):
+        self.toks = toks
+        self.i = 0
+
+    def _peek(self):
+        return self.toks[self.i] if self.i < len(self.toks) else None
+
+    def _take(self):
+        tok = self._peek()
+        if tok is None:
+            raise NativeError("unexpected end of expression")
+        self.i += 1
+        return tok
+
+    def parse(self):
+        node = self._expr(0)
+        if self.i != len(self.toks):
+            raise NativeError(f"trailing token {self.toks[self.i]!r}")
+        return node
+
+    def _depth(self, depth):
+        if depth > NATIVE_GRAMMAR["max_depth"]:
+            raise NativeError(f"nesting > {NATIVE_GRAMMAR['max_depth']}")
+
+    def _expr(self, depth):
+        self._depth(depth)
+        node = self._term(depth + 1)
+        while self._peek() in ("+", "-"):
+            op = self._take()
+            node = ("bin", op, node, self._term(depth + 1))
+        return node
+
+    def _term(self, depth):
+        self._depth(depth)
+        node = self._factor(depth + 1)
+        while self._peek() in ("*", "/"):
+            op = self._take()
+            node = ("bin", op, node, self._factor(depth + 1))
+        return node
+
+    def _factor(self, depth):
+        self._depth(depth)
+        tok = self._take()
+        if tok == "(":
+            node = self._expr(depth + 1)
+            if self._take() != ")":
+                raise NativeError("unbalanced parenthesis")
+            return node
+        if tok == "-":
+            return ("neg", self._factor(depth + 1))
+        if tok == "+":
+            return self._factor(depth + 1)
+        if tok[0].isdigit():
+            return ("num", float(tok))
+        if tok[0].isalpha() or tok[0] == "_":
+            return ("var", tok)
+        raise NativeError(f"illegal token {tok!r}")
+
+
+def native_parse(expr: str):
+    return _NativeParser(_native_tokenize(expr)).parse()
+
+
+def _native_fmt_num(v: float) -> str:
+    v = float(v)
+    if not math.isfinite(v):
+        raise NativeError("non-finite number")
+    if abs(v) < 5e-13:
+        v = 0.0
+    s = f"{v:.12f}".rstrip("0").rstrip(".")
+    return s or "0"
+
+
+def _native_render(node, parent=0, side="left", coeff=False):
+    tag = node[0]
+    if tag == "num":
+        return _native_fmt_num(node[1]) + ("" if coeff else "um")
+    if tag == "var":
+        return node[1]
+    if tag == "neg":
+        return "-" + _native_render(node[1], 3, "right", coeff)
+    _, op, left, right = node
+    p = _NATIVE_PREC[op]
+    if op in ("+", "-"):
+        ls = _native_render(left, p, "left", False)
+        rs = _native_render(right, p, "right", False)
+    elif op == "*":
+        ls = _native_render(left, p, "left", True)
+        rs = _native_render(right, p, "right", True)
+    else:
+        ls = _native_render(left, p, "left", False)
+        rs = _native_render(right, p, "right", True)
+    if p < parent or (side == "right" and p == parent):
+        return f"({ls} {op} {rs})"
+    return f"{ls} {op} {rs}"
+
+
+def native_to_aedt(expr: str) -> str:
+    return _native_render(native_parse(expr))
+
+
+def _native_eval_node(node, variables):
+    tag = node[0]
+    if tag == "num":
+        return float(node[1])
+    if tag == "var":
+        name = node[1]
+        if name not in variables:
+            raise NativeError(f"undeclared variable {name!r}")
+        try:
+            v = float(variables[name])
+        except (TypeError, ValueError) as exc:
+            raise NativeError(f"variable {name!r} is not numeric") from exc
+        if not math.isfinite(v):
+            raise NativeError(f"variable {name!r} is not finite")
+        return v
+    if tag == "neg":
+        return -_native_eval_node(node[1], variables)
+    _, op, left, right = node
+    a = _native_eval_node(left, variables)
+    b = _native_eval_node(right, variables)
+    if op == "+":
+        out = a + b
+    elif op == "-":
+        out = a - b
+    elif op == "*":
+        out = a * b
+    else:
+        if b == 0:
+            raise NativeError("division by zero")
+        out = a / b
+    if not math.isfinite(out):
+        raise NativeError("non-finite result")
+    return out
+
+
+def native_eval(expr, variables: dict) -> float:
+    if not isinstance(expr, str):
+        return float(expr)
+    return _native_eval_node(native_parse(expr), variables)
+
+
+def native_expr_variables(expr: str) -> set:
+    out = set()
+
+    def walk(node):
+        if node[0] == "var":
+            out.add(node[1])
+        elif node[0] == "neg":
+            walk(node[1])
+        elif node[0] == "bin":
+            walk(node[2])
+            walk(node[3])
+
+    walk(native_parse(expr))
+    return out
+
+
+def native_affine_fit(samples) -> dict:
+    pts = [(float(x), float(y)) for x, y in samples]
+    if len(pts) < 2:
+        raise NativeError("affine fit needs at least 2 samples")
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    if max(xs) - min(xs) <= 1e-12:
+        raise NativeError("affine fit has no spread")
+    mx = sum(xs) / len(xs)
+    my = sum(ys) / len(ys)
+    den = sum((x - mx) ** 2 for x in xs)
+    b = sum((x - mx) * (y - my) for x, y in pts) / den
+    a = my - b * mx
+    resid = max(abs(y - (a + b * x)) for x, y in pts)
+    if resid > NATIVE_AFFINE_TOL_UM:
+        raise NativeError(
+            f"affine residual {resid:.3g} um > {NATIVE_AFFINE_TOL_UM:g} um")
+    return {"a": a, "b": b, "max_residual_um": resid}
+
+
+def native_linear_expr(a: float, b: float, param: str):
+    a, b = round(float(a), 12), round(float(b), 12)
+    if b == 0:
+        return None
+    if a == 0:
+        if b == 1:
+            return param
+        if b == -1:
+            return f"-{param}"
+        return f"{_native_fmt_num(b)} * {param}"
+    if b == 1:
+        return f"{_native_fmt_num(a)} + {param}"
+    if b == -1:
+        return f"{_native_fmt_num(a)} - {param}"
+    if b < 0:
+        return f"{_native_fmt_num(a)} - {_native_fmt_num(-b)} * {param}"
+    return f"{_native_fmt_num(a)} + {_native_fmt_num(b)} * {param}"
+
+
+def _native_canonical(obj) -> str:
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"), allow_nan=False)
+
+
+def _native_digest(obj) -> str:
+    return "sha256:" + hashlib.sha256(
+        _native_canonical(obj).encode("utf-8")).hexdigest()
+
+
+def _native_vars(netlist: dict):
+    doc = netlist.get("variables") or {}
+    if not isinstance(doc, dict):
+        raise NativeError("variables must be an object")
+    official = doc.get("official") or {}
+    incidental = doc.get("incidental") or {}
+    if not isinstance(official, dict) or not isinstance(incidental, dict):
+        raise NativeError("variables.official/incidental must be objects")
+
+    def flat(d):
+        out = {}
+        for k, v in d.items():
+            if isinstance(v, dict):
+                v = v.get("value_um")
+            try:
+                out[str(k)] = float(v)
+            except (TypeError, ValueError) as exc:
+                raise NativeError(f"variable {k!r} missing value_um") from exc
+        return out
+
+    return flat(official), flat(incidental)
+
+
+def _native_invariants(netlist: dict) -> dict:
+    splice = netlist.get("splice") or {}
+    return {
+        "ports": netlist.get("ports"),
+        "features": netlist.get("features"),
+        "chips": netlist.get("chips"),
+        "bridge_keepouts": (netlist.get("bridges") or {}).get("keepouts"),
+        "splice_keepouts": splice.get("keepouts"),
+        "merge_groups": splice.get("merge_groups"),
+        "fillet_classes": (splice.get("fillet") or {}).get("classes"),
+        "merged_etches": netlist.get("merged_etches"),
+    }
+
+
+def _native_prim_paths(prim: dict) -> list:
+    typ = prim.get("type")
+    if typ == "rectangle":
+        return [("origin", 0), ("origin", 1), ("size", 0), ("size", 1), ("z",)]
+    if typ == "box":
+        return [("origin", 0), ("origin", 1), ("origin", 2),
+                ("size", 0), ("size", 1), ("size", 2)]
+    if typ == "arc":
+        return [("center", 0), ("center", 1), ("inner",), ("outer",),
+                ("start_deg",), ("sweep_deg",), ("z",)]
+    if typ == "polyline":
+        out = [("z",)]
+        for i in range(len(prim.get("points") or [])):
+            out.extend([("points", i, 0), ("points", i, 1)])
+        return out
+    raise NativeError(f"unknown primitive type {typ!r}")
+
+
+def _native_get_path(obj: dict, path: tuple):
+    cur = obj
+    for key in path:
+        cur = cur[key]
+    return cur
+
+
+def _native_anchor(prim: dict, path: tuple):
+    return _native_get_path(prim.get("anchor") or {}, path)
+
+
+def _native_is_num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _native_check_expr(expr, values, declared, where, errors):
+    if not isinstance(expr, str):
+        errors.append(f"{where}: parameter expression must be a string")
+        return set()
+    used = set()
+    try:
+        used = native_expr_variables(expr)
+        free = used - declared
+        if free:
+            errors.append(f"{where}: free variables {sorted(free)}")
+            return used
+        native_eval(expr, values)
+    except NativeError as exc:
+        errors.append(f"{where}: {exc}")
+    return used
+
+
+def _native_check_primitive(prim, values, declared, where, errors):
+    used = set()
+    typ = prim.get("type")
+    if typ not in NATIVE_DRAW_OPS:
+        errors.append(f"{where}: unsupported primitive type {typ!r}")
+        return used
+    paths = _native_prim_paths(prim)
+    if not isinstance(prim.get("anchor"), dict):
+        errors.append(f"{where}: missing anchor values")
+        return used
+    for path in paths:
+        expr = _native_get_path(prim, path)
+        used |= _native_check_expr(
+            expr, values, declared, f"{where}.{'.'.join(map(str, path))}", errors)
+        try:
+            want = float(_native_anchor(prim, path))
+        except (KeyError, TypeError, ValueError):
+            errors.append(f"{where}: anchor missing {path}")
+            continue
+        try:
+            got = native_eval(expr, values)
+        except NativeError:
+            continue
+        if abs(got - want) > NATIVE_AFFINE_TOL_UM:
+            errors.append(
+                f"{where}.{'.'.join(map(str, path))}: anchor eval {got:.9f} "
+                f"!= {want:.9f}")
+    if typ == "arc":
+        for key in ("start_deg", "sweep_deg"):
+            expr = prim.get(key)
+            if isinstance(expr, str) and native_expr_variables(expr):
+                errors.append(f"{where}: arc angle {key} must stay constant")
+    return used
+
+
+def _native_find_metal_rect(recipes, owner, run_edge):
+    if run_edge is None:
+        return None
+    trace = next((r for r in recipes
+                  if r.get("owner") == owner and r.get("name") == f"trace_{owner}"),
+                 None)
+    if trace is None:
+        return None
+    name = f"trace_{owner}_r{run_edge}"
+    return next((p for p in trace.get("primitives") or []
+                 if p.get("name") == name), None)
+
+
+def _native_check_bridge_footprint(rec, values, netlist, recipes,
+                                   axis_ranges, edge, errors):
+    dup = rec.get("duplicate") or {}
+    n = int(dup.get("count") or 0)
+    vec = dup.get("vector") or []
+    if len(vec) != 3:
+        errors.append(f"bridge {rec.get('name')}: duplicate.vector must be 3 numbers")
+        return
+    rect = _native_find_metal_rect(recipes, rec.get("owner"), rec.get("run_edge"))
+    if rect is None:
+        errors.append(f"bridge {rec.get('name')}: host straight rectangle not found")
+        return
+    sizes = ((netlist.get("bridges") or {}).get("sizes") or {}).get(
+        str(rec.get("size_key")))
+    if sizes is None:
+        errors.append(f"bridge {rec.get('name')}: bridges.sizes missing {rec.get('size_key')}")
+        return
+    a = float(sizes.get("a") or 0.0)
+    b = float(sizes.get("b") or 0.0)
+    owner = rec.get("owner") or ""
+    inst = next((i for i in netlist.get("instances") or []
+                 if isinstance(i, dict) and i.get("name") == owner), None)
+    if inst is None:
+        errors.append(f"bridge {rec.get('name')}: owner {owner!r} not in instances")
+        return
+    if abs(float(inst.get("orientation_deg") or 0.0)) > 1e-9:
+        errors.append(f"bridge {rec.get('name')}: native footprint supports 0 deg only")
+        return
+    ox0 = float(inst.get("pos_x_um") or 0.0)
+    oy0 = float(inst.get("pos_y_um") or 0.0)
+    plate = rec["primitives"][0]
+    for param, rng in axis_ranges.items():
+        for value in (rng["lo_um"], rng["hi_um"]):
+            vals = dict(values)
+            vals[param] = value
+            try:
+                ox = ox0 + native_eval(rect["origin"][0], vals)
+                ow = native_eval(rect["size"][0], vals)
+                oy = oy0 + native_eval(rect["origin"][1], vals)
+                oh = native_eval(rect["size"][1], vals)
+                px = native_eval(plate["origin"][0], vals)
+                py = native_eval(plate["origin"][1], vals)
+                pitch = (native_eval(vec[0], vals)
+                         if isinstance(vec[0], str) else float(vec[0]))
+            except NativeError as exc:
+                errors.append(f"bridge {rec.get('name')} @{value}: {exc}")
+                continue
+            left, right = ox, ox + ow
+            run_y = oy + 0.5 * oh
+            for k in range(n):
+                x = px + 0.5 * a + k * pitch
+                if x - 0.5 * a < left + edge - 1e-3:
+                    errors.append(
+                        f"bridge {rec.get('name')} @{value}: seat {x:.2f} left < {edge:g}")
+                    break
+                if x + 0.5 * a > right - edge + 1e-3:
+                    errors.append(
+                        f"bridge {rec.get('name')} @{value}: seat {x:.2f} right < {edge:g}")
+                    break
+            if abs(py + 0.5 * b - run_y) > 1e-6:
+                errors.append(
+                    f"bridge {rec.get('name')} @{value}: y off run centerline {run_y:.3f}")
+
+
+def check_native(netlist: dict) -> list:
+    """离线校验 native_sweep 图元配方。空列表 = 通过；旧网表直接通过。"""
+    block = netlist.get("native_sweep")
+    if not block:
+        return []
+    errs = []
+    if not isinstance(block, dict):
+        return ["native_sweep must be an object"]
+    if block.get("schema") != NATIVE_SCHEMA:
+        errs.append(f"native_sweep.schema={block.get('schema')!r}, want {NATIVE_SCHEMA}")
+    if block.get("grammar") != NATIVE_GRAMMAR:
+        errs.append("native_sweep.grammar does not match build_hfss copy")
+    if (block.get("units") or {}).get("length") not in ("um", "µm"):
+        errs.append("native_sweep.units.length must be um")
+    axes = block.get("axes")
+    if not isinstance(axes, list) or not axes:
+        return errs + ["native_sweep.axes must be non-empty"]
+    recipes = block.get("recipes")
+    if not isinstance(recipes, list) or not recipes:
+        return errs + ["native_sweep.recipes must be non-empty"]
+    try:
+        official, incidental = _native_vars(netlist)
+    except NativeError as exc:
+        return errs + [str(exc)]
+    values = dict(incidental)
+    values.update(official)
+    declared = set(values)
+    if block.get("variables_digest") != _native_digest(netlist.get("variables") or {}):
+        errs.append("variables_digest mismatch")
+
+    axis_params = set()
+    axis_ranges = {}
+    for ax in axes:
+        if not isinstance(ax, dict):
+            errs.append("axis is not an object")
+            continue
+        param = str(ax.get("param") or "")
+        m = NATIVE_AXIS_RE.match(param)
+        if not m:
+            errs.append(f"invalid axis name {param!r}")
+            continue
+        if param in axis_params:
+            errs.append(f"duplicate axis {param}")
+        axis_params.add(param)
+        kind, unit = m.group(1), int(m.group(2))
+        if ax.get("kind") != kind:
+            errs.append(f"{param}: kind must be {kind!r}")
+        if int(ax.get("unit", -1)) != unit:
+            errs.append(f"{param}: unit mismatch")
+        if param not in official:
+            errs.append(f"{param}: missing from variables.official")
+        try:
+            lo, hi = float(ax["lo_um"]), float(ax["hi_um"])
+            anchor = float(ax["anchor_um"])
+        except (KeyError, TypeError, ValueError):
+            errs.append(f"{param}: missing lo_um/hi_um/anchor_um")
+            continue
+        if not lo <= anchor <= hi:
+            errs.append(f"{param}: anchor outside envelope")
+        samples = [float(v) for v in ax.get("samples") or []]
+        if len(samples) < 3:
+            errs.append(f"{param}: fewer than 3 samples")
+        elif not (min(samples) <= lo + 1e-6 and max(samples) >= hi - 1e-6):
+            errs.append(f"{param}: samples do not cover envelope")
+        elif not any(abs(v - anchor) <= 1e-6 for v in samples):
+            errs.append(f"{param}: samples miss anchor")
+        if ax.get("affine_ok") is not True:
+            errs.append(f"{param}: affine_ok must be true")
+        if float(ax.get("max_residual_um", 1e9)) > NATIVE_AFFINE_TOL_UM:
+            errs.append(f"{param}: residual too large")
+        if NATIVE_COUPLING_RE.search(param):
+            errs.append(f"{param}: L_c axis is forbidden")
+        axis_ranges[param] = {"lo_um": lo, "hi_um": hi}
+
+    for p in netlist.get("ports") or []:
+        f = (p or {}).get("formula") or {}
+        for key in ("x_end_um", "y_um", "width_um", "gap_um"):
+            v = f.get(key)
+            if _native_is_num(v) and math.isfinite(float(v)):
+                continue
+            errs.append(f"port {(p or {}).get('name')}: formula.{key} must be numeric")
+        if "expr" in (p or {}):
+            errs.append(f"port {(p or {}).get('name')}: port expressions are not allowed")
+    for feat in netlist.get("features") or []:
+        xy = (feat or {}).get("xy")
+        if not (isinstance(xy, (list, tuple)) and len(xy) == 2
+                and all(_native_is_num(v) and math.isfinite(float(v)) for v in xy)):
+            errs.append(f"feature {(feat or {}).get('class')}: xy must be finite")
+        if "expr" in (feat or {}):
+            errs.append(f"feature {(feat or {}).get('class')}: feature expressions are not allowed")
+
+    used = set()
+    for rec in recipes:
+        if not isinstance(rec, dict):
+            errs.append("recipe is not an object")
+            continue
+        rname = rec.get("name") or "<unnamed>"
+        if rec.get("frame") not in ("local", "global"):
+            errs.append(f"{rname}: frame must be local/global")
+        prims = rec.get("primitives")
+        if not isinstance(prims, list) or not prims:
+            errs.append(f"{rname}: primitives must be non-empty")
+            continue
+        for pi, prim in enumerate(prims):
+            if not isinstance(prim, dict):
+                errs.append(f"{rname}: primitives[{pi}] is not an object")
+                continue
+            used |= _native_check_primitive(
+                prim, values, declared, f"{rname}.{prim.get('name', pi)}", errs)
+
+    param_count = 0
+    expr_count = 0
+    for rec in recipes:
+        for prim in rec.get("primitives") or []:
+            try:
+                paths = _native_prim_paths(prim)
+            except NativeError:
+                continue          # 已由 _native_check_primitive 报未知类型
+            for path in paths:
+                param_count += 1
+                expr = _native_get_path(prim, path)
+                if isinstance(expr, str):
+                    try:
+                        if native_expr_variables(expr):
+                            expr_count += 1
+                    except NativeError:
+                        pass          # 已由 _native_check_primitive 报错
+    if int(block.get("param_count", -1)) != param_count:
+        errs.append(f"param_count={block.get('param_count')} != {param_count}")
+    if int(block.get("expr_count", -1)) != expr_count:
+        errs.append(f"expr_count={block.get('expr_count')} != {expr_count}")
+    dead = axis_params - used
+    if dead:
+        errs.append(f"dead variables: {sorted(dead)}")
+
+    seeds = (netlist.get("bridges") or {}).get("seeds") or []
+    seats = 0
+    bridge_recipes = [r for r in recipes if r.get("frame") == "global"]
+    for rec in bridge_recipes:
+        dup = rec.get("duplicate") or {}
+        n = int(dup.get("count") or 0)
+        if n <= 0:
+            errs.append(f"bridge {rec.get('name')}: duplicate.count must be positive")
+            continue
+        seats += n
+        seg = str(rec.get("segment") or "")
+        sd = next((s for s in seeds if isinstance(s, dict)
+                   and str(s.get("segment")) == seg), None)
+        if sd is None:
+            errs.append(f"bridge {rec.get('name')}: seed {seg!r} not in netlist")
+            continue
+        if int(sd.get("n") or 0) != n:
+            errs.append(f"bridge {rec.get('name')}: n={n} != netlist {sd.get('n')}")
+        plate = rec["primitives"][0] if rec.get("primitives") else {}
+        try:
+            sd_seed = sd.get("seed") or {}
+            got_x = (native_eval(plate["origin"][0], values)
+                     + 0.5 * native_eval(plate["size"][0], values))
+            got_y = (native_eval(plate["origin"][1], values)
+                     + 0.5 * native_eval(plate["size"][1], values))
+            if abs(got_x - float(sd_seed["s0_um"])) > 1e-6:
+                errs.append(f"bridge {rec.get('name')}: anchor x {got_x:.6f} != s0")
+            if abs(got_y - float(sd_seed["y_um"])) > 1e-6:
+                errs.append(f"bridge {rec.get('name')}: anchor y {got_y:.6f} != y")
+        except (KeyError, TypeError, ValueError, NativeError) as exc:
+            errs.append(f"bridge {rec.get('name')}: anchor position eval failed {exc}")
+        edge = float(block.get("bridge_edge_um") or 12.0)
+        _native_check_bridge_footprint(
+            rec, values, netlist, recipes, axis_ranges, edge, errs)
+
+    total_seats = sum(int(sd.get("n") or 0) for sd in seeds if isinstance(sd, dict))
+    seat_block = block.get("seats") or {}
+    if int(seat_block.get("total", -1)) != total_seats:
+        errs.append(f"seats.total={seat_block.get('total')} != netlist {total_seats}")
+    if seat_block.get("unit") is not None and int(seat_block["unit"]) != seats:
+        errs.append(f"seats.unit={seat_block['unit']} != bridge recipes {seats}")
+    inv = _native_invariants(netlist)
+    for key in NATIVE_INVARIANTS:
+        want = (block.get("audit") or {}).get(key)
+        if want is not None and want != _native_digest(inv.get(key)):
+            errs.append(f"audit.{key} mismatch")
+    return errs
+
+
+def native_summary(netlist: dict) -> list:
+    """``--dry-run`` 的原生扫参摘要 + 固定操作序列。"""
+    block = netlist.get("native_sweep")
+    if not block:
+        return []
+    out = []
+    counts = {}
+    for rec in block.get("recipes") or []:
+        frame = rec.get("frame")
+        for prim in rec.get("primitives") or []:
+            op = NATIVE_DRAW_OPS.get(prim.get("type"))
+            counts[op] = counts.get(op, 0) + 1
+        dup = rec.get("duplicate") or {}
+        out.append(
+            f"[native] {rec.get('name')}: Draw {len(rec.get('primitives') or [])} 个图元"
+            f"（{frame}）"
+            + (f" + DuplicateAlongLine {dup.get('count')} 份" if dup else ""))
+    seats = block.get("seats") or {}
+    out.insert(0, f"[native] schema {block.get('schema')}  图元 {sum(counts.values())} "
+                  f"（{', '.join(f'{k}x{v}' for k, v in sorted(counts.items()))}）  "
+                  f"参数 {block.get('param_count')}  随变量 {block.get('expr_count')}  "
+                  f"桥座 {seats.get('unit')}/{seats.get('total')}  "
+                  f"指纹 {block.get('fingerprint', '')[:23]}")
+    for ax in block.get("axes") or []:
+        out.append(f"[native] 轴 {ax.get('param')} "
+                   f"[{ax.get('lo_um'):g}, {ax.get('hi_um'):g}] 锚 {ax.get('anchor_um'):g} µm  "
+                   f"残差 {ax.get('max_residual_um'):.3g} µm")
+    return out
+
+
+def _apply_native_variables(netlist: dict) -> dict:
+    """离线整理 AEDT 变量；只校验，不连接 AEDT。"""
+    block = netlist.get("native_sweep")
+    if not block:
+        return {"native": False, "ok": True, "errors": [],
+                "variables": {}, "axes": [], "param_count": 0, "expr_count": 0}
+    errs = check_native(netlist)
+    try:
+        official, incidental = _native_vars(netlist)
+    except NativeError as exc:
+        official, incidental = {}, {}
+        errs = errs + [str(exc)]
+    variables = dict(incidental)
+    variables.update(official)
+    return {
+        "native": True,
+        "ok": not errs,
+        "errors": errs,
+        "variables": variables,
+        "axes": [{"param": a.get("param"), "lo_um": a.get("lo_um"),
+                  "hi_um": a.get("hi_um"), "anchor_um": a.get("anchor_um")}
+                 for a in block.get("axes") or []],
+        "param_count": int(block.get("param_count") or 0),
+        "expr_count": int(block.get("expr_count") or 0),
+    }
+
+
+# ---------------- 图元配方 → AEDT Draw（固定操作枚举） ----------------
+
+def _native_affine_expr(offset_expr: str, b: float, scale_expr: str) -> str:
+    """``offset_expr + b * scale_expr``，保持 arith1 可解析。"""
+    if abs(b) < 5e-13:
+        return offset_expr
+    if abs(b - 1.0) < 5e-13:
+        return f"({offset_expr}) + ({scale_expr})"
+    if abs(b + 1.0) < 5e-13:
+        return f"({offset_expr}) - ({scale_expr})"
+    return f"({offset_expr}) + {_native_fmt_num(b)} * ({scale_expr})"
+
+
+def _native_arc_points(prim: dict):
+    """环形/扇形扇区 → ``(points, kinds)``，坐标仍是 arith1 表达式。"""
+    cx, cy = prim["center"]
+    ri, ro = prim["inner"], prim["outer"]
+    a0 = math.radians(native_eval(prim["start_deg"], {}))
+    sw = math.radians(native_eval(prim["sweep_deg"], {}))
+    am = a0 + 0.5 * sw
+    a1 = a0 + sw
+    z = prim["z"]
+
+    def pt(radius, ang):
+        return [_native_affine_expr(cx, math.cos(ang), radius),
+                _native_affine_expr(cy, math.sin(ang), radius),
+                z]
+
+    outer = [pt(ro, a0), pt(ro, am), pt(ro, a1)]
+    inner_zero = abs(native_eval(ri, {})) < 5e-13
+    if inner_zero:
+        return [[cx, cy, z]] + outer, ["Line", "Arc"] + ["Line"]
+    inner = [pt(ri, a1), pt(ri, am), pt(ri, a0)]
+    return outer + inner, ["Arc", "Line", "Arc"]
+
+
+def _native_build_primitive(hfss, recipe: dict, prim: dict) -> str:
+    """按固定枚举调 raw Draw；未知类型直接报错。"""
+    typ = prim.get("type")
+    op = NATIVE_DRAW_OPS.get(typ)
+    if op is None:
+        raise NativeError(f"{recipe.get('name')}.{prim.get('name')}: "
+                          f"unsupported op {typ!r}")
+    name = f"{recipe.get('name')}_{prim.get('name')}"
+    modeler = hfss.modeler
+    if prim.get("name") == "plate":
+        name = f"{recipe.get('name')}_plate"
+    if typ == "rectangle":
+        return _raw_create_rectangle(
+            modeler,
+            [native_to_aedt(prim["origin"][0]),
+             native_to_aedt(prim["origin"][1]),
+             native_to_aedt(prim["z"])],
+            [native_to_aedt(prim["size"][0]),
+             native_to_aedt(prim["size"][1])],
+            name)
+    if typ == "box":
+        return _raw_create_box(
+            modeler,
+            [native_to_aedt(prim["origin"][0]),
+             native_to_aedt(prim["origin"][1]),
+             native_to_aedt(prim["origin"][2])],
+            [native_to_aedt(prim["size"][0]),
+             native_to_aedt(prim["size"][1]),
+             native_to_aedt(prim["size"][2])],
+            name, prim.get("material"))
+    if typ == "polyline":
+        pts = [(native_to_aedt(p[0]), native_to_aedt(p[1]), native_to_aedt(prim["z"]))
+               for p in prim.get("points") or []]
+        made = modeler.create_polyline(pts, close_surface=bool(prim.get("closed", True)),
+                                       cover_surface=True, name=name)
+        return getattr(made, "name", name)
+    if typ == "arc":
+        pts, kinds = _native_arc_points(prim)
+        # G1 已用 create_polyline 验证带单位的表达式顶点；弧段走同一入口。
+        made = modeler.create_polyline(
+            [tuple(native_to_aedt(v) if k < 2 else native_to_aedt(v)
+                   for k, v in enumerate(p)) for p in pts],
+            segment_type=kinds, cover_surface=True,
+            close_surface=True, name=name)
+        return getattr(made, "name", name)
+    raise NativeError(f"unsupported op {typ!r}")
+
+
+def build_native_recipes(hfss, netlist: dict) -> int:
+    """把图元配方逐条画进 AEDT。只在显式 native_sweep 网表上调用。
+
+    每张配方先用实例相对 CS（local）或 Global（桥），再按固定枚举 Draw；
+    有 duplicate 的配方最后 DuplicateAlongLine。失败即停，不回落。
+    """
+    block = netlist.get("native_sweep")
+    if not block:
+        return 0
+    errs = check_native(netlist)
+    if errs:
+        raise NativeError("native_sweep check failed: " + "; ".join(errs[:8]))
+    prep = _apply_native_variables(netlist)
+    for name, value in prep["variables"].items():
+        hfss[name] = f"{float(value):.12g}um"
+    insts = {i["name"]: i for i in netlist.get("instances") or []}
+    built = 0
+    for rec in block.get("recipes") or []:
+        frame = rec.get("frame")
+        if frame == "local":
+            inst = insts.get(rec.get("owner"))
+            if inst is None:
+                raise NativeError(f"recipe {rec.get('name')}: owner not found")
+            z = float(inst.get("z_um", 0.0))
+            _set_wcs(hfss, _instance_cs(hfss, inst, z))
+        elif frame == "global":
+            _set_wcs(hfss, "Global")
+        else:
+            raise NativeError(f"recipe {rec.get('name')}: unsupported frame {frame!r}")
+        names = [_native_build_primitive(hfss, rec, prim)
+                 for prim in rec.get("primitives") or []]
+        dup = rec.get("duplicate")
+        if dup:
+            vec = [native_to_aedt(v) if isinstance(v, str) else f"{float(v):.12g}um"
+                   for v in dup.get("vector") or []]
+            _duplicate_along_line(hfss.modeler, names, vec, int(dup.get("count") or 0))
+            built += int(dup.get("count") or 0)
+        else:
+            built += 1
+    _set_wcs(hfss, "Global")
+    return built
+
+
+
 # ---------------- replica_groups：模板 + DuplicateAlongLine ----------------
 # 与 exporters/netlist.py 的同名校验保持一份独立实现：本文件要能单文件
 # 拷到建模机运行，不能 import Qaotu。
@@ -3874,6 +4719,8 @@ def main(argv=None) -> int:
     ap.add_argument("--check", action="store_true", help="only validate the JSON")
     ap.add_argument("--check-plan", dest="check_plan", action="store_true",
                     help="按当前 L_c 复查 bridges.plan（区间/禁区/臂端净距）；旧网表直接通过")
+    ap.add_argument("--check-native", dest="check_native", action="store_true",
+                    help="离线校验 native_sweep 图元配方（表达式/锚点/包络/桥座）；旧网表直接通过")
     ap.add_argument("--require-plan", dest="require_plan", action="store_true",
                     help="要求网表带 bridges.plan，否则报错退出")
     ap.add_argument("--check-api", action="store_true",
@@ -4004,6 +4851,22 @@ def _main_netlist(args) -> int:
             print("  -", e)
         return 1
     print(f"[check] netlist ok: {len(data['instances'])} instances")
+    native_errs = check_native(data)
+    if native_errs:
+        print(f"[native] {len(native_errs)} problem(s):")
+        for e in native_errs[:40]:
+            print("  -", e)
+        return 1
+    if getattr(args, "check_native", False):
+        if data.get("native_sweep"):
+            prep = _apply_native_variables(data)
+            print(f"[native] ok: 变量 {sorted(prep['variables'])}  "
+                  f"图元 {sum(len(r.get('primitives') or []) for r in data['native_sweep'].get('recipes') or [])}  "
+                  f"参数 {prep['param_count']}  随变量 {prep['expr_count']}  "
+                  f"轴 {len(prep['axes'])}")
+        else:
+            print("[native] 没有 native_sweep，按数值锚点建静态模型")
+        return 0
     plan = (data.get("bridges") or {}).get("plan")
     plan_errs = []
     if getattr(args, "require_plan", False) and not plan:
@@ -4022,6 +4885,8 @@ def _main_netlist(args) -> int:
     if args.check:
         return 0
     if args.dry_run:
+        for line in native_summary(data):
+            print(line)
         render_netlist(data, cfg={"raw_etch": args.raw_etch,
                                   "fillet_batch": args.fillet_batch,
                                   "fillet_fast_table": args.fillet_fast_table,

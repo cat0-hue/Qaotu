@@ -1728,7 +1728,8 @@ def export_netlist(design=None, *, bridges: bool = True,
                    use_cache: bool = True, cache_dir=None,
                    plan_range=None, plan_anchor=None,
                    plan_edge_um=None, contract_v2: bool = False,
-                   **kwargs) -> dict:
+                   native_axes=None, native_samples=None,
+                   native_edge_um=None, **kwargs) -> dict:
     """从已摆好的设计序列化干净网表。不执行建模操作。
 
     ``design is None`` 时按 ``spec`` 组装默认阵列。``use_cache`` 只作用于
@@ -1736,6 +1737,11 @@ def export_netlist(design=None, *, bridges: bool = True,
     ``plan_range=(lo, hi)`` 显式开启区间桥计划，默认不启用。
     ``contract_v2`` 或任一组件声明 ``schema >= 2`` 时启用声明路径：网表写
     ``version: 2`` 和 ``declarations`` 块；默认仍 ``version: 1``。
+
+    ``native_axes`` / ``native_samples`` 显式开启原生扫参：样本是调用方在
+    包络上预先导出的 ``{param: [(value_um, netlist), ...]}``。导出端据此
+    生成图元配方（rectangle/box/arc）。默认 ``variables: {}``、无
+    ``native_sweep``，输出逐字节不变。
     """
     if design is None:
         design = _default_design()
@@ -1872,6 +1878,11 @@ def export_netlist(design=None, *, bridges: bool = True,
     if merge_etches:
         data["merged_etches"] = _merge_etches_impl(instances, hygiene_block,
                                                    meta_of)
+    if native_axes:
+        from ..toolbox_metal import native_sweep as NS
+        built = NS.build_block(data, native_samples or {}, native_axes,
+                               bridge_edge_um=native_edge_um)
+        NS.attach(data, built)
     errs = check_netlist_contract(data)
     if errs:
         raise ValueError("网表合同失败: " + "; ".join(errs))
@@ -2060,6 +2071,10 @@ def check_netlist_contract(data: dict) -> list[str]:
     bad: list[str] = []
     for rule in CR.EXPORT_RULES:
         bad.extend(EXPORT_CHECKS[rule.id](data))
+    # 原生扫参不占用 E 规则号：它是 opt-in 的 N 系列合同，只在块存在时校验。
+    if "native_sweep" in data:
+        from ..toolbox_metal import native_sweep as NS
+        bad.extend(NS.validate(data.get("native_sweep"), data))
     return bad
 
 

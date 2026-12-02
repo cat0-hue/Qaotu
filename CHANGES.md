@@ -1,5 +1,37 @@
 # 变更说明
 
+## 2026-12-02 原生扫参：图元配方（opt-in）
+
+- 新增 `toolbox_metal/native_sweep.py`（纯标准库，不 import QM/AEDT）：
+  `arith1` 文法、`parse` / `eval` / `to_aedt`、仿射拟合与锚点校验、
+  图元配方（`rectangle` / `box` / `arc` / `polyline`）、`native_sweep`
+  块与指纹。`to_aedt` 给长度常数补 `um`（如 `arm_0 + 1000um`），乘除
+  系数保持无量纲（如 `0.5 * arm_0 - 1000um`）。
+- 图元配方按特征落图元，不按折线点逐点变量化：谐振器直段 → 矩形，
+  90° 弯 → 环形扇区（一次弧段 polyline），耦合段 → 矩形，臂桥 →
+  矩形顶板 + `box` 桥墩。PF、端口、Cbit/Flip/Moat、`merged_etches`
+  仍是静态几何，继续走现有 `sheets` / `local_contours`。
+- `export_netlist(native_axes=..., native_samples=...)` 显式开启；
+  默认仍是 `variables: {}`、无 `native_sweep`，三份交付网表逐字节不变
+  （u10 `3456f924…`、sample `9ceedf96…`、swapped `0de7492a…`），
+  571 座不变。第一版只开放臂长/腔长 `arm_i` / `res_length_i`；`L_c`
+  轴拒绝。
+- 桥：每段固定 `n` / `size_key`，位置 `s0` / `y` 写成图元参数表达式；
+  `DuplicateAlongLine` 的 count 固定。离线检查覆盖包络两端座数、宿主
+  直段净距和 y 中心线。
+- `out/build_hfss.py` 自包含副本：`--check-native` 离线校验、
+  `--dry-run` 打印固定操作枚举（Draw / DuplicateAlongLine）摘要；
+  `build_native_recipes` 按 `CreateRectangle` / `CreateBox` /
+  `create_polyline` 建图元，未知类型直接报错，不回落成第二套多边形分解。
+- `cli/run.py`、`exporters/export_ir.py` 新增 `--native-sweep`、
+  `--native-axis`、`--native-unit`、`--native-lo`、`--native-hi`、
+  `--native-anchor`；与 `--contract-v2` 并存，默认导出不变。
+- 导出端声明化后，native 样本仍走同一个 `export_netlist`（按
+  `metadata["qaotu"]` 声明分派），不回退成按 kind 分派。
+- 新增 `tests/test_native_sweep.py` 并加入 `run_all.py` 的 SLOW。
+- 未做（留内网）：G2 变量更新后 unite / 倒角是否仍有效；G3 `L_c`
+  条件轴。
+
 ## 2026-12-02 合同 v2 P4：渲染端按 role/sheets/joins
 
 - `build_hfss.check_netlist` R05 已按 `role=bus_host`；`_purcell_filter`、

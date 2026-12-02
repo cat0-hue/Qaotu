@@ -118,6 +118,21 @@ BRIDGE_CACHE_SCHEMA = 1
 BRIDGE_EDGE_CLEAR_UM = 12.0
 # 区间桥计划 plan 块 schema
 BRIDGE_PLAN_SCHEMA = 1
+
+# ---------------------------------------------------------------- 原生扫参（opt-in）
+# 默认导出不写 native_sweep、variables 仍为 {}。只有显式请求才生成。
+NATIVE_SWEEP_SCHEMA = 1
+NATIVE_GRAMMAR = {
+    "name": "arith1",
+    "version": 1,
+    "max_len": 256,
+    "max_tokens": 64,
+    "max_depth": 8,
+}
+NATIVE_AFFINE_TOL_UM = 1e-6
+# 第一版开放轴：臂长 arm_i / 腔长 res_length_i。L_c 会平移 Q 层，默认禁止。
+NATIVE_AXIS_KINDS = ("arm", "res_length")
+NATIVE_L_C_ALLOWED = False
 OUT_NETLIST = f"out/u{UNITS}_netlist.json"   # 跟着 UNITS 走，例如 u10_netlist.json
 PORT_PINS = [("pf", "p1", 50.0), ("pf", "p2", 50.0)]
 
