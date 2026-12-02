@@ -1,8 +1,7 @@
 # 13 · 区间桥计划（设计与实施计划）
 
-> 状态：v1 已合并 main（`966e38a`，合并提交 `e48dbb8`）；v2 在
-> `bridge-range-plan` 上进行。v1 只支持平移轴（臂长不变）。固定腔长 stage1
-> 需要 plan bundle v2。
+> 状态：v1/v2 已合并 main。v1 `966e38a`（合并 `e48dbb8`），v2 `c222a76`
+> （合并 `f0c55c6`）。v1 只支持平移轴；v2 的 plan bundle 覆盖固定腔长 stage1。
 > 基线 `be26ebe`，缓存 `b92f7d1`。现状布桥见 [12-bridge-strategy.md](12-bridge-strategy.md)，
 > 缓存见 [14-bridge-cache.md](14-bridge-cache.md)。
 > 目标：一套桥座覆盖一个扫参区间，桥层不再随参数跳，为原生 AEDT 扫参做离散层。
@@ -80,10 +79,10 @@ Qc 对照后定值。
 联合禁区决定，与锚点无关；臂座由锚点几何决定，与当前导出值无关。渲染时桥建在
 锚点位置，当前几何只用于检查。
 
-v1 现在只把**禁区**换成锚点口径，臂座仍取当前臂几何。臂长不变时（平移轴）臂座
-逐字节相同，指纹一致；固定腔长 stage1 改 `L_c` 会同时改臂长，臂座差约 `Δcl/8`，
-指纹会变。固定腔长需要 plan bundle v2：在锚点导出一次，其他取值复用锚点的
-`bridges.seeds` 和 `plan`。
+v2 用 plan bundle：锚点导出一次，其他取值通过 `--plan-from` 只替换
+`bridges.seeds`、`bridges.sizes`、`bridges.plan`，保留各自当前
+`bridges.keepouts` 和 `splice.keepouts`。v1 只覆盖臂长不变的平移轴；固定腔长
+stage1 用 v2。
 
 计划块把锚点写进每条轴：
 
@@ -259,7 +258,7 @@ T 结/弧长声明。渲染端不 import 这个模块；`build_hfss.py` 自己�
 | 用例 | 判据 |
 |:--|:--|
 | 默认导出不变 | u10/sample/swapped 的 sha256 不变，仍是 571 座 |
-| 指纹一致 | 平移轴（臂长不变）下，`[190,240]`、同一 `--plan-anchor 200` 的 190/200/240 `seeds` 与指纹相同；固定腔长 stage1 需要 plan bundle v2 |
+| 指纹一致 | 平移轴和固定腔长 v2（`--plan-from`）下，190/200/240 的 `seeds` 与 `plan` 指纹相同 |
 | 座数 | 总线 189、支节 224、臂 170、总 583 |
 | 总线贴边 | 每个自由区间首末座板边距禁区 12 µm |
 | 端点检查 | `check_plan` 在 190、240 都通过；手改一座必须失败 |
@@ -285,8 +284,13 @@ u10、`[190,240]`、`EDGE=12`：
 
 现行交付是 571 座。区间计划多 12 座，来自总线在禁区两侧重新贴边排满。
 
-固定腔长 stage1 的 240 导出，v1 指纹是 `sha256:c7990c85…`，与 200 不同。v1
-只覆盖平移轴；固定腔长要把锚点 seeds 复用到其他取值，见 2.4 的 plan bundle v2。
+固定腔长 v2 实测：190/200/240 的 `bridges.seeds` 规范 JSON sha256 都是
+`67cf466415fcad15`，`plan.fingerprint` 都是 `sha256:9932bedd…`。v1 的 240 指纹
+`sha256:c7990c85…` 是未复用锚点的对照。
+
+v2 的 sweep 在锚点（默认 spec 公共耦合长度，或 `--plan-anchor`）导出一次，其余
+取值通过 `--plan-from` 复用锚点 bundle，逐值跑 `check_plan`；锚点不在取值列表时
+写临时网表，结束后删除。
 
 ## 8. 原生 AEDT 扫参路线
 
@@ -335,9 +339,8 @@ u10、`[190,240]`、`EDGE=12`：
 3. 多轴是独立 1D 还是二维盒子。v1 用 1D 轴列表，二维只查角点。
 4. 丢座是“每排丢一座”还是“丢到通过为止”。v1 用后者，通常只丢一座。
 5. 区间模式是否升为默认。建议保持显式开关，默认交付字节不变。
-6. 固定腔长 stage1 的臂锚点。v1 只覆盖平移轴；需要 plan bundle v2：在锚点导出
-   一次，其他取值复用锚点 `bridges.seeds`/`plan`，保留当前 `keepouts` 并跑
-   `check_plan`。这是 stage1 的主路径，优先于腔长轴。
+6. 固定腔长 stage1 的臂锚点。v2 已实现 plan bundle：sweep 在锚点导出一次，
+   其余取值 `--plan-from` 复用，保留当前 `keepouts`，逐值 `check_plan`。
 
 ## 10. 复现
 
@@ -352,5 +355,15 @@ set PYTHONPATH=projects;.
     --netlist out\u10_range.json --check-plan --require-plan
 ```
 
-指纹断言由 `sweep.py` 在每个取值导出后自动执行。v1 只在平移轴（臂长不变）上
-成立；固定腔长 stage1 需要 plan bundle v2，当前命令只保证锚点取值本身的桥计划。
+固定腔长 stage1 用 v2：锚点网表导出一次，其余取值 `--plan-from anchor.json`。
+`sweep stage1` 在 `--coupling-range`/`--plan-anchor` 下自动做这件事，并逐值跑
+`build_hfss.py --check-plan`。指纹断言由 `sweep.py` 在每个取值导出后自动执行。
+
+```bat
+.venv\Scripts\python.exe -m Qaotu.src.cli.run export --units 10 ^
+    --coupling-range 190:240 --plan-anchor 200 --out out\anchor.json
+.venv\Scripts\python.exe -m Qaotu.src.cli.run export --units 10 ^
+    --coupling-lengths 240um,... --plan-from out\anchor.json --out out\cl240.json
+.venv\Scripts\python.exe projects\Qaotu\src\out\build_hfss.py ^
+    --netlist out\cl240.json --check-plan
+```

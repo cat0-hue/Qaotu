@@ -77,9 +77,9 @@ set PYTHONIOENCODING=utf-8
 
 ### 区间桥计划
 
-`test_bridge_range_plan.py` 注册在 SLOW。7 个用例，覆盖总线贴边、T 结切割、
-臂端丢座、指纹稳定、190/200/240 平移轴一致性、默认导出不变、`check_plan`
-正反例。
+`test_bridge_range_plan.py` 注册在 SLOW。8 个用例，覆盖总线贴边、T 结切割、
+臂端丢座、指纹稳定、190/200/240 平移轴一致性、固定总长 v2 复用锚点 bundle、
+默认导出不变、`check_plan` 正反例。
 
 ```bat
 cd /d D:\quibte_aotu\qiskit-metal-main\projects\Qaotu
@@ -88,9 +88,8 @@ set PYTHONIOENCODING=utf-8
 ..\..\.venv\Scripts\python.exe src\tests\test_bridge_range_plan.py
 ```
 
-本机实测（2026-12-02）：7/7 PASS，约 83 s。v1 只覆盖臂长不变的平移轴；
-固定腔长 stage1 的锚点复用见 [13-bridge-range-plan.md](13-bridge-range-plan.md)
-的 plan bundle v2。
+本机实测（2026-12-02）：8/8 PASS，约 90 s。固定腔长 stage1 的锚点复用已由
+v2 覆盖，见 [13-bridge-range-plan.md](13-bridge-range-plan.md)。
 
 缺 hook 时用 `HookSkip` / `HookMissing`：**skip，不 fail**。这样步骤 1
 期间就不必为了“先绿”去改布桥或提前实现步骤 2。
