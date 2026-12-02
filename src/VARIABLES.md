@@ -7,6 +7,9 @@
 > 本工程默认不使用 AEDT design variables；网表用实例局部坐标 + 派生参数，
 > 绝对坐标由渲染端计算。原生扫参是显式 opt-in：`export --native-sweep`
 > 才会写 `variables` / `native_sweep`，默认导出仍是 `variables: {}`。
+> `--native-unit all --native-span <µm>` 为 u0..u9 各写一条 `arm_i` /
+> `res_length_i` 轴，样本按各单元自己的锚点生成；`--native-steps 3|5`
+> 控制每轴样本数（3 = 两端 + 锚点）。
 
 ## 1. 工程变量总表
 
@@ -96,6 +99,34 @@
 | 倒角目标 | 82（顶层 `features`） |
 | 端口 | 2 |
 | SHA256 | `3456f924bc1e5c1ad2fe553dab96c2565ddf23d5c43beee6385576b41ac08b4a` |
+
+## 3.1 全单元原生扫参（opt-in）
+
+默认导出不写 `variables` / `native_sweep`；下面参数只在显式
+`--native-sweep` 时生效。
+
+| 参数 | 说明 |
+|:--|:--|
+| `--native-unit all` | 为 u0..u9 各生成一条轴；`N` 仍是单单元 |
+| `--native-axis arm` | 轴名 `arm_i`；`res_length` 对应 `res_length_i` |
+| `--native-span <µm>` | 每个单元各自的包络半宽，即 `anchor±span`；与 `--native-lo/--native-hi` 互斥 |
+| `--native-steps 3\|5` | 每轴样本数，默认 5；3 = 两端 + 锚点 |
+| `--native-anchor <µm>` | 仅单单元使用；all 模式按各单元自己的臂长/腔长 |
+
+导出（10 个 arm 轴，不连 AEDT）：
+
+```bat
+.venv\Scripts\python.exe -m Qaotu.src.cli.run export --units 10 ^
+    --native-sweep --native-axis arm --native-unit all ^
+    --native-span 10 --native-steps 3 ^
+    --out projects\Qaotu\src\out\_verify\scratch\native-all\u10_native_all.json
+```
+
+- 每个单元的 trace/cut/臂桥配方只引用本单元的变量；臂桥份数固定
+  （u0..u9 各 17 座，共 170）。
+- 渲染端 `build --native-build` 按实例顺序建全部 `u*_res`，跳过配方
+  覆盖的 trace/cut sheets 与 40 颗臂桥种子；失败即停。
+- `L_c` 轴仍拒绝；G3 未开放。
 
 ## 4. 建模脚本
 

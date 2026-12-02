@@ -30,6 +30,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from Qaotu.src import spec
 from Qaotu.src.exporters import export_ir
 from Qaotu.src.tests.arch_hooks import load_build_hfss, run_as_script
 from Qaotu.src.toolbox_metal import native_sweep as NS
@@ -79,6 +80,226 @@ def _fixture():
     NS.attach(anchor, built)
     _FIXTURE = (anchor, built, samples)
     return _FIXTURE
+
+
+# ---------------------------------------------------------------- 10 单元
+# u10 交付网表是真实锚点；样本按每个单元自己的锚点做仿射平移。
+# 不重跑 50 次完整导出（每次 ~30 s），只保留块结构/渲染必需的字段，
+# 让 10 单元门禁在秒级跑完。
+_U10_TOP = ("format", "version", "meta", "units", "variables", "ports",
+            "features", "chips", "hygiene", "replica_groups", "derived",
+            "splice", "merged_etches", "connections", "segments",
+            "declarations")
+_U10_FULL = None
+_U10_BUILT = None
+
+
+def _u10_inst(netlist):
+    return {i["name"]: i for i in netlist["instances"]
+            if i.get("name", "").endswith("_res")}
+
+
+def _u10_compact(full, units):
+    keep = {f"u{u}_res" for u in units}
+    anchor = {k: full[k] for k in _U10_TOP if k in full}
+    anchor["instances"] = [
+        copy.deepcopy({k: v for k, v in inst.items() if k != "sheets"})
+        for inst in full["instances"] if inst.get("name") in keep]
+    anchor["bridges"] = copy.deepcopy(full["bridges"])
+    return anchor
+
+
+def _u10_sample(full, unit, delta):
+    """目标单元整体 x 平移 delta（局部直段 + 桥种子同步）。"""
+    base = next(i for i in full["instances"]
+                if i["name"] == f"u{unit}_res")
+    inst = copy.deepcopy({k: v for k, v in base.items() if k != "sheets"})
+    inst["arm_length_um"] = float(inst["arm_length_um"]) + delta
+    for seg in inst.get("segments") or []:
+        for key in ("x0_local_um", "x1_local_um"):
+            if key in seg:
+                seg[key] = float(seg[key]) + delta
+    sample = {k: full[k] for k in _U10_TOP if k in full}
+    sample["instances"] = [inst]
+    sample["bridges"] = copy.deepcopy(full["bridges"])
+    for sd in sample["bridges"].get("seeds") or []:
+        if sd.get("unit") == unit:
+            sd["seed"] = dict(sd.get("seed") or {})
+            sd["seed"]["s0_um"] = float(sd["seed"]["s0_um"]) + delta
+    return sample
+
+
+def _u10_multi_fixture():
+    """10 个 arm 轴的原生块（真实 u10 锚点 + 仿射样本）。"""
+    global _U10_FULL, _U10_BUILT
+    if _U10_BUILT is not None:
+        return _U10_FULL, _U10_BUILT[0], _U10_BUILT[1]
+    full = json.loads((OUT / "u10_netlist.json").read_text(encoding="utf-8"))
+    anchor = _u10_compact(full, range(10))
+    axes = []
+    samples = {}
+    for u in range(10):
+        inst = _u10_inst(anchor)[f"u{u}_res"]
+        arm = float(inst["arm_length_um"])
+        param = f"arm_{u}"
+        samples[param] = [(arm + d, _u10_sample(full, u, d))
+                          for d in (-20.0, 0.0, 20.0)]
+        axes.append({"param": param, "kind": "arm", "unit": u,
+                     "lo_um": arm - 20.0, "hi_um": arm + 20.0,
+                     "anchor_um": arm})
+    built = NS.build_block(anchor, samples, axes)
+    NS.attach(anchor, built)
+    NS.attach(full, built)
+    _U10_FULL = full
+    _U10_BUILT = (anchor, built)
+    return full, anchor, built
+
+
+def test_multi_unit_block_structure():
+    _, anchor, built = _u10_multi_fixture()
+    block = built["native_sweep"]
+    assert NS.validate(block, anchor) == []
+    assert [a["param"] for a in block["axes"]] == \
+        [f"arm_{u}" for u in range(10)]
+    assert set(built["variables"]["official"]) == \
+        {f"arm_{u}" for u in range(10)}
+    assert block["seats"] == {"unit": 170, "total": 571}
+
+    names = [r["name"] for r in block["recipes"]]
+    prim_total = 0
+    for u in range(10):
+        expected = ([f"trace_u{u}_res", f"cut_u{u}_res"]
+                    + [f"AB_res_run{r}_u{u}" for r in range(4)])
+        assert names[6 * u:6 * u + 6] == expected, names[6 * u:6 * u + 6]
+        recs = [r for r in block["recipes"] if r.get("owner") == f"u{u}_res"]
+        local = [r for r in recs if r.get("frame") == "local"]
+        bridges = [r for r in recs if r.get("frame") == "global"]
+        assert [r["name"] for r in local] == expected[:2]
+        assert [r["name"] for r in bridges] == expected[2:]
+        assert all(len(b["primitives"]) == 3 for b in bridges)
+        assert [int(b["duplicate"]["count"]) for b in bridges] == [4, 3, 4, 6]
+        assert sum(int(b["duplicate"]["count"]) for b in bridges) == 17
+        # 每单元图元/桥份数一致；表达式只引用本单元变量。
+        used = set()
+        prims_here = 0
+        for rec in recs:
+            prims_here += len(rec["primitives"])
+            for prim in rec["primitives"]:
+                for path in NS._prim_paths(prim):
+                    value = NS._get_path(prim, path)
+                    if isinstance(value, str):
+                        used |= NS.expr_variables(value)
+        assert used == {f"arm_{u}"}, (u, used)
+        assert prims_here == 44, (u, prims_here)
+        prim_total += prims_here
+    assert prim_total == 440
+    assert block["param_count"] == 2660
+    assert block["expr_count"] == 440
+
+    # 每个轴锚点等于该单元自己的臂长，包络随单元移动。
+    anchors = [a["anchor_um"] for a in block["axes"]]
+    assert len(set(anchors)) == 10
+
+
+def test_multi_unit_res_length_axes_structure():
+    """res_length_0..9 与 arm_0..9 同构：每轴只引用本单元变量。"""
+    full = json.loads((OUT / "u10_netlist.json").read_text(encoding="utf-8"))
+    anchor = _u10_compact(full, range(10))
+    axes = []
+    samples = {}
+    for u in range(10):
+        res0 = spec._to_mm(spec.RES_LENGTHS[u]) * 1e3
+        param = f"res_length_{u}"
+        # Δarm = Δres / n_arms (4)；仿射样本用同一组几何平移。
+        samples[param] = [(res0 + 4.0 * d, _u10_sample(full, u, d))
+                          for d in (-8.0, 0.0, 8.0)]
+        axes.append({"param": param, "kind": "res_length", "unit": u,
+                     "lo_um": res0 - 32.0, "hi_um": res0 + 32.0,
+                     "anchor_um": res0})
+    built = NS.build_block(anchor, samples, axes)
+    NS.attach(anchor, built)
+    block = built["native_sweep"]
+    assert NS.validate(block, anchor) == []
+    assert [a["param"] for a in block["axes"]] == \
+        [f"res_length_{u}" for u in range(10)]
+    for u in range(10):
+        recs = [r for r in block["recipes"]
+                if r.get("owner") == f"u{u}_res"]
+        used = set()
+        for rec in recs:
+            for prim in rec["primitives"]:
+                for path in NS._prim_paths(prim):
+                    value = NS._get_path(prim, path)
+                    if isinstance(value, str):
+                        used |= NS.expr_variables(value)
+        assert used == {f"res_length_{u}"}, (u, used)
+
+
+def test_multi_unit_native_dry_run_cli():
+    full, _, _ = _u10_multi_fixture()
+    with tempfile.TemporaryDirectory(prefix="qaotu-native-all-") as td:
+        path = Path(td) / "u10_native_all.json"
+        export_ir._write_json(full, path)
+
+        r = _run_build(path, "--check-native")
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "[native] ok:" in r.stdout
+        assert "轴 10" in r.stdout
+
+        r = _run_build(path, "--dry-run", "--native-build", "--bridges")
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "[native] 桥配方份数 170" in r.stdout
+        assert "原生配方 60 个 / 图元 440 / 桥板 170" in r.stdout
+        for u in range(10):
+            assert f"[native] trace_u{u}_res:" in r.stdout
+            assert f"[native] AB_res_run0_u{u}:" in r.stdout
+        assert "桥 401 座" in r.stdout
+
+
+def test_cli_native_unit_all_samples_per_unit():
+    """真实导出链路：all 模式每个单元有自己的锚点/包络。"""
+    with tempfile.TemporaryDirectory(prefix="qaotu-native-all-cli-") as td:
+        out = Path(td) / "u2_native_all.json"
+        rc = export_ir.main([
+            "--units", "2", "--lengths", "4.247899,4.221098",
+            "--coupling-lengths", "200um,200um",
+            "--native-sweep", "--native-axis", "arm",
+            "--native-unit", "all", "--native-span", "10",
+            "--native-steps", "3",
+            "--out", str(out)])
+        assert rc == 0
+        data = json.loads(out.read_text(encoding="utf-8"))
+        axes = data["native_sweep"]["axes"]
+        assert [a["param"] for a in axes] == ["arm_0", "arm_1"]
+        assert axes[0]["anchor_um"] != axes[1]["anchor_um"]
+        for ax in axes:
+            assert ax["lo_um"] < ax["anchor_um"] < ax["hi_um"]
+            assert abs(0.5 * (ax["lo_um"] + ax["hi_um"])
+                       - ax["anchor_um"]) < 1e-9
+            assert ax["samples"][0] <= ax["anchor_um"] <= ax["samples"][-1]
+        assert NS.validate(data["native_sweep"], data) == []
+        for u, ax in enumerate(axes):
+            recs = [r for r in data["native_sweep"]["recipes"]
+                    if r.get("owner") == f"u{u}_res"]
+            used = set()
+            for rec in recs:
+                for prim in rec["primitives"]:
+                    for path in NS._prim_paths(prim):
+                        value = NS._get_path(prim, path)
+                        if isinstance(value, str):
+                            used |= NS.expr_variables(value)
+            assert used == {ax["param"]}, (u, used)
+
+
+def test_cli_native_all_argument_guards():
+    base = ["--units", "2", "--lengths", "4.247899,4.221098",
+            "--coupling-lengths", "200um,200um",
+            "--native-sweep", "--native-unit", "all"]
+    assert export_ir.main(base) == 2
+    assert export_ir.main(base + ["--native-span", "1",
+                                  "--native-lo", "0"]) == 2
+    assert export_ir.main(base + ["--native-span", "1",
+                                  "--native-anchor", "800"]) == 2
 
 
 # ---------------------------------------------------------------- 文法

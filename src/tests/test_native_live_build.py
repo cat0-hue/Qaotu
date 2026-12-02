@@ -155,7 +155,9 @@ class _FakeOeditor:
             if "NAME:NewProps" in flat:
                 if self.variables:
                     raise RuntimeError("variable already exists")
-                self.variables.add("arm_0")
+                m = re.search(r"NAME:(arm_\d+|res_length_\d+)", flat)
+                if m:
+                    self.variables.add(m.group(1))
             elif "NAME:ChangedProps" in flat and not self.variables:
                 raise RuntimeError("variable does not exist")
 
@@ -482,6 +484,27 @@ def test_fake_build_unites_and_registers():
     pts, kwargs = hfss.modeler.last_polyline
     assert kwargs.get("segment_type")
     assert any("um" in str(v) for p in pts for v in p)
+
+
+def test_fake_build_all_ten_units_in_instance_order():
+    """10 个单元各建 trace/cut，臂桥在 bridges 步全部建，CS 按实例顺序。"""
+    netlist, _, _ = NT._u10_multi_fixture()
+    bh = load_build_hfss()
+    hfss, out, metals, etches, name_of, failures = _fake_build(bh, netlist)
+    assert not failures, failures
+    for u in range(10):
+        assert f"trace_u{u}_res" in hfss.modeler.objects
+        assert f"cut_u{u}_res" in hfss.modeler.objects
+        assert name_of[f"u{u}_res"] == f"trace_u{u}_res"
+        assert f"trace_u{u}_res" in metals["C_chip"]
+        assert any(name == f"cut_u{u}_res" for name, _ in etches["C_chip"])
+    assert hfss.modeler.create_calls == [f"CS_u{u}_res" for u in range(10)]
+    assert hfss.modeler.bad_wcs_calls == []
+    assert out["bridge_plates"] == 170
+    for u in range(10):
+        assert f"AB_res_run3_u{u}_plate_5" in hfss.modeler.objects
+    assert set(hfss.modeler.oeditor.variables) == {f"arm_{u}"
+                                                   for u in range(10)}
 
 
 def test_fake_build_fails_fast_on_unite():
