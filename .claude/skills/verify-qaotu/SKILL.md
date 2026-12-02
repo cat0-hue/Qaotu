@@ -80,6 +80,20 @@ calls=4 done=21`、桥 158/158。完整 10 单元、82 倒角、571 桥仍按下
 .venv\Scripts\python.exe projects\Qaotu\src\tests\run_all.py --only test_merged_etch
 ```
 
+按改动选测试，不必每次全量：
+
+| 改动 | 跑什么 |
+|:--|:--|
+| 只改文档 / skill | 不用跑；最多 `test_changelog_sync`、`test_suite_registry` |
+| 导出 / 合同 / 声明 | `test_netlist_contract`、`test_contract_registry`、`test_declaration_contract`、`test_contribution`、`test_delivery_hashes` |
+| `build_hfss.py` / 渲染 | `test_render_plan`、`test_render_batching`、`test_build_guards`、`test_merged_etch`、`test_native_live_build`、`test_bare_out` |
+| 桥 / 禁区 | `test_bridge_cache`、`test_bridge_range_plan`，加 `verify-bridge-keepout --max-units 3` |
+| 面板 | `test_gui_panel` |
+| `spec.py` / `qlibrary/` / 装配 | `--quick`；几何基线动了再加 `test_swap_components`、`test_swap_qubit` |
+| 合 main 前 | `--quick`；共享层或交付前再跑全量 |
+
+全量（`QUICK` + `SLOW`）留给合并门禁、交付前，或快速套件出现意外失败需要扩大范围时。
+
 导出结果按源码内容指纹缓存在 `src/out/_verify/tests_cache/`：改 `spec.py`、
 `qlibrary/`、`designs/`、`exporters/` 才失效，改渲染端或测试不失效。要强制
 新鲜导出设 `QAOTU_TEST_NO_CACHE=1`。
