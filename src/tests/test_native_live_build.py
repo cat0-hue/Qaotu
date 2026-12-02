@@ -24,6 +24,7 @@ import copy
 import fnmatch
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -76,6 +77,9 @@ def test_default_paths_ignore_native_recipes():
         "construct_segments", "hygiene", "subtract_etches", "unite",
         "fillet", "ports", "bridges"]
     assert plan["bridges"]["seeds"] == len(netlist["bridges"]["seeds"])
+    assert "native_recipes" not in plan["bridges"]
+    assert "native_plates" not in plan["bridges"]
+    assert "native" not in plan["bridges"]["note"].lower()
 
 
 def test_native_plan_skips_covered_sheets_and_seeds():
@@ -145,13 +149,15 @@ class _FakeOeditor:
         self.variables: set[str] = set()
 
     def ChangeProperty(self, arg):
+        self.changes.append(arg)
         flat = repr(arg)
         if "NAME:LocalVariableTab" in flat:
-            if "NAME:ChangedProps" in flat and not self.variables:
-                raise RuntimeError("variable does not exist")
             if "NAME:NewProps" in flat:
+                if self.variables:
+                    raise RuntimeError("variable already exists")
                 self.variables.add("arm_0")
-        self.changes.append(arg)
+            elif "NAME:ChangedProps" in flat and not self.variables:
+                raise RuntimeError("variable does not exist")
 
     def GetMatchedObjectName(self, pattern):
         return [n for n in self.modeler.objects if fnmatch.fnmatch(n, pattern)]
@@ -350,6 +356,17 @@ def test_ring_sector_arc_points_keep_both_arcs_after_line():
         assert abs(got[1] - expect[1]) < 1e-9, (got, expect)
 
 
+def _unitless_literals(expr):
+    """列出没有跟 um 的长度字面量；紧跟 * 的是无量纲系数，放过。"""
+    bad = []
+    for m in re.finditer(r"(?<![\w.])(\d+(?:\.\d+)?)(?![\w.])", expr):
+        tail = expr[m.end():].lstrip()
+        if tail.startswith("um") or tail.startswith("*"):
+            continue
+        bad.append(m.group(1))
+    return bad
+
+
 def test_arc_point_expressions_carry_units_and_are_not_collinear():
     _, _, _ = _fixture()
     bh = load_build_hfss()
@@ -360,7 +377,7 @@ def test_arc_point_expressions_carry_units_and_are_not_collinear():
     for p in pts:
         for v in p[:2]:
             s = bh.native_to_aedt(v)
-            assert "um" in s, (v, s)
+            assert not _unitless_literals(s), (v, s)
     def xy(p):
         return (bh.native_eval(p[0], {}), bh.native_eval(p[1], {}))
     for a, b, c in ((pts[1], pts[2], pts[3]), (pts[4], pts[5], pts[6])):
@@ -375,7 +392,17 @@ def test_merge_kept_etches_uses_group_name_as_blank():
 
     class _Obj:
         def __init__(self, name):
-            self.name = name
+            self._name = name
+            self.renames = []
+
+        @property
+        def name(self):
+            return self._name
+
+        @name.setter
+        def name(self, value):
+            self.renames.append(value)
+            self._name = value
 
     class _Modeler:
         def __init__(self):
@@ -389,16 +416,42 @@ def test_merge_kept_etches_uses_group_name_as_blank():
         def __getitem__(self, name):
             return self.objs[name]
 
-    class _Hfss:
-        modeler = _Modeler()
+    modeler = _Modeler()
 
+    class _Hfss:
+        pass
+
+    hfss = _Hfss()
+    hfss.modeler = modeler
     failures = []
     out = bh._merge_kept_etches(
-        _Hfss(), "C_chip",
+        hfss, "C_chip",
         [("gap_bus_pf", "etch_C_chip"), ("etch_C_chip", "etch_C_chip")],
         failures)
     assert calls and calls[0][0] == "etch_C_chip", calls
     assert out == ["etch_C_chip"] and not failures, (out, failures)
+    assert modeler.objs["etch_C_chip"].renames == [], "blank 已叫组名时不应改名"
+
+
+def test_native_set_variable_existing_uses_changedprops():
+    _, _, _ = _fixture()
+    bh = load_build_hfss()
+    hfss = _FakeHfss()
+    hfss.modeler.oeditor.variables.add("arm_0")
+    bh._native_set_variable(hfss, "arm_0", 845.936913)
+    calls = hfss.modeler.oeditor.changes
+    assert "NewProps" in str(calls[0])
+    assert any("ChangedProps" in str(c) for c in calls[1:])
+
+
+def test_check_native_rejects_missing_local_owner():
+    netlist, _, _ = _fixture()
+    bad = copy.deepcopy(netlist)
+    rec = next(r for r in bad["native_sweep"]["recipes"]
+               if r.get("frame") == "local")
+    rec["owner"] = "u9_res"
+    errs = load_build_hfss().check_native(bad)
+    assert any("local owner" in e for e in errs), errs
 
 
 def test_fake_build_unites_and_registers():

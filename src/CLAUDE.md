@@ -107,7 +107,6 @@ python check_model.py
 | native 的圆弧在 AEDT 里画成尖折线（菱形/六边形） | `_native_arc_points` 的环形扇区首段不能是 Arc。从 a1 径向线的半径中点 M 起笔：`[M, I(a1), I(am), I(a0), O(a0), O(am), O(a1)]` + `["Line","Arc","Line","Arc"]`，收口由 `close_surface` 补 O(a1)→M；两段 Arc 必须保留，不能靠收口把弧变成弦。点数 = 1 + Line×1 + Arc×2 = 7 |
 | AEDT 报 `Arc points are collinear` 或 `CreatePolyline` 失败 | 弧点表达式里有纯数字乘积（如 `0.707 * 20`）没有 `um`，AEDT 按无量纲处理，三点被当成共线。半径是数值时先把乘积折成一个常数项，`to_aedt` 才会补 `um`；变量半径才保留乘积 |
 | native u0_res 最后才建，排在静态单元和 replica 之后 | local 配方必须随 `instances` 顺序就地建（实例 CS 里先画静态 sheets、再画该 owner 的 native 配方）；只有 global 桥配方留到 bridges 步。`render_netlist` 的实例循环不能只遍历 `by_inst`，native-only 实例也要在位置上出现 |
-| Message Manager 出现 `property 'arm_0' does not exist`，但后续几何仍在建 | 可能是变量首次 `ChangedProps` 失败留下的旧消息；NewProps 成功后 trace 能正常建。先看后续图元是否存活，不要只凭这条消息判断变量没建 |
 | Eigenmode port has no excitation | expected: `--ports` assigns 50 Ω lumped RLC |
 | airbox top not flush | `--airbox` uses `z0=-t_base`, `z1=z_flip+t_flip` |
 | `AssignLumpedPort` 报 `Length of port lines must be greater than zero` | `IntLine` 只收数字；变量名/算术表达式不会被求值。面可以表达式建，积分线在赋值时用活的设计值数值化；端口位置若随扫描变量移动，更新后要重新赋端口或锚在变量无关位置。证据（内网 AEDT 2024.2 实测）：数字面/数字积分线与表达式面/数字积分线通过；积分线用变量名或算术表达式全部失败；同一张面只换数字积分线重试通过 |

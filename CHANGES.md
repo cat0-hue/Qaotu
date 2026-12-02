@@ -1,5 +1,17 @@
 # 变更说明
 
+## 2026-12-02 原生扫参：门禁升级（独立审查发现）
+
+- 单位测试改为逐数字字面量检查：长度字面量必须跟 `um`，紧跟 `*` 的系数
+  放过；旧实现 `0.707 * 20` 现在会被判红。
+- fake `ChangeProperty` 在 raise 前记录每次尝试；断言空设计第一次就是
+  `NewProps`，并补“变量已存在 → NewProps 失败 → ChangedProps 成功”用例。
+- keep-etch fake 记录 name 赋值；断言 blank 已经叫组名时没有任何改名。
+- 默认 `render_plan` 不再下发 `native_recipes`/`native_plates`，note 也不提
+  native；只有 `native_build` 才带这些键。
+- `check_native` 校验 `frame=local` 的 `owner` 必须在 `instances` 里，防止
+  手改网表时静默少建。
+
 ## 2026-12-02 原生扫参：变量先建、keep-etch 不自改名
 
 - `_native_set_variable` 改为空设计先 `NewProps`、已有变量再 `ChangedProps`。
@@ -27,8 +39,8 @@
   Arc 都保留，收口不会把外弧收成弦。AEDT 对首段 Arc 不稳定，内网实测
   的菱形/六边形折线就是这条路径。`inner=0` 的扇区仍是 4 点
   `["Line", "Arc"]`。点数按 `1 + Σ(Line 1, Arc 2)` 自检。
-- 环形扇区的半径中点 M 写成两个半系数项之和，避免把 `(ri+ro)/2` 整体
-  套括号后超过 arith1 的嵌套上限。
+- 半径中点 M 用 `0.5*(ri+ro)` 折成一个数值常数项；`to_aedt` 才会补 `um`。
+  变量半径才保留乘积形式。
 - `render_netlist` 把 native local 配方接回实例构建顺序：u0_res 的
   trace/cut 在它自己的实例位置建，不再等所有静态单元和 replica 完成；
   global 桥配方移到 bridges 步，与静态种子桥一起赋 PEC、一起自检。

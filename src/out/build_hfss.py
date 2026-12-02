@@ -1130,6 +1130,7 @@ def check_native(netlist: dict) -> list:
             errs.append(f"feature {(feat or {}).get('class')}: feature expressions are not allowed")
 
     used = set()
+    inst_names = {i.get("name") for i in netlist.get("instances") or []}
     for rec in recipes:
         if not isinstance(rec, dict):
             errs.append("recipe is not an object")
@@ -1137,6 +1138,9 @@ def check_native(netlist: dict) -> list:
         rname = rec.get("name") or "<unnamed>"
         if rec.get("frame") not in ("local", "global"):
             errs.append(f"{rname}: frame must be local/global")
+        if rec.get("frame") == "local" and rec.get("owner") not in inst_names:
+            errs.append(f"{rname}: local owner {rec.get('owner')!r} "
+                        "not in instances")
         prims = rec.get("primitives")
         if not isinstance(prims, list) or not prims:
             errs.append(f"{rname}: primitives must be non-empty")
@@ -1980,6 +1984,12 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
     if native_step is not None:
         # 图元配方在 subtract 之前建；默认路径不插入该步。
         steps.insert(2, native_step)
+    bridge_step = next(s for s in steps if s.get("op") == "bridges")
+    if not native_build:
+        # 默认计划保持原样：不出现 native 键，note 也不提 native。
+        bridge_step.pop("native_recipes", None)
+        bridge_step.pop("native_plates", None)
+        bridge_step["note"] = "每段种子桥按座数 DuplicateAlongLine，不按绝对点逐座建"
     by_op = {s.get("op"): s for s in steps}
     merged_groups = merged_etch_groups(data)
     result = {
