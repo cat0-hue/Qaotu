@@ -5,16 +5,23 @@
 
 ## 子功能
 
-- `build_hfss.py --netlist X --check`：只跑渲染端 `check_netlist`；导出端合同
-  在导出时已跑过，这里不重复。
+- `build_hfss.py --netlist X --check`：跑渲染端 `check_netlist`；导出端合同
+  在导出时已跑过，这里不重复。之后还会无条件跑 `check_native`，网表带
+  `bridges.plan` 时再跑 `check_plan`；u10 没有这两块，输出不变。
 - `build_hfss.py --netlist X --dry-run`：打印计划摘要（片数 / unite / 倒角 /
-  端口 / 桥），不启动 AEDT。
+  端口 / 桥），不启动 AEDT。`--ports` / `--bridges` 是 opt-in；不带时摘要报
+  端口 0、桥 0 座。加 `--raw-etch` 打印 140 张构造片（默认 100 张，合并负片口径）。
 - `build_hfss.py --check-api`：报告本地 pyaedt API 是否可用。
+- `build_hfss.py --check-native`：检查网表的 `native_sweep` 块；没有块时打印
+  `[native] 没有 native_sweep，按数值锚点建静态模型` 并退出 0。
+- `build_hfss.py --check-plan` / `--require-plan`：检查 `bridges.plan`；
+  `--require-plan` 要求网表必须带 plan。
 - 真实建模：`--netlist X --fresh --keep-etch [--bridges] --substrate --airbox
   --ports --port-termination lumped_rlc --solve`。可加 `--raw-etch`、
   `--no-fillet`、`--fillet-batch N`、`--no-unite-batch`、`--verify-booleans`、
   `--gap-nonmodel`。
-- `check_model.py`：对 AEDT 里已打开的模型做只读清点。
+- `check_model.py`：对 AEDT 里已打开的模型做只读清点，固定返回 0；
+  58/1771 等对象数是人工比对，不是脚本断言。
 - GUI 第 ② 页（建模）与第 ③ 页（API 检查 / 模型清点）。
 
 ## 怎么到达（用户视角）
@@ -50,8 +57,9 @@ set PYTHONUTF8=1
 ## 坑与注意
 
 - `--json` 已停用；传它会报 `旧路径已退役`。
-- `--arc` / `--fillet-after-unite` / `--fillet-um` 仍被接受但不再使用；倒角固定
-  在 unite 后按网表 `features` 做，`--no-fillet` 关闭。
+- 旧旗标（`--arc`、`--fillet-after-unite`、`--fillet-um` 等）仍被 argparse
+  接受，但主流程不读取；倒角固定在 unite 后按网表 `features` 做，
+  `--no-fillet` 关闭。
 - 内网之外无法证明 AEDT 模型正确。`--check` 证明合同，`--dry-run` 证明计划。
 - 负片默认保持 model sheet 并赋 10 µm 长度网格；`--gap-nonmodel` 才设为
   non-model，可能丢网格。内网建模后看日志确认 `[网格] ...（model sheet）`。
