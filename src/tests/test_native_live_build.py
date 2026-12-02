@@ -134,8 +134,15 @@ class _FakeOeditor:
     def __init__(self, modeler):
         self.modeler = modeler
         self.changes = []
+        self.variables: set[str] = set()
 
     def ChangeProperty(self, arg):
+        flat = repr(arg)
+        if "NAME:LocalVariableTab" in flat:
+            if "NAME:ChangedProps" in flat and not self.variables:
+                raise RuntimeError("variable does not exist")
+            if "NAME:NewProps" in flat:
+                self.variables.add("arm_0")
         self.changes.append(arg)
 
     def GetMatchedObjectName(self, pattern):
@@ -186,9 +193,18 @@ class _FakeModeler:
         return True
 
 
+class _FakeDesign:
+    def __init__(self, modeler):
+        self.modeler = modeler
+
+    def ChangeProperty(self, arg):
+        self.modeler.oeditor.ChangeProperty(arg)
+
+
 class _FakeHfss:
     def __init__(self):
         self.modeler = _FakeModeler()
+        self.odesign = _FakeDesign(self.modeler)
 
 
 def _fake_build(bh, netlist, unite_ok=True):
@@ -235,6 +251,8 @@ def test_fake_build_unites_and_registers():
     # 变量用 raw ChangeProperty 写入且带 um。
     calls = hfss.modeler.oeditor.changes
     assert calls
+    assert hfss.modeler.oeditor.variables == {"arm_0"}
+    assert any("NAME:NewProps" in str(c) for c in calls)
     assert any("arm_0" in str(c) and "845.936913um" in str(c) for c in calls)
     # 图元顶点表达式也带 um。
     pts, kwargs = hfss.modeler.last_polyline

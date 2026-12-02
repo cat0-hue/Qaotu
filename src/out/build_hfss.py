@@ -1408,19 +1408,27 @@ def _native_build_primitive(hfss, recipe: dict, prim: dict,
 
 
 def _native_set_variable(hfss, name: str, value_um: float) -> None:
-    """raw ChangeProperty 写本地变量；常数带 um（G1 实测无单位会报错）。"""
+    """raw ChangeProperty 写本地变量；变量不存在时先 NewProps，再 ChangedProps。
+
+    G2 实测 ``hfss.odesign.ChangeProperty`` 能建/改 LocalVariableTab；
+    ``modeler.oeditor.ChangeProperty`` 对 ChangedProps 会报 gRPC 错。
+    """
     val = f"{_native_fmt_num(float(value_um))}um"
-    try:
-        hfss.modeler.oeditor.ChangeProperty([
-            "NAME:AllTabs",
-            ["NAME:LocalVariableTab",
-             ["NAME:PropServers", "LocalVariables"],
-             ["NAME:ChangedProps",
-              ["NAME:" + name, "Value:=", val]]],
-        ])
-    except Exception as exc:                            # noqa: BLE001
-        raise NativeError(f"native variable {name}: raw ChangeProperty failed "
-                          f"{type(exc).__name__}: {exc}") from exc
+    tab = ["NAME:LocalVariableTab", ["NAME:PropServers", "LocalVariables"]]
+    changed = ["NAME:AllTabs", tab + [
+        ["NAME:ChangedProps", ["NAME:" + name, "Value:=", val]]]]
+    created = ["NAME:AllTabs", tab + [
+        ["NAME:NewProps", ["NAME:" + name, "PropType:=", "VariableProp",
+                           "UserDef:=", True, "Value:=", val]]]]
+    errors = []
+    for label, arg in (("ChangedProps", changed), ("NewProps", created)):
+        try:
+            hfss.odesign.ChangeProperty(arg)
+            return
+        except Exception as exc:                        # noqa: BLE001
+            errors.append(f"{label}: {type(exc).__name__}: {exc}")
+    raise NativeError(f"native variable {name}: raw ChangeProperty failed "
+                      + "; ".join(errors))
 
 
 def _native_apply_variables(hfss, netlist: dict) -> dict:

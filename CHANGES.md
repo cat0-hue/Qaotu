@@ -1,5 +1,13 @@
 # 变更说明
 
+## 2026-12-02 原生扫参：实时 native build 变量创建修复
+
+- `out/build_hfss.py` 的 `_native_set_variable` 改用 `hfss.odesign.ChangeProperty`：
+  先 ChangedProps，失败再 NewProps，覆盖变量尚不存在的新设计；gRPC 下
+  `modeler.oeditor.ChangeProperty` 的 ChangedProps 会报错。
+- `tests/test_native_live_build.py` 的 fake 改为模拟变量不存在，断言走
+  NewProps；内网首次实时构建暴露的问题由该路径覆盖。
+
 ## 2026-12-02 原生扫参：实时 native build（opt-in）
 
 - `out/build_hfss.py` 新增 `--native-build`（仅在网表带 `native_sweep` 时
