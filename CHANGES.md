@@ -1,5 +1,30 @@
 # 变更说明
 
+## 2026-12-02 区间桥计划 v1
+
+- 新增 `toolbox_metal/bridge_plan.py`（纯几何，不 import QM/AEDT）：`apply`
+  把锚点 seeds 变成覆盖 `L_c` 区间的固定座位，`fingerprint` 只哈希
+  seeds + axes + edge。总线按联合禁区重排，支节原样，臂座按锚点几何固定、
+  区间两端净距不足时按紧端丢座。
+- 联合禁区以**耦合窗口右沿**为锚：`[right − hi − a/2 − edge, right + a/2 + edge]`。
+  实际构建里窗口右沿不动、向左长；按窗口中心 ±hi/2 展开会在 hi 端把桥座
+  放回真实窗口（实测 10 座越界）。
+- `spec.BRIDGE_EDGE_CLEAR_UM = 12.0`、`spec.BRIDGE_PLAN_SCHEMA = 1`。
+- `export_netlist` 新增 `plan_range` / `plan_anchor` / `plan_edge_um`；锚点默认
+  取 `spec.COUPLING_LENGTHS`。只有 `plan_range` 非空才走区间模式，默认导出
+  逐字节不变；区间模式把 `plan` 写进 `bridges` 块，`bridges.keepouts` 仍是
+  当前设计禁区供构建端复查。
+- `out/build_hfss.py` 新增 `check_plan(netlist)` 和 `--check-plan` /
+  `--require-plan`：只读网表复查当前 `L_c` 在轴内、总线桥板在耦合/T 结禁区外、
+  臂桥在当前运行段内且端距不小于 `edge_um`。有 plan 的网表构建前自动复查；
+  失败非 0 退出。无 plan 的旧网表返回空表。
+- `cli/run.py`、`exporters/export_ir.py` 新增 `--coupling-range lo:hi`、
+  `--bridge-edge-um`、`--plan-anchor`；`cli/sweep.py` stage1 透传并断言同一
+  区间、同一锚点各取值的 plan 指纹一致。
+- 新增 `tests/test_bridge_range_plan.py` 加入 `run_all.py` 的 SLOW（26 个）。
+- 实测 u10、`[190,240]`、`EDGE=12`：总线 189、支节 224、臂 170、总 583；
+  190/200/240 三次导出的 `bridges.seeds` 与指纹相同，`check_plan` 在两端通过。
+
 ## 2026-12-02 布桥布局缓存
 
 - 新增 `toolbox_metal/bridge_cache.py`：按全部布桥输入（spans 含谐振器完整

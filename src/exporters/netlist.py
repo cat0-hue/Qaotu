@@ -1508,13 +1508,114 @@ def _declared_features(instances: list[dict], meta_of: dict) -> list[dict]:
     return out
 
 
+def _len_um(v) -> float:
+    """spec 里的 ``'200um'`` / ``'4.2mm'`` / 数字统一成 µm。"""
+    return float(spec._to_mm(v)) * 1e3
+
+
+def _anchor_keepout(ko: dict, anchor_cl: float, margin: float) -> dict:
+    """把耦合禁区换成锚点口径：窗口右沿不动，宽度改成锚点 cl。
+
+    实际构建里 ``pos_x + cl/2``（窗口右沿、臂挂点）不随 cl 变，窗口向左长。
+    区间计划用这个右沿做锚点，``check_plan`` 在两端都成立。当前值等于锚点
+    时原样返回，保证缓存键与默认导出逐字段一致。
+    """
+    cur = abs(float(ko["x1_um"]) - float(ko["x0_um"]))
+    if abs(cur - anchor_cl) <= 1e-9:
+        return dict(ko)
+    k = dict(ko)
+    right = max(float(ko["x0_um"]), float(ko["x1_um"]))
+    k["x0_um"] = right - anchor_cl
+    k["x1_um"] = right
+    k["x_range_expanded"] = [right - anchor_cl - margin, right + margin]
+    return k
+
+
+def _bridges_with_plan(spans, keepouts, size_slots, mode, first_unit, contribs,
+                       plan_range, plan_anchor, plan_edge_um,
+                       use_cache, cache_dir) -> dict:
+    """区间模式：锚点 seeds → ``bridge_plan.apply`` → 带 ``plan`` 的 bridges 块。
+
+    默认路径不调用；只有 ``export_netlist(plan_range=...)`` 才会进来。
+    """
+    from ..toolbox_metal import bridge_plan as BP
+
+    lo, hi = (float(plan_range[0]), float(plan_range[1]))
+    if not lo < hi:
+        raise ValueError(f"plan_range 需要 lo<hi，收到 {plan_range!r}")
+    edge = (spec.BRIDGE_EDGE_CLEAR_UM if plan_edge_um is None
+            else float(plan_edge_um))
+
+    for c in contribs:
+        if c.kind == "meander_hanger" and abs(float(c.orientation_deg or 0.0)) > 1e-9:
+            raise ValueError(
+                f"{c.name}: 旋转 {c.orientation_deg}°，区间桥计划只支持 0°")
+
+    units = sorted({s["unit"] for s in spans
+                    if s.get("kind") == "resonator"
+                    and s.get("unit") is not None})
+    margin = float(spec.BRIDGE_KEEPOUT_MARGIN_UM)
+    anchor_by_unit = {}
+    for u in units:
+        if plan_anchor is not None:
+            anchor_by_unit[u] = float(plan_anchor)
+        else:
+            vals = spec.COUPLING_LENGTHS
+            anchor_by_unit[u] = _len_um(vals[u] if u < len(vals) else vals[0])
+    if plan_anchor is not None:
+        axis_anchor = float(plan_anchor)
+    else:
+        distinct = sorted({round(v, 6) for v in anchor_by_unit.values()})
+        if len(distinct) > 1:
+            raise ValueError(
+                "v1 区间计划要求各单元共用一个锚点，请显式传 plan_anchor")
+        axis_anchor = distinct[0] if distinct else _len_um(
+            spec.COUPLING_LENGTHS[0])
+
+    anchor_spans = []
+    for s in spans:
+        s2 = dict(s)
+        if s.get("kind") == "resonator":
+            s2["keepout"] = _anchor_keepout(
+                s["keepout"], anchor_by_unit.get(s.get("unit"), axis_anchor),
+                margin)
+        anchor_spans.append(s2)
+    anchor_keepouts = [
+        _anchor_keepout(k, anchor_by_unit.get(k.get("unit"), axis_anchor),
+                        margin)
+        if k.get("kind") == "coupling" else dict(k)
+        for k in keepouts
+    ]
+
+    block = _resolve_bridges(anchor_spans, anchor_keepouts, size_slots, mode,
+                             first_unit, use_cache=use_cache,
+                             cache_dir=cache_dir)
+    axes = [{"param": "L_c", "kind": "translate",
+             "lo_um": round(lo, 6), "hi_um": round(hi, 6),
+             "anchor_um": round(axis_anchor, 6)}]
+    seeds, plan = BP.apply(block.get("seeds") or [], anchor_spans,
+                           anchor_keepouts, size_slots, axes, edge)
+    return {
+        "mode": block.get("mode", "seed_duplicate_along_line"),
+        "layout_mode": block.get("layout_mode", mode),
+        "pitch_um": block.get("pitch_um", BR.PITCH),
+        "sizes": block.get("sizes") or {},
+        "seeds": seeds,
+        "keepouts": keepouts,          # 当前设计禁区，check_plan 用它复查
+        "plan": plan,
+    }
+
+
 def export_netlist(design=None, *, bridges: bool = True,
                    bridge_mode: str | None = None, merge_etches: bool = True,
-                   use_cache: bool = True, cache_dir=None, **kwargs) -> dict:
+                   use_cache: bool = True, cache_dir=None,
+                   plan_range=None, plan_anchor=None,
+                   plan_edge_um=None, **kwargs) -> dict:
     """从已摆好的设计序列化干净网表。不执行建模操作。
 
     ``design is None`` 时按 ``spec`` 组装默认阵列。``use_cache`` 只作用于
     布桥布局：同样输入直接复用 ``bridges`` 块，默认导出字节不变。
+    ``plan_range=(lo, hi)`` 显式开启区间桥计划，默认不启用。
     """
     if design is None:
         design = _default_design()
@@ -1550,9 +1651,16 @@ def export_netlist(design=None, *, bridges: bool = True,
     mode = bridge_mode or spec.BRIDGE_MODE
     first_unit = units[0]["unit"] if units else None
     if bridges:
-        bridge_block = _resolve_bridges(spans, keepouts, size_slots,
-                                        mode, first_unit,
-                                        use_cache=use_cache, cache_dir=cache_dir)
+        if plan_range:
+            bridge_block = _bridges_with_plan(
+                spans, keepouts, size_slots, mode, first_unit, contribs,
+                plan_range, plan_anchor, plan_edge_um,
+                use_cache, cache_dir)
+        else:
+            bridge_block = _resolve_bridges(spans, keepouts, size_slots,
+                                            mode, first_unit,
+                                            use_cache=use_cache,
+                                            cache_dir=cache_dir)
     else:
         bridge_block = {"mode": "seed_duplicate_along_line",
                         "layout_mode": mode, "pitch_um": BR.PITCH,

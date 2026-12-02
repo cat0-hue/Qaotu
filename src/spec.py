@@ -114,6 +114,10 @@ BRIDGE_KEEPOUT_MARGIN_UM = 60.0
 BRIDGE_END_CLEAR_RES_UM = 35.0
 # 布桥布局缓存 schema：改布桥算法但没改输入或工艺常量时手动加一，旧缓存即失效
 BRIDGE_CACHE_SCHEMA = 1
+# 区间桥计划：桥板外沿到禁区的净距（µm）；区间模式显式开启，默认导出不变
+BRIDGE_EDGE_CLEAR_UM = 12.0
+# 区间桥计划 plan 块 schema
+BRIDGE_PLAN_SCHEMA = 1
 OUT_NETLIST = f"out/u{UNITS}_netlist.json"   # 跟着 UNITS 走，例如 u10_netlist.json
 PORT_PINS = [("pf", "p1", 50.0), ("pf", "p2", 50.0)]
 

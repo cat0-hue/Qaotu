@@ -138,8 +138,19 @@ def _copy_scripts(pkg: Path) -> None:
         shutil.copy2(OUT / name, pkg / name)
 
 
+def _parse_range(text):
+    if not text:
+        return None
+    lo_s, hi_s = str(text).split(":")
+    lo, hi = float(lo_s), float(hi_s)
+    if not lo < hi:
+        raise ValueError(f"区间需要 lo<hi，收到 {text!r}")
+    return (lo, hi)
+
+
 def _export(*, units, lengths, coupling_lengths, bridges, out_path,
-            pitch, n_stubs, lbus, bridge_mode) -> None:
+            pitch, n_stubs, lbus, bridge_mode,
+            plan_range=None, plan_edge_um=None, plan_anchor=None) -> None:
     cmd = [
         _python(), "-m", "Qaotu.src.cli.run", "export",
         "--units", str(units),
@@ -154,6 +165,11 @@ def _export(*, units, lengths, coupling_lengths, bridges, out_path,
     ]
     if bridges:
         cmd.append("--bridges")
+    if plan_range:
+        cmd += ["--coupling-range", f"{plan_range[0]:g}:{plan_range[1]:g}",
+                "--bridge-edge-um", str(plan_edge_um)]
+        if plan_anchor is not None:
+            cmd += ["--plan-anchor", str(plan_anchor)]
     print(f"[sweep] 导出 {out_path.name} ...", flush=True)
     r = subprocess.run(cmd, cwd=str(PROJECT_ROOT), env=_env())
     if r.returncode != 0:
@@ -307,6 +323,10 @@ def stage1(args) -> int:
     if not values:
         raise SystemExit("第一阶段没有耦合长度取值")
     bridges = args.bridge_state == "yes"
+    plan_range = _parse_range(getattr(args, "coupling_range", None))
+    plan_edge_um = getattr(args, "bridge_edge_um", None)
+    plan_anchor = getattr(args, "plan_anchor", None)
+    plan_fps = []
     pkg = _make_pkg(args.out, f"stage1_{_slug(args.tag)}")
     _copy_scripts(pkg)
     folder = pkg / "stage1_coupling"
@@ -318,17 +338,35 @@ def stage1(args) -> int:
         out_path = folder / f"cl{cl:g}um.json"
         _export(units=units, lengths=lengths,
                 coupling_lengths=coupling_lengths, bridges=bridges,
-                out_path=out_path, **_base_args(args, units))
+                out_path=out_path, plan_range=plan_range,
+                plan_edge_um=plan_edge_um, plan_anchor=plan_anchor,
+                **_base_args(args, units))
+        plan_fp = None
+        if plan_range:
+            data = json.loads(out_path.read_text(encoding="utf-8"))
+            plan_fp = (data.get("bridges") or {}).get("plan", {}).get("fingerprint")
+            if not plan_fp:
+                raise SystemExit(f"{out_path.name} 没有 plan 指纹（区间模式）")
+            plan_fps.append((out_path.name, plan_fp))
+            print(f"[sweep] {out_path.name} plan {plan_fp}", flush=True)
         _tag_json(out_path, {
             "experiment": _slug(args.tag), "stage": "stage1",
             "bridge_state": "with" if bridges else "without",
             "units": units, "res_lengths": lengths,
             "coupling_lengths": coupling_lengths,
             "swept_coupling_um": cl,
+            "plan_fingerprint": plan_fp,
         })
         variant = f"cl{cl:g}um"
         for i in range(units):
             rows.append([variant, f"{cl:g}", f"u{i}", "", "", "", ""])
+    if plan_range and len({fp for _, fp in plan_fps}) > 1:
+        detail = "\n".join(f"  {name}: {fp}" for name, fp in plan_fps)
+        raise SystemExit(
+            "区间桥计划指纹不一致（同一区间、同一锚点必须相同）：\n" + detail)
+    if plan_range:
+        print(f"[sweep] 区间计划指纹一致：{plan_fps[0][1]}",
+              flush=True)
     _write_bat(folder, "s1_wb" if bridges else "s1_nb", "cl*.json", bridges)
     _write_csv(folder / "results_stage1.csv",
                ["variant", "coupling_um", "unit", "f_ghz", "qc",
@@ -559,6 +597,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="也可直接给逗号分隔的耦合长度，覆盖 start/stop/step")
     p.add_argument("--qc-min", type=float, default=1600.0)
     p.add_argument("--bridge-state", choices=("no", "yes"), default="no")
+    p.add_argument("--coupling-range", default=None,
+                   help="lo:hi，显式开启区间桥计划；各取值导出后断言指纹一致")
+    p.add_argument("--bridge-edge-um", type=float,
+                   default=spec.BRIDGE_EDGE_CLEAR_UM,
+                   help="区间计划的桥板到禁区净距 µm，默认 12")
+    p.add_argument("--plan-anchor", type=float, default=None,
+                   help="区间计划的锚点 L_c µm；缺省取 spec.COUPLING_LENGTHS")
     p.set_defaults(func=stage1)
 
     p = sub.add_parser("stage2", help="第二阶段：逐单元腔长")
