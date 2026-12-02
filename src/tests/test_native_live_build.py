@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import copy
 import fnmatch
+import math
 import os
 import subprocess
 import sys
@@ -86,12 +87,17 @@ def test_native_plan_skips_covered_sheets_and_seeds():
     assert step["op"] == "native_build"
     assert step["recipes"] == 6
     assert step["primitives"] == 44
+    assert step["local_recipes"] == 2
+    assert step["bridge_recipes"] == 4
     assert step["bridge_plates"] == 17
     assert step["variables"] == {"arm_0": "845.937um"}
+    assert "实例位置" in step["note"]
     ops = [s["op"] for s in plan["steps"]]
     assert ops.index("native_build") < ops.index("subtract_etches")
     # 4 个臂桥种子被配方覆盖，只剩静态总线/支节种子。
     assert plan["bridges"]["seeds"] == 6
+    assert plan["bridges"]["native_recipes"] == 4
+    assert plan["bridges"]["native_plates"] == 17
 
 
 # ---------------------------------------------------------------- CLI
@@ -165,6 +171,7 @@ class _FakeModeler:
         self.set_wcs_calls: list[str] = []
         self.bad_wcs_calls: list[str] = []
         self.unite_ok = True
+        self.events: list[tuple] = []
         self.oeditor = _FakeOeditor(self)
 
     def register(self, name):
@@ -189,10 +196,13 @@ class _FakeModeler:
         kinds = kwargs.get("segment_type")
         if kinds:
             need = 1 + sum(2 if str(k).lower() == "arc" else 1 for k in kinds)
-            if len(pts) < need:
-                raise ValueError(
-                    "position_list too short for segment_type: "
-                    f"{len(pts)} < {need}")
+            assert len(pts) == need, (
+                f"segment_type 需要 {need} 点，收到 {len(pts)}")
+            assert str(kinds[0]).lower() != "arc", \
+                "首段不能是 Arc（AEDT 不稳定，收口会把弧变成弦）"
+            assert any(str(k).lower() == "arc" for k in kinds), \
+                "segment_type 里没有 Arc，圆弧被建成直线"
+            assert pts[0] != pts[-1], "close_surface 收口，不应重复首点"
         name = kwargs.get("name")
         self.register(name)
         self.last_polyline = (pts, kwargs)
@@ -202,6 +212,17 @@ class _FakeModeler:
         if not self.unite_ok:
             return False
         for n in names[1:]:
+            self.objects.discard(n)
+        return True
+
+    def subtract(self, blank, tools, keep_originals=False):
+        self.events.append(("subtract", blank))
+        return True
+
+    def delete(self, names):
+        if isinstance(names, str):
+            names = [names]
+        for n in names:
             self.objects.discard(n)
         return True
 
@@ -301,6 +322,34 @@ def test_inner_zero_arc_points_match_segment_types():
     assert len(pts) == 4, "圆心 + 弧起点/中点/终点；收口由 close_surface 补"
 
 
+def test_ring_sector_arc_points_keep_both_arcs_after_line():
+    """环形扇区：首段 Line（切在 a1 径向线中点），两段 Arc 都保留。"""
+    bh = load_build_hfss()
+    pts, kinds = bh._native_arc_points({
+        "name": "b1", "center": ["0", "0"], "inner": "20", "outer": "30",
+        "start_deg": "90", "sweep_deg": "-90", "z": "0"})
+    need = 1 + sum(2 if k == "Arc" else 1 for k in kinds)
+    assert kinds == ["Line", "Arc", "Line", "Arc"]
+    assert len(pts) == need == 7
+    assert pts[0] != pts[-1], "close_surface 收口，点位里不能重复首点"
+
+    def xy(p):
+        return bh.native_eval(p[0], {}), bh.native_eval(p[1], {})
+
+    r2 = 20.0 / math.sqrt(2)
+    r3 = 30.0 / math.sqrt(2)
+    want = [(25.0, 0.0),                     # M：a1=0° 径向线半径中点
+            (20.0, 0.0),                     # I(a1)
+            (r2, r2),                        # I(am=45°)
+            (0.0, 20.0),                     # I(a0=90°)
+            (0.0, 30.0),                     # O(a0)
+            (r3, r3),                        # O(am)
+            (30.0, 0.0)]                     # O(a1)；close_surface 补回 M
+    for got, expect in zip([xy(p) for p in pts], want):
+        assert abs(got[0] - expect[0]) < 1e-9, (got, expect)
+        assert abs(got[1] - expect[1]) < 1e-9, (got, expect)
+
+
 def test_fake_build_unites_and_registers():
     netlist, _, _ = _fixture()
     bh = load_build_hfss()
@@ -339,6 +388,105 @@ def test_fake_build_fails_fast_on_unite():
         assert "unite 失败" in str(exc)
     else:
         raise AssertionError("unite 失败必须中止，不能回退预计算 sheets")
+
+
+def test_native_local_recipes_follow_instance_order():
+    """u0_res 的 trace/cut 在其实例位置建；臂桥配方留到 bridges 步。"""
+    netlist, _, _ = _fixture()
+    bh = load_build_hfss()
+    hfss = _FakeHfss()
+    events = hfss.modeler.events
+    saved = {}
+
+    def patch(name, fn):
+        saved[name] = getattr(bh, name)
+        setattr(bh, name, fn)
+
+    def ground(h, chip, info):
+        name = f"ground_{chip}"
+        h.modeler.register(name)
+        return name
+
+    def sheet(h, sh):
+        events.append(("sheet", sh["inst"], sh["name"]))
+        h.modeler.register(sh["name"])
+        return sh["name"]
+
+    orig_primitive = bh._native_build_primitive
+
+    def native_primitive(h, rec, prim, name=None):
+        events.append(("native", rec["name"], prim.get("name")))
+        return orig_primitive(h, rec, prim, name=name)
+
+    def rect(modeler, origin, sizes, name, material=None):
+        modeler.register(name)
+        return name
+
+    def box(modeler, origin, sizes, name, material):
+        modeler.register(name)
+        return name
+
+    def unite_batches(h, batches, name_of, failures):
+        events.append(("unite", len(batches)))
+        return 0, [], len(batches)
+
+    def fillet(h, obj_name, targets, *args, **kwargs):
+        events.append(("fillet", obj_name))
+        return 0, 0
+
+    def pec(h, names, boundary_name="Metal_PEC"):
+        events.append(("pec", len(names)))
+        return True
+
+    def bridges(h, data, cfg, failures=None, native_plates=0):
+        events.append(("bridges", int(native_plates)))
+        return len(data.get("bridges") or [])
+
+    patch("_draw_ground", ground)
+    patch("_draw_local_sheet", sheet)
+    patch("_native_build_primitive", native_primitive)
+    patch("_raw_create_rectangle", rect)
+    patch("_raw_create_box", box)
+    patch("_apply_unite_batches", unite_batches)
+    patch("fillet_after_unite", fillet)
+    patch("_assign_pec_sheets", pec)
+    patch("build_bridges", bridges)
+    try:
+        out = bh.render_netlist(
+            netlist, cfg={"connect": True, "raw_etch": True}, hfss=hfss,
+            with_ports=False, with_bridges=True,
+            with_substrate=False, with_airbox=False,
+            fillet=True, native_build=True)
+    finally:
+        for name, fn in saved.items():
+            setattr(bh, name, fn)
+
+    # local native：pf 的 sheets 之后、u0_cbit 的 sheets 之前。
+    native_local = [i for i, e in enumerate(events)
+                    if e[0] == "native"
+                    and e[1] in ("trace_u0_res", "cut_u0_res")]
+    pf = [i for i, e in enumerate(events)
+          if e[0] == "sheet" and e[1] == "pf"]
+    cbit = [i for i, e in enumerate(events)
+            if e[0] == "sheet" and e[1] == "u0_cbit"]
+    assert native_local and pf and cbit
+    assert max(pf) < min(native_local) < max(native_local) < min(cbit)
+    local_names = []
+    for e in events:
+        if e[0] == "native" and e[1] in ("trace_u0_res", "cut_u0_res"):
+            if not local_names or local_names[-1] != e[1]:
+                local_names.append(e[1])
+    assert local_names == ["trace_u0_res", "cut_u0_res"]
+
+    # global native 桥：PEC 之后、bridges 步里建，17 座一起交给自检。
+    native_bridge = [i for i, e in enumerate(events)
+                     if e[0] == "native" and str(e[1]).startswith("AB_")]
+    bridge_step = next(i for i, e in enumerate(events) if e[0] == "bridges")
+    last_pec = max(i for i, e in enumerate(events) if e[0] == "pec")
+    assert native_bridge
+    assert last_pec < min(native_bridge) < bridge_step
+    assert events[bridge_step][1] == 17
+    assert out["n_native_bridges_built"] == 17
 
 
 if __name__ == "__main__":

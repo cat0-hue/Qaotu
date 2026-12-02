@@ -1229,6 +1229,14 @@ def native_local_recipes(netlist: dict) -> list[dict]:
             if isinstance(r, dict) and r.get("frame") == "local" and r.get("name")]
 
 
+def native_local_recipe_map(netlist: dict) -> dict[str, list[dict]]:
+    """owner → local 配方，保持网表声明顺序；实例构建时按 owner 就地取用。"""
+    out: dict[str, list[dict]] = {}
+    for rec in native_local_recipes(netlist):
+        out.setdefault(rec.get("owner"), []).append(rec)
+    return out
+
+
 def native_bridge_recipes(netlist: dict) -> list[dict]:
     """``frame=global`` 且带 duplicate 的配方：臂桥。"""
     block = netlist.get("native_sweep") or {}
@@ -1335,9 +1343,19 @@ def _native_affine_expr(offset_expr: str, b: float, scale_expr: str) -> str:
     return f"({offset_expr}) + {_native_fmt_num(b)} * ({scale_expr})"
 
 
+def _native_expr_str(value) -> str:
+    """图元参数值 → arith1 表达式字符串；数值按 µm 常数格式化。"""
+    return value if isinstance(value, str) else _native_fmt_num(float(value))
+
+
 def _native_arc_points(prim: dict):
-    """环形/扇形扇区 → ``(points, kinds)``，坐标仍是 arith1 表达式。"""
-    cx, cy = prim["center"]
+    """环形/扇形扇区 → ``(points, kinds)``，坐标仍是 arith1 表达式。
+
+    环形扇区从 a1 处径向线的半径中点 M 起笔：首段必须是 Line（AEDT 对
+    首段 Arc 不稳定，静态建面同样避免），随后内弧、a0 处径向线、外弧；
+    ``close_surface`` 补 O(a1)→M。两段弧都保留，收口不会把弧收成弦。
+    """
+    cx, cy = (_native_expr_str(v) for v in prim["center"])
     ri, ro = prim["inner"], prim["outer"]
     a0 = math.radians(native_eval(prim["start_deg"], {}))
     sw = math.radians(native_eval(prim["sweep_deg"], {}))
@@ -1346,6 +1364,7 @@ def _native_arc_points(prim: dict):
     z = prim["z"]
 
     def pt(radius, ang):
+        radius = _native_expr_str(radius)
         return [_native_affine_expr(cx, math.cos(ang), radius),
                 _native_affine_expr(cy, math.sin(ang), radius),
                 z]
@@ -1356,8 +1375,30 @@ def _native_arc_points(prim: dict):
         # 4 点：圆心 → 弧起点 → 弧中点 → 弧终点。最后一条直线由
         # close_surface 自动补回圆心；再列一段 Line 会缺一个点，pyaedt 拒建。
         return [[cx, cy, z]] + outer, ["Line", "Arc"]
+    ri_s, ro_s = _native_expr_str(ri), _native_expr_str(ro)
     inner = [pt(ri, a1), pt(ri, am), pt(ri, a0)]
-    return outer + inner, ["Arc", "Line", "Arc"]
+    # 半径中点 M 的坐标写成两个半系数项之和，避免把 (ri+ro)/2 整体套括号
+    # 后超过 arith1 的嵌套上限（括号每层推高解析深度）。
+    def _half_sum(offset, coef, expr_a, expr_b):
+        out = f"({offset})"
+        for c, expr in ((coef, expr_a), (coef, expr_b)):
+            if abs(c) < 5e-13:
+                continue
+            sign = " - " if c < 0 else " + "
+            out += f"{sign}{_native_fmt_num(abs(c))} * ({expr})"
+        return out
+
+    half_cos, half_sin = 0.5 * math.cos(a1), 0.5 * math.sin(a1)
+    mid = [_half_sum(cx, half_cos, ri_s, ro_s),
+           _half_sum(cy, half_sin, ri_s, ro_s), z]
+    pts = [mid] + inner + outer
+    kinds = ["Line", "Arc", "Line", "Arc"]
+    need = 1 + sum(2 if k == "Arc" else 1 for k in kinds)
+    if len(pts) != need:
+        raise NativeError(
+            f"arc {prim.get('name')}: 点数 {len(pts)} != 1 + Σ(Line 1, Arc 2) "
+            f"= {need}")
+    return pts, kinds
 
 
 def _native_build_primitive(hfss, recipe: dict, prim: dict,
@@ -1535,6 +1576,40 @@ def _native_build_bridge(hfss, rec: dict) -> list[str]:
     return names
 
 
+def _native_build_owner_recipes(hfss, recs, inst, metals, etches,
+                                name_of) -> list[str]:
+    """在当前实例 CS 里建该 owner 的全部 local 配方，并登记 subtract/unite 表。"""
+    objects = []
+    for rec in recs:
+        obj = _native_build_recipe_group(hfss, rec)
+        chip = rec.get("chip") or inst.get("chip")
+        if rec.get("subtract"):
+            etches.setdefault(chip, []).append(
+                (obj, inst.get("etch_group") or f"etch_{chip}"))
+        else:
+            metals.setdefault(chip, []).append(obj)
+        if rec.get("member"):
+            name_of[rec["member"]] = obj
+        objects.append(obj)
+    return objects
+
+
+def build_native_bridges(hfss, netlist: dict, with_bridges: bool = True) -> int:
+    """按 ``frame=global`` 配方建臂桥并 DuplicateAlongLine，返回桥板份数。
+
+    由渲染入口在 bridges 步调用，让 PEC 与桥面自检把原生桥板一起算。
+    """
+    if not with_bridges:
+        return 0
+    plates = 0
+    for rec in native_bridge_recipes(netlist):
+        _set_wcs(hfss, "Global")
+        _native_build_bridge(hfss, rec)
+        plates += int((rec.get("duplicate") or {}).get("count") or 0)
+    _set_wcs(hfss, "Global")
+    return plates
+
+
 def build_native_recipes(hfss, netlist: dict, *, insts=None, metals=None,
                          etches=None, name_of=None, failures=None,
                          with_bridges: bool = True,
@@ -1543,7 +1618,9 @@ def build_native_recipes(hfss, netlist: dict, *, insts=None, metals=None,
 
     ``local`` 配方在实例相对 CS 里建，图元 unite 成 recipe 名（现有管线
     期望的对象名）；``global`` 配方（桥）在 Global 建并 DuplicateAlongLine。
-    返回 ``{"objects": [...], "bridge_plates": N, "variables": {...}}``。
+    ``render_netlist`` 按实例顺序逐条调用本文件的 local 辅助函数；本函数
+    保留给一次性构建与测试。返回 ``{"objects": [...], "bridge_plates": N,
+    "variables": {...}}``。
     """
     block = netlist.get("native_sweep")
     if not block:
@@ -1557,41 +1634,19 @@ def build_native_recipes(hfss, netlist: dict, *, insts=None, metals=None,
     metals = metals if metals is not None else {}
     etches = etches if etches is not None else {}
     name_of = name_of if name_of is not None else {}
-    failures = failures if failures is not None else []
     objects: list[str] = []
 
-    by_owner: dict[str, list] = {}
-    for rec in block.get("recipes") or []:
-        if rec.get("frame") == "local":
-            by_owner.setdefault(rec.get("owner"), []).append(rec)
-    for owner, recs in by_owner.items():
+    for owner, recs in native_local_recipe_map(netlist).items():
         inst = insts.get(owner)
         if inst is None:
             raise NativeError(f"native recipe: owner {owner!r} 不在 instances")
         z = float(inst.get("z_um", 0.0))
         _set_wcs(hfss, _native_instance_cs(hfss, inst, z))
-        for rec in recs:
-            obj = _native_build_recipe_group(hfss, rec)
-            chip = rec.get("chip") or inst.get("chip")
-            if rec.get("subtract"):
-                etches.setdefault(chip, []).append(
-                    (obj, inst.get("etch_group") or f"etch_{chip}"))
-            else:
-                metals.setdefault(chip, []).append(obj)
-            if rec.get("member"):
-                name_of[rec["member"]] = obj
-            objects.append(obj)
+        objects.extend(_native_build_owner_recipes(
+            hfss, recs, inst, metals, etches, name_of))
         _set_wcs(hfss, "Global")
 
-    bridge_plates = 0
-    if with_bridges:
-        for rec in block.get("recipes") or []:
-            if rec.get("frame") != "global" or not rec.get("duplicate"):
-                continue
-            _set_wcs(hfss, "Global")
-            _native_build_bridge(hfss, rec)
-            bridge_plates += int((rec.get("duplicate") or {}).get("count") or 0)
-    _set_wcs(hfss, "Global")
+    bridge_plates = build_native_bridges(hfss, netlist, with_bridges)
     return {"objects": objects, "bridge_plates": bridge_plates,
             "variables": variables}
 
@@ -1852,11 +1907,16 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
     seeds = bridges.get("seeds") or bridges.get("runs") or []
     native_build = bool((cfg or {}).get("native_build") and data.get("native_sweep"))
     native_step = None
+    native_plates = 0
     if native_build:
         covered = native_covered_bridge_segments(data)
         seeds = [s for s in seeds
                  if str(s.get("segment") or s.get("group")) not in covered]
-        recs = native_local_recipes(data) + native_bridge_recipes(data)
+        local_recs = native_local_recipes(data)
+        bridge_recs = native_bridge_recipes(data)
+        recs = local_recs + bridge_recs
+        native_plates = native_bridge_plate_count(
+            data, with_bridges=bool((cfg or {}).get("with_bridges", True)))
         variables = {}
         try:
             official, incidental = _native_vars(data)
@@ -1869,10 +1929,12 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
             "method": "primitive_recipe",
             "recipes": len(recs),
             "primitives": sum(len(r.get("primitives") or []) for r in recs),
+            "local_recipes": len(local_recs),
+            "bridge_recipes": len(bridge_recs),
             "variables": {k: f"{v:g}um" for k, v in sorted(variables.items())},
-            "bridge_plates": native_bridge_plate_count(
-                data, with_bridges=bool((cfg or {}).get("with_bridges", True))),
-            "note": "按 native_sweep 图元配方建动特征；之后仍 subtract → unite → fillet → PEC",
+            "bridge_plates": native_plates,
+            "note": "local 配方在各自实例位置就地建；global 桥配方在 bridges 步建；"
+                    "之后仍 subtract → unite → fillet → PEC",
         }
     steps = [
         {"op": "construct_segments",
@@ -1906,7 +1968,10 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
          "method": "seed_and_duplicate_along_line",
          "DuplicateAlongLine": True,
          "seeds": len(seeds),
-         "note": "每段种子桥按座数 DuplicateAlongLine，不按绝对点逐座建"},
+         "native_recipes": len(native_bridge_recipes(data)) if native_build else 0,
+         "native_plates": native_plates,
+         "note": "每段种子桥按座数 DuplicateAlongLine，不按绝对点逐座建；"
+                 "native 桥配方也在本步建，与静态桥一起赋 PEC、一起自检"},
     ]
     if native_step is not None:
         # 图元配方在 subtract 之前建；默认路径不插入该步。
@@ -4461,8 +4526,9 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
     """干净网表 → AEDT。不连 AEDT 时（未给 hfss 且 cfg 不要求连接）只返回构造摘要。
 
     ``native_build=True`` 是显式 opt-in：网表必须带 ``native_sweep``；配方
-    覆盖的 trace/cut sheets 与臂桥种子不再走预计算路径，改由
-    ``build_native_recipes`` 在 subtract 之前建。默认路径不变。
+    覆盖的 trace/cut sheets 与臂桥种子不再走预计算路径。local 配方在各自
+    实例的位置就地建（不排到全部静态单元/replica 之后），global 桥配方在
+    bridges 步建。默认路径不变。
 
     返回 dict：failures, unite_ok, fillet_ok, bridges_ok, 以及各类计数。
     """
@@ -4506,6 +4572,7 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                if with_bridges else [])
     native_recs = ((native_local_recipes(netlist) + native_bridge_recipes(netlist))
                    if native_build else [])
+    native_by_owner = native_local_recipe_map(netlist) if native_build else {}
     native_plates = (native_bridge_plate_count(netlist, with_bridges=with_bridges)
                      if native_build else 0)
     steps = unite_steps(netlist)
@@ -4583,7 +4650,7 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
             gname = _draw_ground(hfss, chip, info)
             name_of[f"ground_{chip}"] = gname
         _perf_record(timings, "ground", time.perf_counter() - t, chips=len(chips))
-        # ---- 2) 实例相对 CS + 构造（卫生已在 construct_sheets 里做） ----
+        # ---- 2) 实例相对 CS + 构造（native local 配方随实例就地建） ----
         t = time.perf_counter()
         by_inst = {}
         for sh in sheets:
@@ -4592,17 +4659,35 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         replica_skip = replicas["skip"]
         replica_by_template = replicas["by_template"]
         template_drawn = {}
-        for iname, group in by_inst.items():
+        native_objects: list[str] = []
+        native_bridge_plates = 0
+        t_native_local = 0.0
+        for iname, inst in insts.items():
             if iname in replica_skip:
                 continue                       # 模板建完统一复制，见下面
-            inst = insts[iname]
+            group = by_inst.get(iname) or []
+            native_recs_here = native_by_owner.get(iname) or []
+            if not group and not native_recs_here:
+                continue
             z = float(inst.get("z_um", (chips.get(inst.get("chip")) or {}).get("z_um", 0.0)))
-            cs = _instance_cs(hfss, inst, z)
+            # native owner 在非 fresh 会话里可能已有 CS；先查名字再复用，
+            # 不拿 SetWCS 试探（缺失名字的 SetWCS 会污染会话）。
+            cs = (_native_instance_cs(hfss, inst, z) if native_recs_here
+                  else _instance_cs(hfss, inst, z))
             _set_wcs(hfss, cs)
-            drawn = _draw_sheet_list(hfss, group, metals, etches, name_of, failures)
+            drawn = (_draw_sheet_list(hfss, group, metals, etches, name_of, failures)
+                     if group else [])
+            if native_recs_here:
+                tn = time.perf_counter()
+                native_objects.extend(_native_build_owner_recipes(
+                    hfss, native_recs_here, inst, metals, etches, name_of))
+                t_native_local += time.perf_counter() - tn
             if iname in replica_by_template:
                 template_drawn[iname] = drawn
             _set_wcs(hfss, "Global")
+        if native_build:
+            _perf_record(timings, "native", t_native_local,
+                         objects=len(native_objects))
         # 模板实例建完后，在 Global 里沿 +x 复制；复制失败只对缺的成员回退。
         replicated = 0
         for tname, drawn in template_drawn.items():
@@ -4651,24 +4736,6 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
             print(f"[replica] {grp['group']}: 模板 {tname}，{len(members)} 个成员"
                   f"（回退 {len(missing)} 个）", flush=True)
         summary["n_replica_copies"] = replicated
-        # ---- 原生图元配方：在 subtract 之前建动特征 ----
-        native_bridge_plates = 0
-        if native_build:
-            t = time.perf_counter()
-            native_out = build_native_recipes(
-                hfss, netlist, insts=insts, metals=metals, etches=etches,
-                name_of=name_of, failures=failures, with_bridges=with_bridges,
-                apply_variables=False)
-            native_bridge_plates = int(native_out.get("bridge_plates") or 0)
-            _perf_record(timings, "native", time.perf_counter() - t,
-                         objects=len(native_out.get("objects") or []),
-                         bridge_plates=native_bridge_plates)
-            if native_bridge_plates != native_plates:
-                raise NativeError(
-                    f"native bridge plates {native_bridge_plates} != "
-                    f"expected {native_plates}")
-            print(f"[native] 建配方对象 {len(native_out.get('objects') or [])} 个，"
-                  f"桥板 {native_bridge_plates} 座", flush=True)
         # 合并负片是全局坐标面，按组自带的 z 在 Global 建一张 sheet。
         if merged_sheets:
             _set_wcs(hfss, "Global")
@@ -4795,9 +4862,18 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         # ---- 7) 种子桥 + DuplicateAlongLine ----
         t = time.perf_counter()
         built = 0
+        if native_build and with_bridges:
+            # 原生桥配方在本步建，和静态种子桥一起赋 PEC、一起自检。
+            native_bridge_plates = build_native_bridges(hfss, netlist)
+            if native_bridge_plates != native_plates:
+                raise NativeError(
+                    f"native bridge plates {native_bridge_plates} != "
+                    f"expected {native_plates}")
+        if native_build:
+            print(f"[native] 建配方对象 {len(native_objects)} 个，"
+                  f"桥板 {native_bridge_plates} 座", flush=True)
         if with_bridges and (bridges or native_bridge_plates):
-            # native_bridge_plates 已按配方建好；build_bridges 只建剩余静态
-            # 种子，但 PEC/自检把两批桥板一起算。
+            # build_bridges 只建剩余静态种子；PEC/自检把两批桥板一起算。
             built = build_bridges(hfss, {"bridges": bridges}, cfg, failures,
                                   native_plates=native_bridge_plates)
         bridges_ok = (built == len(bridges)) if with_bridges else None

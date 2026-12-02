@@ -296,6 +296,36 @@ def test_recipe_geometry_matches_sheets_at_anchor():
         assert sym <= 1.0, f"{rec_name}: 配方与 sheets 对称差 {sym:.6f} µm²"
 
 
+def test_native_cut_tip_matches_fillet_feature():
+    """native cut 的 23° 尖角落在 features.tip_23deg 上，误差 < 1 nm。"""
+    from shapely.geometry import Point, Polygon
+    from shapely.ops import unary_union
+    from Qaotu.src.toolbox_metal import cpw
+    netlist, built, _ = _fixture()
+    block = built["native_sweep"]
+    values = {"arm_0": block["axes"][0]["anchor_um"]}
+    inst = next(i for i in netlist["instances"] if i["name"] == "u0_res")
+    sheets = {s["name"]: s for s in inst["sheets"]}
+    rec = next(r for r in block["recipes"] if r["name"] == "cut_u0_res")
+    native = unary_union([
+        _primitive_polygon(p, values, n=4096) for p in rec["primitives"]
+        if p["type"] in ("rectangle", "arc")])
+    static = Polygon(cpw.segments_to_ring(
+        sheets["cut_u0_res"]["segments"], sagitta_um=1e-6))
+    feature = next(f for f in netlist["features"]
+                   if f["class"] == "tip_23deg" and f["owner"] == "u0_res")
+    # features 是世界坐标；反变换回实例局部再比。
+    th = math.radians(-float(inst.get("orientation_deg", 0.0)))
+    wx = float(feature["xy"][0]) - float(inst.get("pos_x_um", 0.0))
+    wy = float(feature["xy"][1]) - float(inst.get("pos_y_um", 0.0))
+    target = Point(wx * math.cos(th) - wy * math.sin(th),
+                   wx * math.sin(th) + wy * math.cos(th))
+    assert native.boundary.distance(target) < 1e-3, \
+        f"native cut 尖角离目标 {native.boundary.distance(target):.6g} µm"
+    assert static.boundary.distance(target) < 1e-3, \
+        f"静态 cut 尖角离目标 {static.boundary.distance(target):.6g} µm"
+
+
 def test_build_block_rejects_bad_axes():
     netlist, _, samples = _fixture()
     axis = {"param": "L_c", "kind": "arm", "unit": 0,

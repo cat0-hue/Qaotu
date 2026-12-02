@@ -1,5 +1,27 @@
 # 变更说明
 
+## 2026-12-02 原生扫参：环形扇区保留圆弧，native local 按实例顺序建
+
+- `out/build_hfss.py` 的 `_native_arc_points`：环形扇区不再以 Arc 开头。
+  从 a1 处径向线的半径中点 M 起笔，点位为
+  `[M, I(a1), I(am), I(a0), O(a0), O(am), O(a1)]`，`segment_type` 为
+  `["Line", "Arc", "Line", "Arc"]`；`close_surface` 补 O(a1)→M。两段
+  Arc 都保留，收口不会把外弧收成弦。AEDT 对首段 Arc 不稳定，内网实测
+  的菱形/六边形折线就是这条路径。`inner=0` 的扇区仍是 4 点
+  `["Line", "Arc"]`。点数按 `1 + Σ(Line 1, Arc 2)` 自检。
+- 环形扇区的半径中点 M 写成两个半系数项之和，避免把 `(ri+ro)/2` 整体
+  套括号后超过 arith1 的嵌套上限。
+- `render_netlist` 把 native local 配方接回实例构建顺序：u0_res 的
+  trace/cut 在它自己的实例位置建，不再等所有静态单元和 replica 完成；
+  global 桥配方移到 bridges 步，与静态种子桥一起赋 PEC、一起自检。
+  被配方覆盖的静态 sheets/桥种子跳过、失败即停、
+  subtract → unite → fillet → PEC → ports 的顺序都不变。
+- 测试：环形扇区首段 Line、两段 Arc、7 点几何；fake `create_polyline`
+  断言点数、首段非 Arc、含 Arc、不重复首点；新增 fake 渲染的实例顺序
+  测试（trace/cut 在 pf 与 u0_cbit 之间，臂桥在 PEC 之后、bridges 步）；
+  新增 native cut 的 23° 尖角与 `features.tip_23deg` 的对齐测试。
+- 默认导出/渲染计划不变，三份交付网表哈希与 571 座不变。
+
 ## 2026-12-02 原生扫参：内圆为零的扇区点数修复
 
 - `out/build_hfss.py` 的 `_native_arc_points`：`inner=0` 的扇区现在返回
