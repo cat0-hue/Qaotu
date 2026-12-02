@@ -58,6 +58,23 @@
   识别与回退、raw CreateCircle 参数、失败回退、render_plan 圆面可见性，
   以及关闭识别前后 sheet 名单/环/z/subtract/etch_group 完全一致。
 - 默认导出不变，三份交付网表哈希与 571 座不变。
+## 2026-12-02 Cbit 蚀刻：原生 pad-offset 图元配方离线原型
+
+- 新增 `src/toolbox_metal/cbit_pad_recipe.py`：由 `Cbit.make` 的构造顺序推导
+  3 个图元（圆 `r=r_pad+gap=60`、横臂圆角矩形 `260×22` 圆角 `6.5`、脖子圆角
+  矩形 `20×30` 圆角 `5`），并给出 `cbit_gap_CD` 的解析特征点。纯函数，不 import
+  Qiskit Metal / Shapely / AEDT，不接入默认导出或渲染。
+- 新增 `src/tests/test_cbit_pad_recipe.py`：逐实例与 u10 当前轮廓对比。对原始
+  1,215 点环最大偏差 `0.016565 µm`（最大径向 `0.025058 µm`）、对合并后
+  528 点面 `0.024829 µm`（最大径向 `0.025058 µm`，验收线 `0.05 µm`）；
+  `cbit_gap_CD` 特征点差 `1.7e-7 µm`（验收线 `0.01 µm`）；
+  配方面积比当前轮廓大 `3.44–3.49 µm²`，差异来自参考轮廓的 128 边形圆盘
+  （`Cbit.CIRCLE_RESOLUTION=32`）与卫生后的合并面，不是配方圆角误差。
+- `select_source` 在任一验收线不过时返回 `source="contour"`，保留现有轮廓
+  fallback，不放宽阈值。直角矩形版本（去掉两个圆角）实测最大偏差
+  `2.698411 µm`，测试确认会被回退——圆角不是可选项。
+- 默认三份交付网表哈希与 571 座桥不变。
+- 本原型不改 `out/build_hfss.py`，`VARIABLES.md` 无需更新。
 
 ## 2026-12-02 原生扫参：变量先建、keep-etch 不自改名
 
