@@ -1,5 +1,25 @@
 # 变更说明
 
+## 2026-12-02 原生扫参：实时 native build（opt-in）
+
+- `out/build_hfss.py` 新增 `--native-build`（仅在网表带 `native_sweep` 时
+  有效）：进入几何前用 raw `ChangeProperty` 写本地变量（常数带 `um`），
+  再按图元配方在实例相对 CS / Global 建 rectangle / box / 弧段 polyline。
+- 同一 recipe 的图元建完 `unite` 成一个对象，名字保持现有管线期望的
+  `trace_u0_res` / `cut_u0_res`；cut 仍作为 subtract 工具，trace 仍按
+  `res_short_ground` 并入地。臂桥按配方建顶板 + 桥墩并走现有
+  `DuplicateAlongLine`，份数用配方 `duplicate.count`。
+- `--native-build` 时 `construct_sheets` 跳过配方覆盖的 trace/cut sheets，
+  `netlist_bridge_items` 跳过配方覆盖的臂桥 run；其余静态几何不变。
+- 失败即停：配方 owner/图元/member 不存在、图元数不符、unite 失败、
+  桥板份数不符都抛错，不回落成预计算 sheets。
+- `--dry-run` 显示原生图元/变量/桥份数与覆盖后的构造片/桥座；
+  `--check-native` 保持可用。
+- G2 内网已 PASS（变量更新后 unite/fillet/PEC/DuplicateAlongLine 均有效）；
+  G3 `L_c` 条件轴仍未做。
+- 新增 `tests/test_native_live_build.py` 并加入 `run_all.py` 的 SLOW。
+  默认导出/渲染计划逐字节/逐键不变，三份交付哈希与 571 座不变。
+
 ## 2026-12-02 原生扫参：图元配方（opt-in）
 
 - 新增 `toolbox_metal/native_sweep.py`（纯标准库，不 import QM/AEDT）：
