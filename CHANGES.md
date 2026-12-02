@@ -1,5 +1,25 @@
 # 变更说明
 
+## 2026-12-02 原生扫参：实时 native build 实例坐标系复用修复
+
+- `out/build_hfss.py` 的 `_native_instance_cs` 不再用
+  `set_working_coordinate_system` 试探 CS 是否存在：先只读
+  `oeditor.GetChildNames("CoordinateSystems")`，名字存在则复用，缺失才走
+  `_instance_cs` 创建；切 WCS 仍由调用方 `_set_wcs` 负责。
+- 内网实测的两个 gRPC 坑：
+  1. 新设计里变量尚不存在时，`ChangeProperty` 的 `ChangedProps` 会报
+     gRPC 错；必须有 `NewProps` 创建路径（当前先 ChangedProps、失败再
+     NewProps），并用 `hfss.odesign.ChangeProperty`，不要用
+     `modeler.oeditor.ChangeProperty`。
+  2. 在缺失的 CS 上调用 SetWCS 会报
+     `Failed to execute gRPC AEDT command: SetWCS`，且会把会话带坏；
+     随后 `GetChildNames` / `create_coordinate_system` 也一起失败。
+     必须先查 `GetChildNames`，再决定复用或创建，不能用 SetWCS 试探。
+- `tests/test_native_live_build.py` 的 fake 记录 `create_coordinate_system`
+  与 SetWCS 调用，覆盖 CS 缺失、已存在、空表三种情况，并断言全程没有在
+  缺失名字上的 SetWCS；变量 NewProps 断言保留。
+- 默认导出/渲染计划不变，三份交付网表哈希与 571 座不变。
+
 ## 2026-12-02 原生扫参：实时 native build 变量创建修复
 
 - `out/build_hfss.py` 的 `_native_set_variable` 改用 `hfss.odesign.ChangeProperty`：

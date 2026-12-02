@@ -1445,13 +1445,23 @@ def _native_apply_variables(hfss, netlist: dict) -> dict:
 
 
 def _native_instance_cs(hfss, inst: dict, z_um: float) -> str:
-    """复用已存在的实例 CS；没有才新建（避免同一 CS 名重复创建）。"""
+    """返回实例可用的相对 CS；缺才新建。切 WCS 由调用方的 ``_set_wcs`` 负责。
+
+    不能先用 ``set_working_coordinate_system`` 试探：CS 不存在时 SetWCS 的
+    gRPC 失败会把会话带坏，后续 ``GetChildNames`` / ``create_coordinate_system``
+    也跟着失败。先做只读查询，再决定复用还是创建。
+    """
     name = f"CS_{inst['name']}"
     try:
-        hfss.modeler.set_working_coordinate_system(name)
+        raw = hfss.modeler.oeditor.GetChildNames("CoordinateSystems")
+    except Exception as exc:                            # noqa: BLE001
+        raise NativeError(f"native CS {name}: GetChildNames failed "
+                          f"{type(exc).__name__}: {exc}") from exc
+    if isinstance(raw, str):                            # 单个名字可能不包成序列
+        raw = (raw,)
+    if name in {str(n) for n in raw or ()}:
         return name
-    except Exception:                                   # noqa: BLE001
-        return _instance_cs(hfss, inst, z_um)
+    return _instance_cs(hfss, inst, z_um)
 
 
 def _native_build_recipe_group(hfss, rec: dict) -> str:

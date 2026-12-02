@@ -100,6 +100,8 @@ python check_model.py
 | `--netlist ... 不是 qaotu 网表` | file must have `format=qaotu-netlist` (old `qsim8-netlist` accepted) |
 | `cant_blend_vertex` | target vertex has a near-degenerate edge; check the `[fillet]` log |
 | `GetMeshOpNames` / `omeshmodule` missing | pyaedt version path differs; fall back to `oDesign.GetModule("MeshSetup")` |
+| `GrpcApiError: Failed to execute gRPC AEDT command: SetWCS`，随后 `GetChildNames` / `create_coordinate_system` 也报错 | CS 名可能不存在。先用只读的 `oeditor.GetChildNames("CoordinateSystems")` 查名字：存在才 SetWCS，缺失走 `_instance_cs` 创建。SetWCS 试探失败会污染会话，之后在同一会话重试仍会失败，不能用来探测存在性 |
+| 新设计上 `ChangeProperty` 的 `ChangedProps` 报 gRPC 错 | 变量尚不存在。用 `hfss.odesign.ChangeProperty`，先 ChangedProps、失败再 NewProps 创建；不要只用 `modeler.oeditor.ChangeProperty`，也不要只调用 ChangedProps |
 | Eigenmode port has no excitation | expected: `--ports` assigns 50 Ω lumped RLC |
 | airbox top not flush | `--airbox` uses `z0=-t_base`, `z1=z_flip+t_flip` |
 | `AssignLumpedPort` 报 `Length of port lines must be greater than zero` | `IntLine` 只收数字；变量名/算术表达式不会被求值。面可以表达式建，积分线在赋值时用活的设计值数值化；端口位置若随扫描变量移动，更新后要重新赋端口或锚在变量无关位置。证据（内网 AEDT 2024.2 实测）：数字面/数字积分线与表达式面/数字积分线通过；积分线用变量名或算术表达式全部失败；同一张面只换数字积分线重试通过 |
