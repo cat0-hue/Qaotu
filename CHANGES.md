@@ -1,5 +1,23 @@
 # 变更说明
 
+## 2026-12-02 布桥布局缓存
+
+- 新增 `toolbox_metal/bridge_cache.py`：按全部布桥输入（spans 含谐振器完整
+  `ring` 点、禁区、尺寸槽、桥模式、首单元，以及 `bridges` 工艺常量和
+  `spec` 的禁区/端头余量、schema）算规范 JSON 的 sha256，缓存
+  `_resolve_bridges` 的返回块到 `src/out/.cache/bridges/`。缺失、坏 JSON、
+  schema 不符都按未命中；写入用临时文件 + `os.replace`，失败不阻断导出。
+- `spec.BRIDGE_CACHE_SCHEMA = 1`；改布桥算法但没改输入或常量时手动加一。
+- `export_netlist` / `_resolve_bridges` 新增 `use_cache`/`cache_dir`，默认开启。
+  命中打印 `[bridges] cache hit <key8> seats=... seeds=...`，未命中打印
+  `[bridges] cache miss <key8> -> stored`。缓存块带 `schema`，导出前剥掉，
+  默认网表逐字节不变。
+- `cli/run.py export` 新增 `--no-cache`，经 `export_ir.main` 透传到
+  `export_netlist`；面板 UI 不变。
+- 新增 `tests/test_bridge_cache.py` 并加入 `run_all.py` 的 QUICK（19 → 20）：
+  key 稳定性与四类输入变化、store/load 失败分支、冷/热与 `use_cache=False`
+  的网表字节一致、命中时 `BR.resonator_bridges` 抛错仍能导出。
+
 ## 2026-12-01 导入件直线与圆弧拟合
 
 - 新增 `FitPolicy`。内置 kind 与共享边合并面走 `shared`，门禁和合并面段数 ≤8

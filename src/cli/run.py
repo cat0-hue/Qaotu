@@ -120,7 +120,8 @@ def cmd_export(args) -> int:
             "transmon": export_ir.export_transmon_swap_netlist,
             "pf_only": export_ir.export_pf_only_netlist,
         }
-        kwargs = dict(bridge_mode=args.bridge_mode)
+        kwargs = dict(bridge_mode=args.bridge_mode,
+                      use_cache=not getattr(args, "no_cache", False))
         if design == "pf_only":
             kwargs["pf_opts"] = export_ir.merge_pf_opts(
                 overrides, n=args.n, lbus=args.lbus, l_stub=args.l_stub)
@@ -159,6 +160,8 @@ def cmd_export(args) -> int:
         argv += ["--no-anchor"]
     if args.bridges:
         argv += ["--bridges"]
+    if getattr(args, "no_cache", False):
+        argv += ["--no-cache"]
     return export_ir.main(argv)
 
 
@@ -254,6 +257,8 @@ def main(argv=None) -> int:
     p3.add_argument("--bridge-mode", choices=("exact", "template"),
                     default=spec.BRIDGE_MODE,
                     help="exact=逐单元布桥(0误差)；template=u0模板复制(快)")
+    p3.add_argument("--no-cache", action="store_true",
+                    help="不复用布桥布局缓存，强制重新计算")
     p3.add_argument("--out", default=None,
                     help="缺省 out/u<units>_netlist.json")
 

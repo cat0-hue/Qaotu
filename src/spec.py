@@ -112,6 +112,8 @@ HYGIENE_KEEP_EDGE_UM = 3.0
 # 耦合段禁布余量（先切自由区间再布桥）
 BRIDGE_KEEPOUT_MARGIN_UM = 60.0
 BRIDGE_END_CLEAR_RES_UM = 35.0
+# 布桥布局缓存 schema：改布桥算法但没改输入或工艺常量时手动加一，旧缓存即失效
+BRIDGE_CACHE_SCHEMA = 1
 OUT_NETLIST = f"out/u{UNITS}_netlist.json"   # 跟着 UNITS 走，例如 u10_netlist.json
 PORT_PINS = [("pf", "p1", 50.0), ("pf", "p2", 50.0)]
 
