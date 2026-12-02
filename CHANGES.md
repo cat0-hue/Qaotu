@@ -1,5 +1,31 @@
 # 变更说明
 
+## 2026-12-02 原生扫参：全部 10 个单元
+
+- `exporters/export_ir.py` 的 `--native-unit all` 为 u0..u9 各生成一条
+  `arm_i` / `res_length_i` 轴；每个单元的样本按**自己的锚点与包络**生成，
+  不再只覆盖 u0。`--native-span <µm>` 表示每个单元各自的 `anchor±span`
+  半宽（与 `--native-lo/--native-hi` 互斥），`--native-steps 3|5` 选择每轴
+  样本数（默认 5；3 = 两端 + 锚点）。
+- 每个单元的 trace/cut/臂桥配方各自引用本单元的变量
+  （`arm_i` / `res_length_i`），不会跨单元串变量。
+- `cli/run.py` 同步暴露 `--native-unit all`、`--native-span`、
+  `--native-steps`，其余参数原样透传。
+- 渲染端 `--native-build` 按实例顺序建全部单元：local 配方在各自
+  `u*_res` 的相对 CS 里建，global 臂桥配方在 bridges 步统一建；
+  被覆盖的 20 张 trace/cut sheets 与 40 颗臂桥种子跳过，失败即停。
+- 默认路径逐字节不变：不带 `--native-sweep` 时仍是 `variables: {}`、
+  无 `native_sweep`；三份交付网表哈希与 571 座不变。
+- `L_c` 仍拒绝，G3 未动。
+- 测试：`tests/test_native_sweep.py` 新增 10 单元块结构（60 个配方 /
+  440 个图元 / 桥座 170/571）、每单元图元与桥份数、全 unit
+  `--check-native` / `--dry-run`、真实 2 单元 `--native-unit all` 导出。
+- 内网验证交付物：`src/out/_verify/scratch/native-all/u10_native_all.json`
+  （10 个 arm 轴，`--native-span 10 --native-steps 3`，不连 AEDT）。
+  注：臂桥种子的布局坐标取整到 1e-4 µm，很小的 span 可能超过
+  `NATIVE_AFFINE_TOL_UM=1e-6`；交付物用 ±10 µm / 3 样本，实测 10 个单元
+  全部通过仿射与 footprint 校验。
+
 ## 2026-12-02 原生扫参：变量先建、keep-etch 不自改名
 
 - `_native_set_variable` 改为空设计先 `NewProps`、已有变量再 `ChangedProps`。
