@@ -102,6 +102,8 @@ python check_model.py
 | `GetMeshOpNames` / `omeshmodule` missing | pyaedt version path differs; fall back to `oDesign.GetModule("MeshSetup")` |
 | `GrpcApiError: Failed to execute gRPC AEDT command: SetWCS`，随后 `GetChildNames` / `create_coordinate_system` 也报错 | CS 名可能不存在。先用只读的 `oeditor.GetChildNames("CoordinateSystems")` 查名字：存在才 SetWCS，缺失走 `_instance_cs` 创建。SetWCS 试探失败会污染会话，之后在同一会话重试仍会失败，不能用来探测存在性 |
 | 新设计上 `ChangeProperty` 的 `ChangedProps` 报 gRPC 错 | 变量尚不存在。用 `hfss.odesign.ChangeProperty`，先 ChangedProps、失败再 NewProps 创建；不要只用 `modeler.oeditor.ChangeProperty`，也不要只调用 ChangedProps |
+| `position_list argument must contain at least 2 points for segment of type line` | `create_polyline` 的 `segment_type` 是逐段计数：Line 消耗 2 点，Arc 消耗 3 点（起点/中点/终点），总点数 = 1 + Σ；`close_surface=True` 自动收口。`inner=0` 的扇区是 4 点（圆心 + 弧三点）两段 `["Line","Arc"]`，不要再列一段没有点的 Line |
+| Message Manager 出现 `property 'arm_0' does not exist`，但后续几何仍在建 | 可能是变量首次 `ChangedProps` 失败留下的旧消息；NewProps 成功后 trace 能正常建。先看后续图元是否存活，不要只凭这条消息判断变量没建 |
 | Eigenmode port has no excitation | expected: `--ports` assigns 50 Ω lumped RLC |
 | airbox top not flush | `--airbox` uses `z0=-t_base`, `z1=z_flip+t_flip` |
 | `AssignLumpedPort` 报 `Length of port lines must be greater than zero` | `IntLine` 只收数字；变量名/算术表达式不会被求值。面可以表达式建，积分线在赋值时用活的设计值数值化；端口位置若随扫描变量移动，更新后要重新赋端口或锚在变量无关位置。证据（内网 AEDT 2024.2 实测）：数字面/数字积分线与表达式面/数字积分线通过；积分线用变量名或算术表达式全部失败；同一张面只换数字积分线重试通过 |
