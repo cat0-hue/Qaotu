@@ -40,4 +40,8 @@
 文档	docs/netlist-path/08-commands.md	命令与排错	—	本文档	环境、命令、签名
 文档	docs/netlist-path/09-retire-old-path.md	旧路径退役计划	—	本文档	阶段 A–E、前置条件、保留清单、验收门
 文档	docs/netlist-path/10-render-performance.md	渲染性能优化计划	—	本文档	199.7/397.2/511.8 s 实测账、优化项、阶段 A–E
+文档	docs/netlist-path/11-refactor-report.md	网表重构报告	—	本文档	起点/阶段/失败/验证/结果
+文档	docs/netlist-path/12-bridge-strategy.md	布桥策略现状	—	本文档	尺寸/总线/支节/臂/禁区/种子/验证
+文档	docs/netlist-path/13-bridge-range-plan.md	区间桥计划	—	本文档	设计/规则/实施/原生路线
+文档	docs/netlist-path/14-bridge-cache.md	桥布局缓存	—	本文档	key/存储/命中/验证
 工具	docs/netlist-path/inspect_netlist.py	离线检查器	—	本文档	合同 + 计划 + 构造摘要

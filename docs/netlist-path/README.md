@@ -100,6 +100,9 @@ set PYTHONPATH=..;../..
 | [09-retire-old-path.md](09-retire-old-path.md) | 退役旧路径的切割计划（已执行，2026-11-27） |
 | [10-render-performance.md](10-render-performance.md) | 渲染耗时的实测账与优化计划（后续分阶段执行，结果见 11） |
 | [11-refactor-report.md](11-refactor-report.md) | 网表重构全过程：起点、阶段、失败、验证与结果 |
+| [12-bridge-strategy.md](12-bridge-strategy.md) | 当前布桥策略：尺寸、总线/支节/臂、禁区、种子与验证 |
+| [13-bridge-range-plan.md](13-bridge-range-plan.md) | 区间桥计划：设计、规则、实施步骤与原生扫参路线 |
+| [14-bridge-cache.md](14-bridge-cache.md) | 桥布局缓存：key、存储、命中行为与验证 |
 | [inspect_netlist.py](inspect_netlist.py) | 离线检查器 |
 | [manifest.tsv](manifest.tsv) | 文件清单：层、角色、行数、是否生成 |
 
@@ -107,6 +110,10 @@ set PYTHONPATH=..;../..
 
 - 步骤 1（干净网表 + 构造计划）与步骤 2（`render_netlist` 联机建模）
   已完成；**步骤 3 尚未开始**。见 [CHANGES.md](../../CHANGES.md)。
+- 布桥现状见 [12-bridge-strategy.md](12-bridge-strategy.md)。布局缓存
+  [14-bridge-cache.md](14-bridge-cache.md) 已实现，分支 `bridge-cache`，未合并；
+  区间计划 [13-bridge-range-plan.md](13-bridge-range-plan.md) 下一阶段，和缓存并行，
+  代码在 `b92f7d1` 之后 rebase。
 - 联机结果记录于 2026-11-24（AEDT 2023 R1、PyAEDT 0.26.3）：
   无桥 58 个对象、有桥 1771 个对象、571 座桥板、74/74 倒角、
   Eigenmode Setup1、50 Ω RLC 端口；**未跑求解**。

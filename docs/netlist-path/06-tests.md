@@ -49,6 +49,49 @@ set PYTHONIOENCODING=utf-8
 本快照实测（2026-11-27）：`test_step2_gaps` PASS 27、`test_u10_replica` PASS 21、
 `test_sample_one_cavity` PASS 8、`test_swap_components` PASS 8。
 
+### 桥布局缓存
+
+`test_bridge_cache.py` 注册在 `run_all.py` 的 QUICK。4 个用例，测试用临时缓存
+目录，不写 `src/out/.cache`。
+
+| 用例 | 断言 |
+|:--|:--|
+| key 稳定 | 同一 spans、keepouts、size_slots、mode、first_unit，key 相同 |
+| key 敏感 | 改耦合长度、臂长、`BRIDGE_KEEPOUT_MARGIN_UM`、`PITCH`，key 必变 |
+| 往返 | `store` 后 `load` 的 `bridges` 块与原值一致 |
+| 损坏 / 旧 schema | `load` 返回 `None`，不抛错 |
+| 冷 / 热导出 | 同一设计两次导出的网表 sha256 相同 |
+| `--no-cache` | 与热缓存结果相同 |
+| 命中不重算 | 第二次导出前让 `resonator_bridges` 抛错，缓存命中仍成功 |
+
+```bat
+cd /d D:\quibte_aotu\qiskit-metal-main\projects\Qaotu
+set PYTHONPATH=..;../..
+set PYTHONIOENCODING=utf-8
+..\..\.venv\Scripts\python.exe src\tests\test_bridge_cache.py
+```
+
+预期 `RESULT: OK`；导出日志出现 `[bridges] cache hit` 或 `cache miss`。
+本机实测（2026-12-02）：4/4 PASS，13.6 s；quick 20/20，81.2 s。缓存规则见
+[14-bridge-cache.md](14-bridge-cache.md)。
+
+### 区间桥计划
+
+`test_bridge_range_plan.py` 注册在 SLOW。7 个用例，覆盖总线贴边、T 结切割、
+臂端丢座、指纹稳定、190/200/240 平移轴一致性、默认导出不变、`check_plan`
+正反例。
+
+```bat
+cd /d D:\quibte_aotu\qiskit-metal-main\projects\Qaotu
+set PYTHONPATH=..;../..
+set PYTHONIOENCODING=utf-8
+..\..\.venv\Scripts\python.exe src\tests\test_bridge_range_plan.py
+```
+
+本机实测（2026-12-02）：7/7 PASS，约 83 s。v1 只覆盖臂长不变的平移轴；
+固定腔长 stage1 的锚点复用见 [13-bridge-range-plan.md](13-bridge-range-plan.md)
+的 plan bundle v2。
+
 缺 hook 时用 `HookSkip` / `HookMissing`：**skip，不 fail**。这样步骤 1
 期间就不必为了“先绿”去改布桥或提前实现步骤 2。
 
