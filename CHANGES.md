@@ -13,19 +13,21 @@
   增加 `count_per=4` 的条目；它们在 subtract/unite 之后由 HFSS `fillet`
   1.5 µm，不在组件里预倒，也不回退组件几何。
 - 三份交付网表重导：
-  `u10_netlist.json` 6 424 584 B `a8461fd0…`；
-  `sample_netlist.json` 661 429 B `6cd7b73c…`；
-  `swapped_netlist.json` 6 414 023 B `9bd183ca…`。
-  每颗 Cbit 蚀刻局部轮廓 188 点、合并面 184 点（旧 1,215 / 528），
+  `u10_netlist.json` 6 419 470 B `289e93b1…`；
+  `sample_netlist.json` 660 929 B `3ffc8cce…`；
+  `swapped_netlist.json` 6 408 909 B `a8893548…`。
+  每颗 Cbit 蚀刻局部轮廓 184 点、合并面 180 点（旧 1,215 / 528），
   u10 桥座仍 571，`cbit_gap_CD` 20 个特征点逐字节不变。
 - `toolbox_metal/cbit_pad_recipe.py` 与 `out/build_hfss.py` 的蚀刻图元同步为
   3 个（圆 + 横臂 1.5 圆角矩形 + 脖子直角矩形）。u10 验收：原始/合并最大偏差
-  0.0181/0.0190 µm，C/D 特征点差 1.69e-7 µm，均过 0.05/0.01 线；`--cbit-etch-primitives`
-  失败仍整组回退 184 点合并轮廓。
-- 内网实测：`--cbit-etch-primitives` 用 raw `CreateCircle` 时，40 个
-  `cbit_bar_circle_concave` 里有 20 个（朝谐振器一侧）post-unite fillet 选到
-  180° 弧采样点。改为与组件一致的 32 段/象限折线圆后，bar/圆角点落在
-  (58.9695, ±11)，与默认 184 点轮廓相同；设备端等待复测。
+  0.0280/0.0280 µm，C/D 特征点差 1.69e-7 µm，均过 0.05/0.01 线；`--cbit-etch-primitives`
+  失败仍整组回退 180 点合并轮廓。
+- 内网实测 r1：`--cbit-etch-primitives` 用 raw `CreateCircle` 时，40 个
+  `cbit_bar_circle_concave` 里有 20 个 post-unite fillet 选到 180° 弧采样点。
+  r2 改为 32 段/象限折线圆后选点修好（两侧 99.8°），但 `Object3d.fillet`
+  对 bar/圆 4 个角报 `cant_blend_vertex`：交点落在两折线顶点之间，邻弦约
+  0.7 µm < 切点长度 1.26 µm。r3 把 bar/圆交点**钉成折线顶点**（组件蚀刻圆
+  与蚀刻图元圆都做），邻边恢复为整段约 2.9 µm；设备端等待复测。
 - 新增金属 pad 图元配方（opt-in `--cbit-pad-primitives`）：圆 `r_pad` + 横臂
   `250×12`（1.5 圆角）+ 脖子 `10×20`（顶部压进圆盘、底部直角）+ 4 个 bar/圆
   凹角 + 2 个 A/B 凹角补片，unite 成 `pad_<inst>` 进 metals，`cbit_pad_ground`
@@ -33,6 +35,11 @@
 - 同步 `VARIABLES.md`、`src/CLAUDE.md`、`arch_hooks`（122）与相关测试
   （交付哈希、`test_merged_etch` 点数、`test_step2_gaps` 计数、
   `test_cbit_pad_recipe` 图元/特征/假 AEDT 建面与回退）。
+- 内网交付：`src/out/_verify/scratch/cbit-etch-handoff/`（`build_hfss.py`
+  + 三份网表 + `HANDOFF.md`）与
+  `src/out/_verify/scratch/cbit-etch-geometry/u1_cbit.json`（1 单元，
+  `--lengths 4.247899mm --coupling-lengths 200um`，普通导出，无
+  `native_sweep`），未连 AEDT。
 
 ## 2026-12-03 Cbit 蚀刻原生图元配方：渲染端 opt-in，失败整组回退
 

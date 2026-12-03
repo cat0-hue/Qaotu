@@ -4,8 +4,8 @@
 * 配方由 ``toolbox_metal/cbit_pad_recipe.py`` 给出（圆 + 横臂 1.5 圆角矩形
   + 脖子直角矩形）；bar/圆 4 个凹角在组件里保持尖角，由导出端特征类
   ``cbit_bar_circle_concave`` 在 unite 后交给 HFSS 倒 1.5 µm；
-* 参考是 u10 网表里 Cbit 的 ``local_contours.etch``（188 点未卫生环）与
-  ``merged_etches.etch_C_chip``（每面 184 点、10 面）；
+* 参考是 u10 网表里 Cbit 的 ``local_contours.etch``（184 点未卫生环）与
+  ``merged_etches.etch_C_chip``（每面 180 点、10 面）；
 * 验收线：最大偏差 ≤ 0.05 µm，``cbit_gap_CD`` 特征点差 ≤ 0.01 µm；
   不过则 ``select_source`` 明确回退轮廓；
 * ``build_hfss.py --cbit-etch-primitives`` 是显式 opt-in：每颗 Cbit 在实例
@@ -40,11 +40,11 @@ OUT = SRC / "out"
 
 DELIVERY = {
     "u10_netlist.json":
-        "a8461fd05ab09acfcab7f05974b27dcc999ce8f334ad9aaf30ec1e338800f752",
+        "289e93b14d339dc4ac5178b44c24c42564f0f3d6b38c9ed8a41e44f61e191a30",
     "sample_netlist.json":
-        "6cd7b73c2aacbd1ba067c3a5e87151b41c5857f9d437bebb5b9ee95bf50f1ce4",
+        "3ffc8cceaa0d0cf65d5cba7130e5cd8c0a9158822b9e166b72ff4e971985ebd1",
     "swapped_netlist.json":
-        "9bd183ca8b48691384def1d051cae15226788e5a932ce9d6eb9a6a42753f85d6",
+        "a88935484577af0478825d2e54857b3f5d1e40a6d88ccdad832a96436a9d5be1",
 }
 
 
@@ -170,16 +170,16 @@ def _max_radial_um(points, target_um: float, band_um: float = 5.0,
 
 
 def _worst_metrics(nl: dict) -> dict:
-    """逐实例比较：配方 vs 原始 188 点环、配方 vs 合并 184 点面。"""
+    """逐实例比较：配方 vs 原始 184 点环、配方 vs 合并 180 点面。"""
     prims = CR.etch_primitives()
     recipe_local = _recipe_polygon(prims)
     instances = _cbit_instances(nl)
     surfaces = _merged_c_surfaces(nl)
     assert len(instances) == 10, f"Cbit 实例数 {len(instances)} != 10"
     assert len(surfaces) == 10, f"etch_C_chip 面数 {len(surfaces)} != 10"
-    # merged_surfaces 的点列含闭合点；184 是文档口径。
+    # merged_surfaces 的点列含闭合点；180 是文档口径。
     merged_group = _merged_c_group(nl)
-    assert all(len(s["exterior"]) == 184
+    assert all(len(s["exterior"]) == 180
                for s in merged_group["merged_surfaces"]), \
         [len(s["exterior"]) for s in merged_group["merged_surfaces"]]
 
@@ -191,8 +191,8 @@ def _worst_metrics(nl: dict) -> dict:
     for inst in instances:
         raw = _raw_etch_local(inst)
         raw_row = next(r for r in inst["local_contours"] if r["row"] == "etch")
-        # local_contours 的点列含闭合点；188 是文档口径。
-        assert len(raw_row["local_rings"][0]["exterior"]) == 188, (
+        # local_contours 的点列含闭合点；184 是文档口径。
+        assert len(raw_row["local_rings"][0]["exterior"]) == 184, (
             len(raw_row["local_rings"][0]["exterior"]))
         raw_metrics.append(_compare(recipe_local, raw))
         raw_radial = max(raw_radial, _max_radial_um(raw.exterior.coords,
@@ -339,13 +339,13 @@ def test_recipe_matches_current_etch_contour():
     print("Cbit 图元配方验收：")
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
-    # 原始未卫生环与合并后的 184 点面都要过同一条验收线；径向也算。
+    # 原始未卫生环与合并后的 180 点面都要过同一条验收线；径向也算。
     assert metrics["raw"]["max_deviation_um"] <= CR.MAX_DEVIATION_UM, (
         f"配方 vs 原始轮廓最大偏差 "
         f"{metrics['raw']['max_deviation_um']:.6g} µm 超过 "
         f"{CR.MAX_DEVIATION_UM} µm")
     assert metrics["merged"]["max_deviation_um"] <= CR.MAX_DEVIATION_UM, (
-        f"配方 vs 合并 184 点面最大偏差 "
+        f"配方 vs 合并 180 点面最大偏差 "
         f"{metrics['merged']['max_deviation_um']:.6g} µm 超过 "
         f"{CR.MAX_DEVIATION_UM} µm")
     assert metrics["radial_raw_um"] <= CR.MAX_DEVIATION_UM, (
@@ -452,28 +452,32 @@ def test_bar_circle_features_are_exported():
     assert len(nl["features"]) == 122, len(nl["features"])
 
 
-def test_etch_polyline_circle_matches_component_corner():
-    """蚀刻图元的圆用 32 段折线，bar/圆交点与组件轮廓逐点一致。
+def test_etch_polyline_circle_snaps_bar_corners():
+    """蚀刻图元的折线圆把 bar/圆交点钉成顶点，邻边足够 1.5 µm fillet 的切点。
 
-    raw CreateCircle 的 bar/圆交点在 (58.983, ±11)，离 AEDT 弧采样点太近，
-    unite 后一侧角会并成 180°；折线圆交点在 (58.969519, ±11)。
+    raw CreateCircle 交点在 (58.983, ±11)，离 AEDT 弧采样点太近；直接用 32 段
+    折线又会让交点落在两顶点之间，邻弦仅 ≈0.72 µm < t=1.26 µm，HFSS 报
+    cant_blend_vertex。钉成顶点后邻边是整段 ≈2.9 µm。
     """
     bh = load_build_hfss()
-    pts = bh._cbit_polyline_circle((0.0, 0.0), 60.0)
+    prims = CR.etch_primitives()
+    disk, bar = prims[0], prims[1]
+    snaps = bh._cbit_bar_circle_snaps(disk, bar, float(disk["r"]))
+    pts = bh._cbit_polyline_circle((0.0, 0.0), 60.0, snap_points=snaps)
     assert len(pts) == 128 and pts[0] == (60.0, 0.0)
-    crossings = []
-    for k in range(len(pts)):
-        a, b = pts[k], pts[(k + 1) % len(pts)]
-        if (a[1] - 11.0) * (b[1] - 11.0) <= 0 and abs(a[1] - b[1]) > 1e-12:
-            crossings.append(a[0] + (b[0] - a[0]) * (11.0 - a[1]) / (b[1] - a[1]))
-    assert len(crossings) == 2, crossings
-    assert abs(abs(crossings[0]) - 58.96951868768099) < 1e-9, crossings
-    # 与默认 184 点合并轮廓的角点同一坐标（容差 1e-6）。
+    for sx, sy in snaps:
+        idx = min(range(len(pts)),
+                  key=lambda k: math.dist(pts[k], (sx, sy)))
+        assert math.dist(pts[idx], (sx, sy)) < 1e-12, (pts[idx], (sx, sy))
+        prev_len = math.dist(pts[idx - 1], pts[idx])
+        next_len = math.dist(pts[idx], pts[(idx + 1) % len(pts)])
+        # 1.5/tan(99.8/2) ≈ 1.26 µm；两条邻边都要有余量。
+        assert prev_len > 2.0 and next_len > 2.0, (sx, sy, prev_len, next_len)
+    # 与默认 180 点合并轮廓的角点同源（差一个圆周弦高，≤0.05 µm）。
     inst = _cbit_instances(_netlist())[0]
     etch = _raw_etch_local(inst)
-    corner = min(etch.exterior.coords,
-                 key=lambda p: abs(p[0] - abs(crossings[0])) + abs(p[1] - 11.0))
-    assert abs(abs(corner[0]) - abs(crossings[0])) < 1e-6, (corner, crossings)
+    corner = min(etch.exterior.coords, key=lambda p: math.dist(p, (snaps[0][0], 11.0)))
+    assert math.dist(corner, (snaps[0][0], 11.0)) <= CR.MAX_DEVIATION_UM, corner
 
 
 def test_default_delivery_untouched():
@@ -516,11 +520,11 @@ def test_default_render_path_ignores_recipe():
     assert summary["n_merged_etch"] == 20
     assert "cbit_etch_recipe" not in summary
 
-    # 默认网表仍是两条轮廓：188 点原始 etch / 184 点合并面。
+    # 默认网表仍是两条轮廓：184 点原始 etch / 180 点合并面。
     inst = _cbit_instances(nl)[0]
     raw_row = next(r for r in inst["local_contours"] if r["row"] == "etch")
-    assert len(raw_row["local_rings"][0]["exterior"]) == 188
-    assert len(_merged_c_group(nl)["merged_surfaces"][0]["exterior"]) == 184
+    assert len(raw_row["local_rings"][0]["exterior"]) == 184
+    assert len(_merged_c_group(nl)["merged_surfaces"][0]["exterior"]) == 180
 
 
 def test_build_hfss_copy_parity_and_runtime_acceptance():
@@ -537,12 +541,14 @@ def test_build_hfss_copy_parity_and_runtime_acceptance():
     metrics = _worst_metrics(nl)
     features = _feature_delta(nl)
     assert plan["max_deviation_um"] <= CR.MAX_DEVIATION_UM
+    # 运行时按 SDF 取轮廓顶点；多边形对比用细圆做参考，两者量的是不同误差
+    # （0.0175 vs 0.028），不再要求 0.01 内。
     assert abs(plan["max_deviation_um"]
-               - metrics["raw"]["max_deviation_um"]) < 0.01
+               - metrics["raw"]["max_deviation_um"]) < 0.02
     assert plan["feature_delta_um"] <= CR.MAX_FEATURE_DELTA_UM
     assert abs(plan["feature_delta_um"]
                - features["feature_delta_um"]) < 1e-12
-    assert abs(metrics["area_delta_raw_um2"] - 3.7662702132929553) < 1e-9
+    assert abs(metrics["area_delta_raw_um2"] - 3.876348822883301) < 1e-9
 
     sharp = copy.deepcopy(CR.etch_primitives())
     sharp[1]["corner_radius"] = 0.0

@@ -68,6 +68,22 @@ def _rounded_rectangle(width, height, radius):
     return rect.buffer(-radius, join_style=2).buffer(radius, join_style=1)
 
 
+def _snap_polygon_vertices(poly, points):
+    """把离每个点最近的折线顶点替换成该点（不增点）。
+
+    让 bar/圆交点成为真正的折线顶点：否则交点落在两顶点之间，相邻弦只有
+    约 0.7 µm，1.5 µm fillet 的切点长度约 1.26 µm 超出邻边，HFSS 报
+    ``cant_blend_vertex``。
+    """
+    from shapely.geometry import Polygon
+    coords = list(poly.exterior.coords)[:-1]
+    for px, py in points:
+        idx = min(range(len(coords)),
+                  key=lambda k: math.dist(coords[k], (px, py)))
+        coords[idx] = (float(px), float(py))
+    return Polygon(coords)
+
+
 class Cbit(QComponent):
     """谐振器末端圆盘（默认 r=55 µm）+ 两根短臂。
 
@@ -167,8 +183,12 @@ class Cbit(QComponent):
             if half_bar >= outer_r:
                 raise ValueError(f"{self.name}: bar_width/2 + gap 不小于蚀刻圆半径")
             etch = draw.union([
-                draw.Point(0.0, 0.0).buffer(
-                    outer_r, resolution=self.CIRCLE_RESOLUTION),
+                _snap_polygon_vertices(
+                    draw.Point(0.0, 0.0).buffer(
+                        outer_r, resolution=self.CIRCLE_RESOLUTION),
+                    [(sx * math.sqrt(outer_r * outer_r - half_bar * half_bar),
+                      sy * half_bar)
+                     for sx in (-1, 1) for sy in (-1, 1)]),
                 _rounded_rectangle(length + 2.0 * gap, w + 2.0 * gap, fillet),
                 draw.rectangle(feed_w + 2.0 * gap, neck + 2.0 * gap,
                                0.0, -(r + 0.5 * neck)),

@@ -5036,12 +5036,35 @@ def _cbit_delete_created(modeler, names) -> None:
             pass
 
 
-def _cbit_polyline_circle(center, radius, quad_segs: int = CBIT_ETCH_CIRCLE_QUAD_SEGS):
-    """与 ``Point.buffer(resolution=quad_segs)`` 同起点的闭合折线圆（不含重复首点）。"""
+def _cbit_polyline_circle(center, radius, quad_segs: int = CBIT_ETCH_CIRCLE_QUAD_SEGS,
+                          snap_points=None):
+    """与 ``Point.buffer(resolution=quad_segs)`` 同起点的闭合折线圆。
+
+    ``snap_points``：把离每个点最近的折线顶点替换成该点（不增点）。用于把
+    bar/圆交点钉成折线顶点：若交点落在两个折线顶点之间，靠近交点的短弦
+    (≈0.7 µm) 会让 1.5 µm fillet 的切点长度 1.26 µm 超出邻边，HFSS 报
+    ``cant_blend_vertex``。钉成顶点后，邻边是整段 ~2.9 µm 的弦。
+    """
     n = 4 * int(quad_segs)
-    return [(float(center[0]) + float(radius) * math.cos(2.0 * math.pi * k / n),
-             float(center[1]) + float(radius) * math.sin(2.0 * math.pi * k / n))
-            for k in range(n)]
+    cx, cy = float(center[0]), float(center[1])
+    r = float(radius)
+    pts = [[cx + r * math.cos(2.0 * math.pi * k / n),
+            cy + r * math.sin(2.0 * math.pi * k / n)] for k in range(n)]
+    for sx, sy in snap_points or ():
+        px, py = float(sx) + cx, float(sy) + cy
+        idx = min(range(n), key=lambda k: math.hypot(pts[k][0] - px,
+                                                     pts[k][1] - py))
+        pts[idx] = [px, py]
+    return [(float(x), float(y)) for x, y in pts]
+
+
+def _cbit_bar_circle_snaps(disk: dict, bar: dict, outer_r: float):
+    """bar 边与蚀刻圆的 4 个交点（实例局部坐标）。"""
+    edge = 0.5 * float(bar["size"][1])
+    if edge >= outer_r:
+        return []
+    cx = math.sqrt(outer_r * outer_r - edge * edge)
+    return [(sx * cx, sy * edge) for sx in (1, -1) for sy in (1, -1)]
 
 
 def _build_cbit_etch_recipe(hfss, inst: dict, prims: list[dict]) -> str:
@@ -5056,7 +5079,9 @@ def _build_cbit_etch_recipe(hfss, inst: dict, prims: list[dict]) -> str:
     created: list[str] = []
     try:
         disk = prims[0]
-        pts = _cbit_polyline_circle(disk["center"], disk["r"])
+        snaps = _cbit_bar_circle_snaps(disk, prims[1], float(disk["r"]))
+        pts = _cbit_polyline_circle(disk["center"], disk["r"],
+                                    snap_points=snaps)
         ring = [_cbit_line(pts[k], pts[(k + 1) % len(pts)])
                 for k in range(len(pts))]
         made = _create_arc_ring(modeler, base, ring, 0.0)
@@ -5837,7 +5862,7 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
             if cbit_fail_reason is not None:
                 _cbit_delete_created(hfss.modeler, cbit_created)
                 merged_sheets.extend(cbit_stash)
-                print(f"[cbit] 建面失败，回退当前 184 点合并轮廓："
+                print(f"[cbit] 建面失败，回退当前 180 点合并轮廓："
                       f"{cbit_fail_reason}", flush=True)
                 summary.update(cbit_etch_recipe=False,
                                n_cbit_recipe_instances=0,
@@ -6325,7 +6350,7 @@ def main(argv=None) -> int:
     ap.add_argument("--cbit-etch-primitives", dest="cbit_etch_primitives",
                     action="store_true",
                     help="opt-in：Cbit 蚀刻改用原生图元（32 段折线圆 + 2 矩形）"
-                         "建，取代 184 点合并轮廓；验收或建面失败整组回退")
+                         "建，取代 180 点合并轮廓；验收或建面失败整组回退")
     ap.add_argument("--cbit-pad-primitives", dest="cbit_pad_primitives",
                     action="store_true",
                     help="opt-in：Cbit 金属 pad 改用图元（圆 + 2 矩形 + 6 凹角"
