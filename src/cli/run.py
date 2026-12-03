@@ -150,7 +150,11 @@ def cmd_export(args) -> int:
                 overrides, n=args.n, lbus=args.lbus, l_stub=args.l_stub)
         data = hooks[design](**kwargs)
         if plan_from is not None:
-            export_ir.merge_plan_bundle(data, plan_from)
+            try:
+                export_ir.merge_plan_bundle(data, plan_from)
+            except ValueError as exc:
+                print(f"[参数] {exc}")
+                return 2
             print(f"[plan] 复用锚点 {args.plan_from} 指纹 "
                   f"{(data['bridges'].get('plan') or {}).get('fingerprint', '')}")
         out = (Path(args.out) if args.out

@@ -1,5 +1,24 @@
 # 变更说明
 
+## 2026-12-03 桥检查补全 footprint：x/y/b/c/d、座数/指纹重算、seed_cs 与设计指纹
+
+- `out/build_hfss.py` 的 `check_plan` / `check_native` 现在按整座桥复查：
+  顶板 x/y 跨度、板宽 `b`、桥墩 `c/d` 与 `s`；板与桥墩必须在当前窗口/
+  运行段外，`b` 要覆盖宿主槽宽，桥墩内沿不得进入走线。
+- `check_plan` 从 `bridges.seeds` 重算 bus/stub/arm/total 座数与
+  `plan.fingerprint`，空 `seeds` 直接红；核对 `plan.seats.total`，
+  并要求当前设计的每个单元都有臂桥种子（template 只含 u0 时会红）。
+- `bridges.seeds` 与 `splice.seed_cs` 逐条交叉核对；`merge_plan_bundle`
+  随新 seeds 重写 `seed_cs`，并用 `design_fingerprint` 校验锚点与当前
+  设计拓扑一致，4 支节锚点套到 2 支节设计等不一致会拒绝。
+- 原生 `check_native` 同步：重算 `native_sweep.fingerprint`、拒绝空
+  `bridges.seeds`、要求 2 个桥墩 box 的完整 footprint；
+  `toolbox_metal/native_sweep.py` 的 `validate` 保持对等。
+- 负向测试：`tests/test_bridge_range_plan.py` 覆盖空 seeds、座数、指纹、
+  seed_cs、y/b/c/d 越界、template 缺单元、plan-from 设计不一致；
+  `tests/test_native_sweep.py` 覆盖空 seeds、指纹、y/b/c/d 与桥墩越界。
+- 默认导出/渲染不变：三份交付网表哈希与 571 座不变。
+
 ## 2026-12-02 原生扫参：CreateCircle 参数补单位
 
 - `_raw_create_circle` 的 `XCenter/YCenter/ZCenter/Radius` 改为带 `um` 的
