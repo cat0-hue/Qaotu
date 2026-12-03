@@ -45,11 +45,11 @@ SRC = HERE / "src"
 OUT = SRC / "out"
 DELIVERY = {
     "u10_netlist.json":
-        "3456f924bc1e5c1ad2fe553dab96c2565ddf23d5c43beee6385576b41ac08b4a",
+        "289e93b14d339dc4ac5178b44c24c42564f0f3d6b38c9ed8a41e44f61e191a30",
     "sample_netlist.json":
-        "9ceedf9632f611016959c5c3f3c232af6ecf3a991e67596f8f12a86155571373",
+        "3ffc8cceaa0d0cf65d5cba7130e5cd8c0a9158822b9e166b72ff4e971985ebd1",
     "swapped_netlist.json":
-        "0de7492ad0b439c89cabc138980297bc770f2f03bde38b558f7237b3ff709064",
+        "a88935484577af0478825d2e54857b3f5d1e40a6d88ccdad832a96436a9d5be1",
 }
 
 _DESIGNS: dict = {}

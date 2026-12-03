@@ -51,7 +51,7 @@
 | Moat | `MOAT_CLEARANCE` | 20 | µm | 相对 JJ 枝节末端的余量 |
 | Moat | 实际半径 | 176 | µm | JJ 枝节 156 + 20 |
 | 倒角 | 半径 | 1.5 | µm | 网表 `splice.fillet` 特征类 |
-| 倒角 | 目标数 | 82 | 个 | 5×N + 8×n（N=10, n=4；含 PF A/B 8 个、支节尖端 8 个） |
+| 倒角 | 目标数 | 122 | 个 | 5×N + 8×n + 4×N（N=10, n=4；含 PF A/B 8 个、支节尖端 8 个、Cbit bar/圆凹角 40 个） |
 | 倒角 | 23° 线–弧尖角 | 10 | 个 | 每单元 1 个，含在 82 内 |
 | 导出 | `BRIDGES` | — | — | 网表总是声明桥；渲染端 `--bridges` 决定是否建 |
 | 导出 | `BRIDGE_MODE` | exact | — | 每单元按自己的 trace 布桥 |
@@ -60,13 +60,13 @@
 | 端口 | `PORT_PINS` | p1、p2 | — | PF 两个端口 |
 | 端口 | 端口阻抗 | 50 | Ω | Eigenmode 下赋 50 Ω 集总 RLC |
 
-### 1.1 网表交付哈希（2026-12-01）
+### 1.1 网表交付哈希（2026-12-03）
 
 | 文件 | 字节 | sha256 |
 |:--|--:|:--|
-| `u10_netlist.json` | 7 300 634 | `3456f924bc1e5c1ad2fe553dab96c2565ddf23d5c43beee6385576b41ac08b4a` |
-| `sample_netlist.json` | 747 690 | `9ceedf9632f611016959c5c3f3c232af6ecf3a991e67596f8f12a86155571373` |
-| `swapped_netlist.json` | 7 290 073 | `0de7492ad0b439c89cabc138980297bc770f2f03bde38b558f7237b3ff709064` |
+| `u10_netlist.json` | 6 419 470 | `289e93b14d339dc4ac5178b44c24c42564f0f3d6b38c9ed8a41e44f61e191a30` |
+| `sample_netlist.json` | 660 929 | `3ffc8cceaa0d0cf65d5cba7130e5cd8c0a9158822b9e166b72ff4e971985ebd1` |
+| `swapped_netlist.json` | 6 408 909 | `a88935484577af0478825d2e54857b3f5d1e40a6d88ccdad832a96436a9d5be1` |
 
 ## 2. 每单元独立变量
 
@@ -92,16 +92,16 @@
 
 | 项目 | `u10_netlist.json` |
 |:--|--:|
-| 文件大小 (B) | 7,300,634 |
+| 文件大小 (B) | 6,419,470 |
 | 实例数 | 41 |
 | 构造段 | 58 |
 | 桥种子 / 桥座 | 57 / 571 |
 | 构造片（默认合并负片） | 100 = 65 金属 + 20 合并负片 + 15 段原生负片 |
 | 负片总数 | 35（旧原始路径 75；`--raw-etch` 回到 140 张构造片） |
 | unite 步 | 25 |
-| 倒角目标 | 82（顶层 `features`） |
+| 倒角目标 | 122（顶层 `features`；含 Cbit bar/圆凹角 40） |
 | 端口 | 2 |
-| SHA256 | `3456f924bc1e5c1ad2fe553dab96c2565ddf23d5c43beee6385576b41ac08b4a` |
+| SHA256 | `289e93b14d339dc4ac5178b44c24c42564f0f3d6b38c9ed8a41e44f61e191a30` |
 
 ## 3.1 全单元原生扫参（opt-in）
 
@@ -112,9 +112,11 @@
 |:--|:--|
 | `--native-unit all` | 为 u0..u9 各生成一条轴；`N` 仍是单单元 |
 | `--native-axis arm` | 轴名 `arm_i`；`res_length` 对应 `res_length_i` |
-| `--native-span <µm>` | 每个单元各自的包络半宽，即 `anchor±span`；与 `--native-lo/--native-hi` 互斥 |
-| `--native-steps 3\|5` | 每轴样本数，默认 5；3 = 两端 + 锚点 |
-| `--native-anchor <µm>` | 仅单单元使用；all 模式按各单元自己的臂长/腔长 |
+| `--native-axis cl` | 实验：每单元 `cl_i` + `res_length_i` 两条轴，需 `--native-experimental-lc`；见 §3.2 |
+| `--native-span <µm>` | 每个单元各自的包络半宽，即 `anchor±span`；与 `--native-lo/--native-hi` 互斥（cl 轴指 cl 半宽） |
+| `--native-res-span <µm>` | 仅 cl 实验：`res_length_i` 半宽，默认 100 |
+| `--native-steps 3\|5` | 每轴样本数，默认 5；3 = 两端 + 锚点（cl 实验固定四角+锚点+中心，忽略本项） |
+| `--native-anchor <µm>` | 仅单单元使用；all 模式按各单元自己的臂长/腔长（cl 实验锚点固定为当前值） |
 
 导出（10 个 arm 轴，不连 AEDT）：
 
@@ -221,12 +223,60 @@ Q 圆心左侧）；`u1_flip_mirror.json` 用 `--unit-mirror x --mirror-units 0`
 x≈+108.9 µm），谐振器在 Q 圆心右侧，大空档随谐振器换到右侧。离线
 `--check` / `--dry-run` 通过（4 个图元面 / 7 个图元 / 24 个后倒角点）。
 内网需看扇形是否圆、Q pad 是否闭合、后倒角是否落在正确顶点。
+- 单纯 `L_c` 轴仍拒绝；G3 未开放。
+
+### 3.2 实验：10 单元 cl_i + res_length_i（默认拒绝）
+
+只用于内网看谐振器几何，不开放交付、不声称 G3。必须显式加
+`--native-experimental-lc`；不加时导出端、`--check-native`、
+`--native-build` 一律拒绝。
+
+```bat
+rem 10 单元锚点模型：20 条轴（cl_i 190–240，res_length_i 当前腔长 ±100 µm）
+.venv\Scripts\python.exe -m Qaotu.src.cli.run export --units 10 ^
+    --native-sweep --native-axis cl --native-unit all ^
+    --native-experimental-lc --no-cache ^
+    --out projects\Qaotu\src\out\_verify\scratch\lc-all-units\u10_lc_res.json
+
+rem 只给一个单元做实验（例如 u3）
+.venv\Scripts\python.exe -m Qaotu.src.cli.run export --units 10 ^
+    --native-sweep --native-axis cl --native-unit 3 ^
+    --native-experimental-lc --out ...\u3_lc_res.json
+```
+
+内网建模机（`build_hfss.py` 单文件）：
+
+```bat
+python build_hfss.py --netlist u10_lc_res.json --check-native --native-experimental-lc
+python build_hfss.py --netlist u10_lc_res.json --fresh --keep-etch --substrate ^
+    --airbox --ports --bridges --native-build --native-experimental-lc
+```
+
+预期（改单个 `cl_i`，其它单元不动）：
+
+| 项 | 变化 |
+|:--|:--|
+| 实例 `u{i}_res` | `pos_x − Δcl/2` |
+| 臂长 `arm_length` | `− Δcl/4 + Δres/4` |
+| 短接端 `res_shorted_end_ground` | `x − Δcl`（y 不动） |
+| 耦合禁区左沿 | `x0 − Δcl`（右沿不动） |
+| 本单元 4 组臂桥 `s0` | `+ Δcl/8 − Δres/8`（座数不变） |
+| 同单元 `res_length_i` 轴 | 只动臂长与臂桥；短接端/禁区不动 |
+
+已知限制：
+
+- 桥只覆盖各单元的 17 座臂桥。总线/支节桥按锚点静态；**全 10 单元同时
+  改到 240 时总线座位会变**，这份网表不能当桥合同或 G3 证据。
+- AEDT 的 1.5 µm fillet 是建模时按顶点选一次；变量更新后短接端能否自动
+  跟随需内网实测。`native_sweep.lc_fillet` 只给出离线目标表达式。
+- 二维联合拟合残差上限 1e-3 µm；实际值写在每条轴的
+  `max_residual_um`。单轴仍是 1e-6 µm。
 
 ## 4. 建模脚本
 
 | 文件 | 大小 (B) | SHA256 |
 |:--|--:|:--|
-| `build_hfss.py` | 277,532 | `d38aa990860d235368a8ac2c7745df9c8067069ece00ffa249cdcb657d6673d5` |
+| `build_hfss.py` | 329,218 | `5fb25d881fcd7e7104da7c6b242abb585b4b8873ba145b041873be21b28e3117` |
 | `check_model.py` | 8,427 | `C296319E32A95C24A691F7ACA8578FD3F3B6F017B63A4B6BEEECBD571449C3B9` |
 
 正式建模参数：
@@ -235,6 +285,8 @@ x≈+108.9 µm），谐振器在 Q 圆心右侧，大空档随谐振器换到右
 |:--|:--|
 | 输入 | `--netlist u10_netlist.json`（`--json` 已停用） |
 | 倒角 | unite 后按网表特征类，半径 1.5 µm；`--no-fillet` 关闭 |
+| Cbit 蚀刻图元（opt-in） | `--cbit-etch-primitives`，默认关；验收或建面失败整组回退合并轮廓 |
+| Cbit 金属图元（opt-in） | `--cbit-pad-primitives`，默认关；验收或建面失败整组回退 pad 轮廓 |
 | 端口 | `--ports`（Eigenmode 50 Ω 终端） |
 | 求解 | `--solve` |
 | 无桥命令 | `python build_hfss.py --netlist u10_netlist.json --fresh --keep-etch --substrate --airbox --ports --solve` |
@@ -265,4 +317,5 @@ set PYTHONPATH=projects;.
 ```
 
 > `TURN_FILLET=25 µm` 是波导转弯半径；倒角统一为 1.5 µm。  
-> Cbit C/D 角在导出端对 `etch_C_chip` 做 0.10 µm simplify，清掉布尔合并留下的约 0.036 µm 微小三角，使 `minimum_clearance > 1 µm`，并避免 AEDT `cant_blend_vertex`。
+> Cbit C/D 角在导出端对 `etch_C_chip` 做 0.10 µm simplify，清掉布尔合并留下的约 0.036 µm 微小三角，使 `minimum_clearance > 1 µm`，并避免 AEDT `cant_blend_vertex`。  
+> Cbit 蚀刻改为按外法线平移 gap 构造（不回心放大）：横臂端部 1.5 弧、脖子底部直角；bar 与圆 4 个凹角在组件里保持尖角，导出为 `cbit_bar_circle_concave`，在 subtract/unite 后由 HFSS 倒 1.5 µm。

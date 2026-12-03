@@ -39,6 +39,14 @@ AB_WEB_UM2 = R_AB ** 2 * (1.0 - 3.0 * math.sin(math.radians(15.0)))   # 0.50297
 AB_WEB_SLACK_UM2 = 0.01
 AB_NEAR_UM = 2.0
 THIN_WIDTH_UM = 0.10
+#: Cbit 蚀刻在 2026-12-03 改为法线平移 gap（横臂 1.5 弧、脖子直角），与旧
+#: JSON 的 6.5 弧/5 圆角是设计差别。差块都落在单颗 Cbit 的横臂/脖子范围
+#: （半长 125 + gap ≈ 136 µm）内，单块面积 ≤30 µm²；按 Cbit 中心登记。
+CBIT_ETCH_NEAR_UM = 160.0
+CBIT_ETCH_PIECE_MAX_UM2 = 30.0
+#: 设计差块是横臂端部/脖子底部的整块差异（宽 ≈2.1 µm）；0.333 µm 宽的 arcfit
+#: 鼓包必须继续算未知差块（fitted_arc 自检）。
+CBIT_ETCH_PIECE_MIN_WIDTH_UM = 0.5
 SEAT_TOL_UM = 1e-3
 EXTENT_TOL_UM = 1e-3
 BBOX_TOL_UM = 0.05          # 网表折线弧的弦高 NETLIST_ARC_SAGITTA_UM=0.1 以内的包围盒偏差
@@ -61,6 +69,9 @@ KNOWN_DIFFS = [
          count=8, area_um2_max=AB_WEB_UM2 + AB_WEB_SLACK_UM2, near_um=AB_NEAR_UM),
     dict(id="simplify_sliver", chip="*", kind="*", allowed=True,
          why="旧路径 simplify(0.10 µm) 细条", width_um_max=THIN_WIDTH_UM, total_cap=SYMDIFF_CAP_UM2),
+    dict(id="cbit_etch_redesign", chip="C_chip", kind="etch", allowed=True,
+         why="Cbit 蚀刻改为法线平移 gap：横臂端部 6.5→1.5 弧、脖子 5→直角、bar/圆凹角改 HFSS 后倒",
+         near_um=CBIT_ETCH_NEAR_UM, area_um2_max=CBIT_ETCH_PIECE_MAX_UM2),
     # u0/u1 Cbit 负片的 9 µm 直边被旧路径 arcfit（segments，r≈33.49 µm）拟成一段弧，
     # 向负片外鼓 ≈0.333 µm、每处 ≈2.094 µm²；网表里是直边（y=−395 / −135）。
     # 只存在于旧 JSON 的 segments（--arc 用），不在 rings 里 → 基准用 rings，故不进比较。
@@ -205,14 +216,20 @@ def piece_width_um(p, hi: float = 5.0) -> float:
 def symdiff_report(netlist: dict, ref: dict, chip: str, subtract: bool, ref_arc: bool = False) -> dict:
     a, b = _new_union(netlist, chip, subtract), _old_union(ref, chip, subtract, ref_arc)
     abp = fc.ab_points(ref) if chip == "C_chip" and not subtract else []
-    return compare_geoms(a, b, chip, "etch" if subtract else "metal", abp)
+    cbitp = ([(float(i["pos_x_um"]), float(i["pos_y_um"]))
+              for i in netlist.get("instances") or []
+              if i.get("kind") == "cbit"]
+             if chip == "C_chip" and subtract else [])
+    return compare_geoms(a, b, chip, "etch" if subtract else "metal", abp, cbitp)
 
 
-def compare_geoms(a, b, chip: str, kind: str, abp: list) -> dict:
-    """a=新、b=旧（基准）。分类对称差：细条 / A/B 腹板 / 未知；并核对总面积上限。"""
+def compare_geoms(a, b, chip: str, kind: str, abp: list,
+                  cbitp: list | None = None) -> dict:
+    """a=新、b=旧（基准）。分类对称差：细条 / A/B 腹板 / Cbit 蚀刻 / 未知；并核对总面积上限。"""
+    cbitp = list(cbitp or ())
     sd = a.symmetric_difference(b)
     pieces = [p for p in getattr(sd, "geoms", [sd]) if not p.is_empty and p.area > 0]
-    ab_pieces, thin, bad = [], [], []
+    ab_pieces, thin, cbit_pieces, bad = [], [], [], []
     for p in pieces:
         if p.buffer(-THIN_WIDTH_UM / 2).is_empty:
             thin.append(p)
@@ -221,11 +238,17 @@ def compare_geoms(a, b, chip: str, kind: str, abp: list) -> dict:
         near = [q for q in abp if math.dist((c.x, c.y), q) <= AB_NEAR_UM]
         if near and p.area <= AB_WEB_UM2 + AB_WEB_SLACK_UM2:
             ab_pieces.append((near[0], p.area))
-        else:
-            x0, y0, x1, y1 = p.bounds
-            bad.append(dict(area=round(p.area, 4), width=round(piece_width_um(p), 3),
-                            bounds=(round(x0, 3), round(y0, 3), round(x1, 3), round(y1, 3)),
-                            at=(round(c.x, 3), round(c.y, 3))))
+            continue
+        if cbitp and p.area <= CBIT_ETCH_PIECE_MAX_UM2 and any(
+                math.dist((c.x, c.y), q) <= CBIT_ETCH_NEAR_UM for q in cbitp):
+            width = piece_width_um(p)
+            if width >= CBIT_ETCH_PIECE_MIN_WIDTH_UM:
+                cbit_pieces.append(p.area)
+                continue
+        x0, y0, x1, y1 = p.bounds
+        bad.append(dict(area=round(p.area, 4), width=round(piece_width_um(p), 3),
+                        bounds=(round(x0, 3), round(y0, 3), round(x1, 3), round(y1, 3)),
+                        at=(round(c.x, 3), round(c.y, 3))))
     ab_corners = {q for q, _ in ab_pieces}
     cap = SYMDIFF_CAP_UM2.get((chip, kind))
     return dict(chip=chip, kind=kind, cap_um2=cap, over_cap=cap is not None and sd.area > cap,
@@ -234,6 +257,8 @@ def compare_geoms(a, b, chip: str, kind: str, abp: list) -> dict:
                 thin_area=sum(p.area for p in thin),
                 thin_max_width=max((piece_width_um(p, THIN_WIDTH_UM) for p in thin), default=0.0),
                 ab_pieces=ab_pieces, n_ab_corners=len(ab_corners), n_ab_expected=len(abp),
+                n_cbit_etch_pieces=len(cbit_pieces),
+                cbit_etch_area=sum(cbit_pieces),
                 unexplained=sorted(bad, key=lambda d: -d["area"]))
 
 

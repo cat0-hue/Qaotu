@@ -661,18 +661,28 @@ def invariance_problems(rep: list[dict], tol: float = INVARIANCE_TOL_UM) -> list
 
 
 # Ex 复核 §2/§3 的 801/802/803：u10 网表 u0_cbit 负片外环（局部坐标）原始顶点序号。
-# 801 = 弧上最后一个离散点，802 = 两段 0.036 µm 伪边中间的 74.4° QM 伪角，
-# 803 = 颈部直边（803→804，15.78 µm）起点，即弧/直边切点（锚点）。799/800 为前面的弧点。
-CD_TRIPLET = {799: (11.557539, -58.874191), 800: (11.539422, -58.877449),
-              801: (10.036929, -59.138156), 802: (10.001799, -59.146077),
-              803: (10.0, -59.182044), 804: (10.0, -74.963177)}
+# 2026-12-03 Cbit 蚀刻改为法线平移 gap 后，C/D 由 opening 清理；仍有 0.073 µm
+# 伪边。801 = 弧上最后一个离散点，802 = 两段伪边中间的伪角，803 = 颈部直边
+# 起点（切点，锚点），804 = 脖子底部直角。799/800 为前面的弧点。
+CD_TRIPLET = {799: (14.614300, -58.192054), 800: (14.542883, -58.209943),
+              801: (11.741348, -58.839049), 802: (11.669139, -58.853412),
+              803: (10.0, -59.143035), 804: (10.0, -80.0)}
+#: 语义标签 799..804 → 新 184 点 u0_cbit 负片外环的 0-based 序号。
+CD_RAW_INDEX = {799: 177, 800: 178, 801: 179, 802: 180, 803: 181, 804: 182}
+#: 2026-12-03 之前的 C/D 顶点（0.036 µm 伪边 + 74.4° QM 伪角）。冻结 bd3ec9b3
+#: 与 naive 变异体的"删掉 803"缺陷只在这套旧伪边上触发；自检用它证明门禁。
+LEGACY_CD_TRIPLET = {799: (11.557539, -58.874191),
+                     800: (11.539422, -58.877449),
+                     801: (10.036929, -59.138156),
+                     802: (10.001799, -59.146077),
+                     803: (10.0, -59.182044), 804: (10.0, -74.963177)}
 STEP_UM = 0.05
 
 
-def triplet_ring(step: bool = False):
+def triplet_ring(step: bool = False, triplet: dict | None = None):
     """801→802→803→长直边 的合成闭环；step=True 时在 803→804 直边中段插 0.05 µm 台阶
     （台阶两侧都是 ≥3 µm 的真实直边 → 真实几何，卫生步骤必须报错，不得静默删点）。"""
-    c = CD_TRIPLET
+    c = triplet or CD_TRIPLET
     ring = [c[799], c[800], c[801], c[802], c[803]]
     if step:
         ring += [(10.0, -66.0), (10.0 + STEP_UM, -66.0), (10.0 + STEP_UM, c[804][1])]
@@ -684,22 +694,24 @@ def triplet_ring(step: bool = False):
 def triplet_matches_netlist(netlist: dict) -> list[str]:
     i = next(x for x in netlist["instances"] if x["name"] == "u0_cbit")
     raw = next(r for r in i["local_contours"] if r.get("subtract"))["local_rings"][0]["exterior"]
-    return [f"u0_cbit 负片外环 [{k}] = {raw[k]} ≠ {v}" for k, v in CD_TRIPLET.items()
-            if math.dist(tuple(map(float, raw[k])), v) > 1e-9]
+    return [f"u0_cbit 负片外环 [{CD_RAW_INDEX[k]}] = {raw[CD_RAW_INDEX[k]]} ≠ {v}"
+            for k, v in CD_TRIPLET.items()
+            if math.dist(tuple(map(float, raw[CD_RAW_INDEX[k]])), v) > 1e-9]
 
 
-def triplet_problems(bh) -> list[str]:
+def triplet_problems(bh, triplet: dict | None = None) -> list[str]:
     """所有起点 × 两向：切点 803 与直边另一端 804 都保留（且不抛错）。"""
+    c = triplet or CD_TRIPLET
     probs = []
-    for rev, s, R in _variants(triplet_ring()):
+    for rev, s, R in _variants(triplet_ring(triplet=c)):
         try:
             got = hygiene_one_ring(bh, R)
         except ValueError as exc:
             probs.append(f"rev={rev} start={s}: 抛错 {exc}")
             continue
         for k in (803, 804):
-            if CD_TRIPLET[k] not in got:
-                probs.append(f"rev={rev} start={s}: 删掉了 {k} {CD_TRIPLET[k]}"
+            if c[k] not in got:
+                probs.append(f"rev={rev} start={s}: 删掉了 {k} {c[k]}"
                              f"（Hausdorff {ring_hausdorff(got, _open(R)):.4f} µm）")
     return probs
 

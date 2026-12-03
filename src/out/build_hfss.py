@@ -102,6 +102,8 @@ CONFIG = {
     "fillet_probe": False,
     "color": True,
     "nonmodel": False,
+    "cbit_etch_primitives": False,
+    "cbit_pad_primitives": False,
 }
 
 AIR_PAD_UM = 1500.0
@@ -946,7 +948,10 @@ NATIVE_GRAMMAR = {
     "max_depth": 8,
 }
 NATIVE_AFFINE_TOL_UM = 1e-6
-NATIVE_AXIS_RE = re.compile(r"^(arm|res_length)_(\d+)$")
+#: Multi-variable joint fit residual bound (1 nm); single-axis stays 1e-6.
+NATIVE_MULTI_AFFINE_TOL_UM = 1e-3
+NATIVE_AXIS_RE = re.compile(r"^(arm|res_length|cl)_(\d+)$")
+NATIVE_LC_RE = re.compile(r"^cl_(\d+)$")
 NATIVE_COUPLING_RE = re.compile(
     r"(coupling|clength|\bcl\b|l_c(oup)?|coupling_length)", re.I)
 
@@ -990,6 +995,8 @@ NATIVE_INVARIANTS = (
     "ports", "features", "chips", "bridge_keepouts", "splice_keepouts",
     "merge_groups", "fillet_classes", "merged_etches",
 )
+#: 实验 L_c 下允许移动的不变量块；其余仍逐字节核对。
+NATIVE_LC_MOVING = ("features", "bridge_keepouts", "splice_keepouts")
 
 _NATIVE_TOKEN_RE = re.compile(
     r"\s*(?:(\d+(?:\.\d+)?)|([A-Za-z_][A-Za-z0-9_]*)|([-+*/()]))")
@@ -1363,9 +1370,35 @@ def _native_find_metal_rect(recipes, owner, run_edge):
                  if p.get("name") == name), None)
 
 
+def _native_eval_points(values, axis_ranges, groups=None):
+    """Bridge footprint check points: single-axis ends plus 2D corners."""
+    points = []
+    for param, rng in axis_ranges.items():
+        for value in (rng["lo_um"], rng["hi_um"]):
+            vals = dict(values)
+            vals[param] = value
+            points.append((f"{param}={value:g}", vals))
+    for unit, params in (groups or {}).items():
+        params = [p for p in params if p in axis_ranges]
+        if len(params) < 2:
+            continue
+        combos = [({}, [])]
+        for p in params:
+            rng = axis_ranges[p]
+            combos = [(dict(c), lab + [(p, v)])
+                      for c, lab in combos
+                      for v in (rng["lo_um"], rng["hi_um"])]
+        for combo, lab in combos:
+            vals = dict(values)
+            vals.update(combo)
+            tag = ",".join(f"{p}={v:g}" for p, v in lab)
+            points.append((f"u{unit}:{tag}", vals))
+    return points
+
+
 def _native_check_bridge_footprint(rec, values, netlist, recipes,
-                                   axis_ranges, edge, errors):
-    """包络两端复查整座桥的 footprint：x/y、板宽 b、桥墩 c/d。"""
+                                   axis_ranges, edge, errors, groups=None):
+    """包络两端 / 二维四角复查整座桥 footprint：x/y、板宽 b、桥墩 c/d。"""
     dup = rec.get("duplicate") or {}
     n = int(dup.get("count") or 0)
     vec = dup.get("vector") or []
@@ -1404,86 +1437,107 @@ def _native_check_bridge_footprint(rec, values, netlist, recipes,
         errors.append(f"bridge {rec.get('name')}: footprint needs 2 post boxes, "
                       f"got {len(boxes)}")
         return
-    for param, rng in axis_ranges.items():
-        for value in (rng["lo_um"], rng["hi_um"]):
-            vals = dict(values)
-            vals[param] = value
-            try:
-                ox = ox0 + native_eval(rect["origin"][0], vals)
-                ow = native_eval(rect["size"][0], vals)
-                oy = oy0 + native_eval(rect["origin"][1], vals)
-                oh = native_eval(rect["size"][1], vals)
-                px = native_eval(plate["origin"][0], vals)
-                py = native_eval(plate["origin"][1], vals)
-                pw = native_eval(plate["size"][0], vals)
-                ph = native_eval(plate["size"][1], vals)
-                pitch = (native_eval(vec[0], vals)
-                         if isinstance(vec[0], str) else float(vec[0]))
-                post = []
-                for box in boxes:
-                    post.append((native_eval(box["origin"][0], vals),
-                                 native_eval(box["origin"][1], vals),
-                                 native_eval(box["size"][0], vals),
-                                 native_eval(box["size"][1], vals)))
-            except NativeError as exc:
-                errors.append(f"bridge {rec.get('name')} @{value}: {exc}")
-                continue
-            # 配方的板/墩尺寸必须与 bridges.sizes 一致；否则 footprint 检查在骗自己。
-            if abs(pw - a) > 1e-6 or abs(ph - b) > 1e-6:
-                errors.append(f"bridge {rec.get('name')} @{value}: plate size "
-                              f"{pw:g}x{ph:g} != sizes a/b {a:g}x{b:g}")
-            for bx, by, bw, bh in post:
-                if abs(bw - d) > 1e-6 or abs(bh - c) > 1e-6:
-                    errors.append(f"bridge {rec.get('name')} @{value}: post size "
-                                  f"{bw:g}x{bh:g} != sizes d/c {d:g}x{c:g}")
-            left, right = ox, ox + ow
-            run_y = oy + 0.5 * oh
-            plate_y0, plate_y1 = py, py + ph
-            yc = py + 0.5 * ph
-            if abs(yc - run_y) > 1e-6:
+    for label, vals in _native_eval_points(values, axis_ranges, groups):
+        try:
+            ox = ox0 + native_eval(rect["origin"][0], vals)
+            ow = native_eval(rect["size"][0], vals)
+            oy = oy0 + native_eval(rect["origin"][1], vals)
+            oh = native_eval(rect["size"][1], vals)
+            px = native_eval(plate["origin"][0], vals)
+            py = native_eval(plate["origin"][1], vals)
+            pw = native_eval(plate["size"][0], vals)
+            ph = native_eval(plate["size"][1], vals)
+            pitch = (native_eval(vec[0], vals)
+                     if isinstance(vec[0], str) else float(vec[0]))
+            post = []
+            for box in boxes:
+                post.append((native_eval(box["origin"][0], vals),
+                             native_eval(box["origin"][1], vals),
+                             native_eval(box["size"][0], vals),
+                             native_eval(box["size"][1], vals)))
+        except NativeError as exc:
+            errors.append(f"bridge {rec.get('name')} @{label}: {exc}")
+            continue
+        # 配方的板/墩尺寸必须与 bridges.sizes 一致；否则 footprint 检查在骗自己。
+        if abs(pw - a) > 1e-6 or abs(ph - b) > 1e-6:
+            errors.append(f"bridge {rec.get('name')} @{label}: plate size "
+                          f"{pw:g}x{ph:g} != sizes a/b {a:g}x{b:g}")
+        for bx, by, bw, bh in post:
+            if abs(bw - d) > 1e-6 or abs(bh - c) > 1e-6:
+                errors.append(f"bridge {rec.get('name')} @{label}: post size "
+                              f"{bw:g}x{bh:g} != sizes d/c {d:g}x{c:g}")
+        left, right = ox, ox + ow
+        run_y = oy + 0.5 * oh
+        plate_y0, plate_y1 = py, py + ph
+        yc = py + 0.5 * ph
+        if abs(yc - run_y) > 1e-6:
+            errors.append(
+                f"bridge {rec.get('name')} @{label}: y off run centerline {run_y:.3f}")
+        for bx, by, bw, bh in post:
+            if by < plate_y0 - 1e-6 or by + bh > plate_y1 + 1e-6:
                 errors.append(
-                    f"bridge {rec.get('name')} @{value}: y off run centerline {run_y:.3f}")
-            for bx, by, bw, bh in post:
-                if by < plate_y0 - 1e-6 or by + bh > plate_y1 + 1e-6:
-                    errors.append(
-                        f"bridge {rec.get('name')} @{value}: post outside plate b")
-                    break
-            lower = min(post, key=lambda q: q[1])
-            upper = max(post, key=lambda q: q[1])
-            if lower[1] + lower[3] > run_y - 0.5 * oh + 1e-6:
+                    f"bridge {rec.get('name')} @{label}: post outside plate b")
+                break
+        lower = min(post, key=lambda q: q[1])
+        upper = max(post, key=lambda q: q[1])
+        if lower[1] + lower[3] > run_y - 0.5 * oh + 1e-6:
+            errors.append(
+                f"bridge {rec.get('name')} @{label}: lower post overlaps trace")
+        if upper[1] < run_y + 0.5 * oh - 1e-6:
+            errors.append(
+                f"bridge {rec.get('name')} @{label}: upper post overlaps trace")
+        for k in range(n):
+            x0 = px + k * pitch
+            x1 = x0 + pw
+            if x0 < left + edge - 1e-3:
                 errors.append(
-                    f"bridge {rec.get('name')} @{value}: lower post overlaps trace")
-            if upper[1] < run_y + 0.5 * oh - 1e-6:
+                    f"bridge {rec.get('name')} @{label}: seat {x0:.2f} left < {edge:g}")
+                break
+            if x1 > right - edge + 1e-3:
                 errors.append(
-                    f"bridge {rec.get('name')} @{value}: upper post overlaps trace")
-            for k in range(n):
-                x0 = px + k * pitch
-                x1 = x0 + pw
-                if x0 < left + edge - 1e-3:
+                    f"bridge {rec.get('name')} @{label}: seat {x1:.2f} right < {edge:g}")
+                break
+            for bx, _by, bw, _bh in post:
+                bx0 = bx + k * pitch
+                if bx0 < left + edge - 1e-3 or bx0 + bw > right - edge + 1e-3:
                     errors.append(
-                        f"bridge {rec.get('name')} @{value}: seat {x0:.2f} left < {edge:g}")
+                        f"bridge {rec.get('name')} @{label}: post {bx0:.2f} "
+                        f"outside run")
                     break
-                if x1 > right - edge + 1e-3:
-                    errors.append(
-                        f"bridge {rec.get('name')} @{value}: seat {x1:.2f} right < {edge:g}")
-                    break
-                for bx, _by, bw, _bh in post:
-                    bx0 = bx + k * pitch
-                    if bx0 < left + edge - 1e-3 or bx0 + bw > right - edge + 1e-3:
-                        errors.append(
-                            f"bridge {rec.get('name')} @{value}: post {bx0:.2f} "
-                            f"outside run")
-                        break
 
 
-def check_native(netlist: dict) -> list:
-    """离线校验 native_sweep 图元配方。空列表 = 通过；旧网表直接通过。"""
+def _native_unit_arm(netlist: dict, unit: int) -> dict | None:
+    """按声明找单元谐振器实例（不解析实例名）。"""
+    for inst in netlist.get("instances") or []:
+        if not isinstance(inst, dict):
+            continue
+        if _declared_role(netlist, inst) != "unit_member":
+            continue
+        if _declared_unit(netlist, inst) != unit:
+            continue
+        if _declared_contributor(netlist, inst) == "segments":
+            return inst
+    return None
+
+
+def check_native(netlist: dict, allow_lc: bool = False) -> list:
+    """离线校验 native_sweep 图元配方。空列表 = 通过；旧网表直接通过。
+
+    ``allow_lc=False``（默认）拒绝实验 ``cl_i`` 块；只有
+    ``--native-experimental-lc`` 才传 ``allow_lc=True``。
+    """
     block = netlist.get("native_sweep")
     if not block:
         return []
     errs = []
     if not isinstance(block, dict):
         return ["native_sweep must be an object"]
+    experimental = block.get("experimental")
+    if experimental == "lc" and not allow_lc:
+        return ["native_sweep: experimental cl axis forbidden by default"
+                " (needs --native-experimental-lc)"]
+    if experimental not in (None, "lc"):
+        errs.append(f"native_sweep.experimental={experimental!r} not supported")
     if block.get("schema") != NATIVE_SCHEMA:
         errs.append(f"native_sweep.schema={block.get('schema')!r}, want {NATIVE_SCHEMA}")
     if block.get("grammar") != NATIVE_GRAMMAR:
@@ -1496,6 +1550,16 @@ def check_native(netlist: dict) -> list:
     recipes = block.get("recipes")
     if not isinstance(recipes, list) or not recipes:
         return errs + ["native_sweep.recipes must be non-empty"]
+    has_lc = any(isinstance(ax, dict)
+                 and NATIVE_LC_RE.match(str(ax.get("param") or ""))
+                 for ax in axes)
+    if has_lc and not allow_lc:
+        return errs + ["native_sweep: experimental cl axis forbidden by default"
+                       " (needs --native-experimental-lc)"]
+    if has_lc and experimental != "lc":
+        errs.append("native_sweep: cl axis missing experimental='lc' marker")
+    if experimental == "lc" and not has_lc:
+        errs.append("native_sweep: experimental='lc' without a cl axis")
     try:
         official, incidental = _native_vars(netlist)
     except NativeError as exc:
@@ -1514,6 +1578,7 @@ def check_native(netlist: dict) -> list:
 
     axis_params = set()
     axis_ranges = {}
+    axis_groups = {}
     for ax in axes:
         if not isinstance(ax, dict):
             errs.append("axis is not an object")
@@ -1536,6 +1601,20 @@ def check_native(netlist: dict) -> list:
             errs.append(f"{param}: kind must be {kind!r}")
         if int(ax.get("unit", -1)) != unit:
             errs.append(f"{param}: unit mismatch")
+        if kind == "cl":
+            if not allow_lc:
+                errs.append(f"{param}: experimental cl axis forbidden by default")
+                continue
+            inst = _native_unit_arm(netlist, unit)
+            if inst is None:
+                errs.append(f"{param}: unit u{unit} not found in netlist")
+            got = (inst or {}).get("coupling_length_um")
+            if _native_is_num(got) and abs(float(got) - float(ax.get("anchor_um", 1e99))) > 1e-6:
+                errs.append(f"{param}: anchor != netlist coupling_length_um")
+            meta = netlist.get("meta") or {}
+            n_units = int(meta.get("n_units") or meta.get("N") or 0)
+            if n_units and unit >= n_units:
+                errs.append(f"{param}: unit {unit} out of range (n_units={n_units})")
         if param not in official:
             errs.append(f"{param}: missing from variables.official")
         try:
@@ -1555,9 +1634,15 @@ def check_native(netlist: dict) -> list:
             errs.append(f"{param}: samples miss anchor")
         if ax.get("affine_ok") is not True:
             errs.append(f"{param}: affine_ok must be true")
-        if float(ax.get("max_residual_um", 1e9)) > NATIVE_AFFINE_TOL_UM:
+        tol = float(ax.get("affine_tol_um", NATIVE_AFFINE_TOL_UM))
+        if tol > NATIVE_MULTI_AFFINE_TOL_UM + 1e-12:
+            errs.append(f"{param}: affine_tol_um too large")
+        if float(ax.get("max_residual_um", 1e9)) > tol + 1e-12:
             errs.append(f"{param}: residual too large")
+        if kind != "cl" and NATIVE_COUPLING_RE.search(param):
+            errs.append(f"{param}: L_c axis is forbidden")
         axis_ranges[param] = {"lo_um": lo, "hi_um": hi}
+        axis_groups.setdefault(unit, []).append(param)
 
     for p in netlist.get("ports") or []:
         f = (p or {}).get("formula") or {}
@@ -1588,6 +1673,10 @@ def check_native(netlist: dict) -> list:
         if rec.get("frame") == "local" and rec.get("owner") not in inst_names:
             errs.append(f"{rname}: local owner {rec.get('owner')!r} "
                         "not in instances")
+        if (experimental == "lc" and rec.get("frame") == "local"
+                and rec.get("frame_origin") != "anchor"):
+            errs.append(f"{rname}: experimental cl local recipe needs "
+                        "frame_origin=anchor")
         prims = rec.get("primitives")
         if not isinstance(prims, list) or not prims:
             errs.append(f"{rname}: primitives must be non-empty")
@@ -1659,7 +1748,7 @@ def check_native(netlist: dict) -> list:
             errs.append(f"bridge {rec.get('name')}: anchor position eval failed {exc}")
         edge = float(block.get("bridge_edge_um") or 12.0)
         _native_check_bridge_footprint(
-            rec, values, netlist, recipes, axis_ranges, edge, errs)
+            rec, values, netlist, recipes, axis_ranges, edge, errs, axis_groups)
 
     total_seats = sum(int(sd.get("n") or 0) for sd in seeds if isinstance(sd, dict))
     seat_block = block.get("seats") or {}
@@ -1668,7 +1757,9 @@ def check_native(netlist: dict) -> list:
     if seat_block.get("unit") is not None and int(seat_block["unit"]) != seats:
         errs.append(f"seats.unit={seat_block['unit']} != bridge recipes {seats}")
     inv = _native_invariants(netlist)
-    for key in NATIVE_INVARIANTS:
+    audit_keys = (tuple(k for k in NATIVE_INVARIANTS if k not in NATIVE_LC_MOVING)
+                  if experimental == "lc" else NATIVE_INVARIANTS)
+    for key in audit_keys:
         want = (block.get("audit") or {}).get(key)
         if want is not None and want != _native_digest(inv.get(key)):
             errs.append(f"audit.{key} mismatch")
@@ -1752,17 +1843,32 @@ def native_summary(netlist: dict) -> list:
     if values:
         out.append("[native] 变量 " + "  ".join(
             f"{k}={v:g}um" for k, v in sorted(values.items())))
+    lc_fillet = block.get("lc_fillet") or {}
+    if lc_fillet:
+        units = lc_fillet.get("units") or []
+        if units:
+            u0 = units[0] or {}
+            out.append(f"[native] 实验 L_c 倒角 {lc_fillet.get('class')} "
+                       f"{len(units)} 个单元；u0 目标 {u0.get('anchor_xy')} "
+                       f"表达式 {u0.get('expression')}"
+                       "（离线目标，不驱动 fillet；改变量后需重选顶点）")
+        else:
+            out.append("[native] 实验 L_c 倒角 "
+                       f"{lc_fillet.get('class')} "
+                       f"目标 {lc_fillet.get('anchor_xy')} "
+                       f"表达式 {lc_fillet.get('expression')}"
+                       "（离线目标，不驱动 fillet）")
     out.append(f"[native] 桥配方份数 {native_bridge_plate_count(netlist)}")
     return out
 
 
-def _apply_native_variables(netlist: dict) -> dict:
+def _apply_native_variables(netlist: dict, allow_lc: bool = False) -> dict:
     """离线整理 AEDT 变量；只校验，不连接 AEDT。"""
     block = netlist.get("native_sweep")
     if not block:
         return {"native": False, "ok": True, "errors": [],
                 "variables": {}, "axes": [], "param_count": 0, "expr_count": 0}
-    errs = check_native(netlist)
+    errs = check_native(netlist, allow_lc=allow_lc)
     try:
         official, incidental = _native_vars(netlist)
     except NativeError as exc:
@@ -1955,9 +2061,9 @@ def _native_set_variable(hfss, name: str, value_um: float) -> None:
                       + "; ".join(errors))
 
 
-def _native_apply_variables(hfss, netlist: dict) -> dict:
+def _native_apply_variables(hfss, netlist: dict, allow_lc: bool = False) -> dict:
     """把网表 ``variables`` 写成 AEDT 本地变量；失败即停。"""
-    prep = _apply_native_variables(netlist)
+    prep = _apply_native_variables(netlist, allow_lc=allow_lc)
     if not prep.get("native"):
         return {}
     if not prep.get("ok"):
@@ -2094,7 +2200,8 @@ def build_native_bridges(hfss, netlist: dict, with_bridges: bool = True) -> int:
 def build_native_recipes(hfss, netlist: dict, *, insts=None, metals=None,
                          etches=None, name_of=None, failures=None,
                          with_bridges: bool = True,
-                         apply_variables: bool = True) -> dict:
+                         apply_variables: bool = True,
+                         allow_lc: bool = False) -> dict:
     """把图元配方逐条画进 AEDT；失败即停，不回落成预计算 sheets。
 
     ``local`` 配方在实例相对 CS 里建，图元 unite 成 recipe 名（现有管线
@@ -2106,10 +2213,10 @@ def build_native_recipes(hfss, netlist: dict, *, insts=None, metals=None,
     block = netlist.get("native_sweep")
     if not block:
         raise NativeError("build_native_recipes: 网表没有 native_sweep")
-    errs = check_native(netlist)
+    errs = check_native(netlist, allow_lc=allow_lc)
     if errs:
         raise NativeError("native_sweep check failed: " + "; ".join(errs[:8]))
-    variables = (_native_apply_variables(hfss, netlist)
+    variables = (_native_apply_variables(hfss, netlist, allow_lc=allow_lc)
                  if apply_variables else {})
     insts = dict(insts or {i["name"]: i for i in netlist.get("instances") or []})
     metals = metals if metals is not None else {}
@@ -2420,6 +2527,37 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
             "note": "local 配方在各自实例位置就地建；global 桥配方在 bridges 步建；"
                     "之后仍 subtract → unite → fillet → PEC",
         }
+    cbit_plan = cbit_etch_recipe_plan(
+        data, enabled=bool((cfg or {}).get("cbit_etch_primitives")),
+        raw_etch=bool((cfg or {}).get("raw_etch")))
+    cbit_step = None
+    if cbit_plan["use"]:
+        cbit_step = {
+            "op": "cbit_etch_primitives",
+            "method": "single_closed_contour",
+            "instances": len(cbit_plan["instances"]),
+            "primitives": len(cbit_plan["instances"]),
+            "etch_group": cbit_plan["group"],
+            "max_deviation_um": cbit_plan["max_deviation_um"],
+            "feature_delta_um": cbit_plan["feature_delta_um"],
+            "note": "每颗 Cbit 把圆（真弧）+ 2 矩形边界合成 1 条闭合 polyline，"
+                    "在实例 CS 建 1 张 subtract 面（不 unite）；验收或建面失败"
+                    "整组回退合并轮廓",
+        }
+    pad_plan = cbit_pad_recipe_plan(
+        data, enabled=bool((cfg or {}).get("cbit_pad_primitives")))
+    pad_step = None
+    if pad_plan["use"]:
+        pad_step = {
+            "op": "cbit_pad_primitives",
+            "method": "circle_rounded_rectangles_fillet_corners",
+            "instances": len(pad_plan["instances"]),
+            "primitives": sum(len(it["prims"]) for it in pad_plan["instances"]),
+            "max_deviation_um": pad_plan["max_deviation_um"],
+            "note": "每颗 Cbit 金属 pad 1 圆 + 2 矩形 + 6 凹角补片在实例 CS "
+                    "建、unite 成 pad_<inst>，进 metals 并保留 cbit_pad_ground "
+                    "成员名；验收或建面失败整组回退 pad 轮廓",
+        }
     steps = [
         {"op": "construct_segments",
          "method": "constructive",
@@ -2480,6 +2618,15 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
         idx = next(i for i, s in enumerate(steps)
                    if s.get("op") == "subtract_etches")
         steps.insert(idx, flip_step)
+    if cbit_step is not None:
+        # Cbit 图元也在 subtract 之前建；与 native 同时开启时排在 native 之后。
+        idx = next(i for i, s in enumerate(steps)
+                   if s.get("op") == "subtract_etches")
+        steps.insert(idx, cbit_step)
+    if pad_step is not None:
+        idx = next(i for i, s in enumerate(steps)
+                   if s.get("op") == "subtract_etches")
+        steps.insert(idx, pad_step)
     bridge_step = next(s for s in steps if s.get("op") == "bridges")
     if not native_build:
         # 默认计划保持原样：不出现 native 键，note 也不提 native。
@@ -2505,8 +2652,9 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
         "merged_etch": {
             "mode": "prefer_merged" if merged_groups else "raw",
             "groups": len(merged_groups),
-            "surfaces": sum(len(g.get("merged_surfaces") or [])
-                            for g in merged_groups if g.get("status") == "ok"),
+            "surfaces": (sum(len(g.get("merged_surfaces") or [])
+                             for g in merged_groups if g.get("status") == "ok")
+                         - (len(cbit_plan["instances"]) if cbit_step else 0)),
             "circles": len(circle_sheets),
             "circle_sheets": [{"name": s["name"],
                                "center": s["circle"]["center"],
@@ -2522,6 +2670,14 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
         result["native_build"] = native_step
     if flip_step is not None:
         result["flip_primitives"] = flip_step
+    if cbit_step is not None:
+        result["cbit_etch"] = cbit_step
+        result["merged_etch"]["cbit_recipe_instances"] = len(
+            cbit_plan["instances"])
+    if pad_step is not None:
+        result["cbit_pad"] = pad_step
+        result["merged_etch"]["cbit_pad_recipe_instances"] = len(
+            pad_plan["instances"])
     return result
 
 
@@ -2950,6 +3106,65 @@ def _vertex_table(obj):
     return out
 
 
+def _circumcenter(a, b, c):
+    """三点外接圆圆心；共线返回 None。"""
+    ax, ay = float(a[0]), float(a[1])
+    bx, by = float(b[0]), float(b[1])
+    cx, cy = float(c[0]), float(c[1])
+    d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+    scale = max(1.0, math.hypot(bx - ax, by - ay)
+                * math.hypot(cx - ax, cy - ay))
+    if abs(d) <= 1e-12 * scale:
+        return None
+    a2 = ax * ax + ay * ay
+    b2 = bx * bx + by * by
+    c2 = cx * cx + cy * cy
+    ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d
+    uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
+    return (ux, uy)
+
+
+def _edge_vertex_dirs(edge, idpos):
+    """边在两个端点处、朝边内部的切向；圆弧用三点外接圆，不用端点弦。"""
+    try:
+        vs = list(edge.vertices)
+    except Exception:                                   # noqa: BLE001
+        return {}
+    ids = [getattr(v, "id", None) for v in vs]
+    if len(ids) != 2 or None in ids:
+        return {}
+    p0, p1 = idpos.get(ids[0]), idpos.get(ids[1])
+    if p0 is None or p1 is None:
+        return {}
+    try:
+        mid = edge.midpoint
+    except Exception:                                   # noqa: BLE001
+        mid = None
+    center = None
+    if mid is not None and len(mid) >= 2:
+        center = _circumcenter(p0, p1, mid)
+    out = {}
+    for vid, other in ((ids[0], p1), (ids[1], p0)):
+        vp = idpos[vid]
+        d = None
+        if center is not None:
+            tx, ty = vp[1] - center[1], -(vp[0] - center[0])
+            if mid is not None and (tx * (mid[0] - vp[0])
+                                    + ty * (mid[1] - vp[1])) < 0.0:
+                tx, ty = -tx, -ty
+            n = math.hypot(tx, ty)
+            if n > 1e-12:
+                d = (tx / n, ty / n)
+        if d is None:
+            dx, dy = other[0] - vp[0], other[1] - vp[1]
+            n = math.hypot(dx, dy)
+            if n > 1e-12:
+                d = (dx / n, dy / n)
+        if d is not None:
+            out[vid] = d
+    return out
+
+
 def _vertex_angles(obj, vlist, vpos=None) -> dict:
     """返回 {vertex_id: 相邻两条边在顶点处的夹角(度)}。
 
@@ -2957,6 +3172,10 @@ def _vertex_angles(obj, vlist, vpos=None) -> dict:
     列表（此时用各自的 ``position``；``vpos`` 参数只为兼容旧调用，**不再**
     按下标与 vlist 配对）。
     真尖角 < 170°，圆弧采样点 / 相切点 ≈ 180°。
+
+    圆弧边不能用两端点弦当方向：r6 的 bar/圆交点一侧是一条 159° 长弧，
+    弦几乎水平，会把真角算成 180°。这里用端点/中点三点定圆，取外接圆在
+    端点处的切线方向；直线仍用端点方向。
     """
     idpos = {}
     for item in vlist:
@@ -2976,19 +3195,8 @@ def _vertex_angles(obj, vlist, vpos=None) -> dict:
         return {}
     adj = {}
     for e in edges:
-        try:
-            vs = list(e.vertices)
-        except Exception:                               # noqa: BLE001
-            continue
-        ids = [getattr(v, "id", None) for v in vs]
-        if len(ids) != 2 or None in ids:
-            continue
-        p0, p1 = idpos.get(ids[0]), idpos.get(ids[1])
-        if p0 is None or p1 is None:
-            continue
-        d = (p1[0] - p0[0], p1[1] - p0[1])
-        adj.setdefault(ids[0], []).append(d)
-        adj.setdefault(ids[1], []).append((-d[0], -d[1]))
+        for vid, d in _edge_vertex_dirs(e, idpos).items():
+            adj.setdefault(vid, []).append(d)
     out = {}
     for vid, ds in adj.items():
         if len(ds) != 2:
@@ -4899,6 +5107,719 @@ def merged_etch_plan(netlist: dict, raw_etch: bool = False):
     return True, sheets, drop, failures
 
 
+# =====================================================================
+# Cbit 蚀刻原生图元配方（自包含副本，opt-in）
+#
+# 与 Qaotu/src/toolbox_metal/cbit_pad_recipe.py 由 parity 测试逐项对照。
+# 本文件要能单文件拷到建模机运行，不能 import Qaotu。默认路径不调用本段：
+# 只有 --cbit-etch-primitives 才把每颗 Cbit 的蚀刻换成
+#
+#   * 圆 ``r = r_pad + gap``（32 段/象限折线，与组件一致；不用 raw CreateCircle，
+#     避免真圆交点与 AEDT 圆弧采样点重合导致一侧凹角并成 180°）；
+#   * 横臂圆角矩形 ``(bar_length+2gap) × (bar_width+2gap)``，圆角 ``fillet``；
+#   * 脖子直角矩形 ``(feed_width+2gap) × (neck_length+2gap)``，圆角 0；
+#
+# 三个图元在实例相对 CS 里建、unite 成一个工具，注册到同一 ``etch_group``。
+# bar 与圆交界的 4 个凹角保持尖角，由导出端 ``features`` 的
+# ``cbit_bar_circle_concave`` 在 unite 之后交给 HFSS fillet 1.5 µm。
+# 验收线不过、AEDT 建面/unite 失败，都整组回退现有 merged_etches 轮廓并
+# 打印原因；不得静默改几何。验收用图元并集的 SDF 对网表 ``etch``
+# 局部环逐点求距，不需要 Shapely。
+# =====================================================================
+
+CBIT_RECIPE_MAX_DEVIATION_UM = 0.05
+#: 蚀刻图元不再用 3 个 sheet + unite：AEDT unite 会在某些 AEDT 版本把输入
+#: 对象全部吃掉且不留结果。改为直接把 etch 并集边界写成一条闭合 polyline
+#: （圆用真弧、bar 端 1.5 弧、脖子直角），建 1 张面。
+CBIT_RECIPE_MAX_FEATURE_DELTA_UM = 0.01
+
+#: 与 qlibrary/cbit.py 的默认几何一致（单位 µm）。网表只带 r_pad/gap/
+#: feed_width/neck_fillet 四个可覆盖参数；其余按默认值建，由验收逐点比对
+#: 实际轮廓兜底——参数被改过就过不了偏差线，整组回退。
+CBIT_RECIPE_DEFAULTS = dict(
+    r_pad=55.0,
+    gap=5.0,
+    bar_width=12.0,
+    bar_length=250.0,
+    feed_width=10.0,
+    neck_length=20.0,
+    fillet=1.5,
+    gap_fillet=1.5,
+    neck_fillet=1.5,
+)
+
+
+class CbitRecipeError(RuntimeError):
+    """Cbit 图元配方建面失败；调用方整组回退合并轮廓。"""
+
+
+def _cbit_line(p0, p1):
+    return {"type": "line", "p0": [float(p0[0]), float(p0[1])],
+            "p1": [float(p1[0]), float(p1[1])]}
+
+
+def _cbit_arc(center, radius, a0_deg, a1_deg, ccw=True):
+    return {"type": "arc", "c": [float(center[0]), float(center[1])],
+            "r": float(radius),
+            "a0": math.radians(float(a0_deg)),
+            "a1": math.radians(float(a1_deg)),
+            "ccw": bool(ccw)}
+
+
+def _cbit_etch_primitives(r_pad: float = CBIT_RECIPE_DEFAULTS["r_pad"],
+                          gap: float = CBIT_RECIPE_DEFAULTS["gap"],
+                          bar_width: float = CBIT_RECIPE_DEFAULTS["bar_width"],
+                          bar_length: float = CBIT_RECIPE_DEFAULTS["bar_length"],
+                          feed_width: float = CBIT_RECIPE_DEFAULTS["feed_width"],
+                          neck_length: float = CBIT_RECIPE_DEFAULTS["neck_length"],
+                          fillet: float = CBIT_RECIPE_DEFAULTS["fillet"],
+                          gap_fillet: float = CBIT_RECIPE_DEFAULTS["gap_fillet"],
+                          neck_fillet: float = CBIT_RECIPE_DEFAULTS["neck_fillet"]) -> list[dict]:
+    """蚀刻图元（实例局部 µm）：圆 + 横臂圆角矩形 + 脖子直角矩形 + 4 凹角补片。"""
+    positive = dict(r_pad=r_pad, gap=gap, bar_width=bar_width,
+                    bar_length=bar_length, feed_width=feed_width,
+                    neck_length=neck_length)
+    bad = [name for name, value in positive.items() if not float(value) > 0]
+    if bad:
+        raise ValueError(f"Cbit 图元配方参数必须为正：{bad}")
+    bad = [name for name, value in (("fillet", fillet),
+                                    ("gap_fillet", gap_fillet),
+                                    ("neck_fillet", neck_fillet))
+           if float(value) < 0]
+    if bad:
+        raise ValueError(f"Cbit 图元配方圆角不能为负：{bad}")
+
+    bar_size = [bar_length + 2.0 * gap, bar_width + 2.0 * gap]
+    bar_radius = float(fillet)
+    if bar_radius > 0.5 * min(bar_size):
+        raise ValueError(
+            f"横臂圆角 {bar_radius} µm 超过半宽/半高 {bar_size}，图元退化")
+
+    neck_size = [feed_width + 2.0 * gap, neck_length + 2.0 * gap]
+    neck_radius = 0.0
+
+    neck_center = [0.0, -(r_pad + 0.5 * neck_length)]
+    outer_r = r_pad + gap
+    neck_top_y = neck_center[1] + 0.5 * neck_size[1]
+    if 0.5 * neck_size[0] >= outer_r:
+        raise ValueError("脖子半宽已达到/超过蚀刻圆半径，C/D 交点不存在")
+    if math.hypot(0.5 * neck_size[0], neck_top_y) >= outer_r:
+        raise ValueError("脖子顶角已露出蚀刻圆；该参数组合需要重新推导图元配方")
+
+    prims = [
+        {"type": "circle", "name": "etch_pad",
+         "center": [0.0, 0.0], "r": outer_r},
+        {"type": "rounded_rectangle", "name": "etch_bar",
+         "center": [0.0, 0.0], "size": bar_size,
+         "corner_radius": bar_radius},
+        {"type": "rounded_rectangle", "name": "etch_neck",
+         "center": neck_center, "size": neck_size,
+         "corner_radius": neck_radius},
+    ]
+    return prims
+
+
+def _cbit_patch_dict(name, corner, line_point, circle_point, arc_center,
+                     fillet, outer_r):
+    return {"type": "corner_fillet", "name": name,
+            "corner": [float(corner[0]), float(corner[1])],
+            "line_point": [float(line_point[0]), float(line_point[1])],
+            "circle_point": [float(circle_point[0]), float(circle_point[1])],
+            "arc_center": [float(arc_center[0]), float(arc_center[1])],
+            "r": float(fillet), "outer_r": float(outer_r)}
+
+
+def _cbit_horizontal_fillet(sx: int, sy: int, outer_r: float, edge: float,
+                            fillet: float, prefix: str) -> dict:
+    """横臂边 ``y=sy*edge`` 与圆 ``outer_r`` 交界的凹角补片。"""
+    if fillet <= 0:
+        raise ValueError("fillet 必须为正才能构造凹角补片")
+    ay = sy * (edge + fillet)
+    radicand = (outer_r + fillet) ** 2 - ay ** 2
+    if radicand <= 0:
+        raise ValueError("横臂边与圆没有凹角交点")
+    ax = sx * math.sqrt(radicand)
+    corner = (sx * math.sqrt(outer_r ** 2 - edge ** 2), sy * edge)
+    line_point = (ax, sy * edge)
+    arc_center = (ax, ay)
+    scale = outer_r / (outer_r + fillet)
+    tag = ("p" if sx > 0 else "n") + ("p" if sy > 0 else "n")
+    return _cbit_patch_dict(f"{prefix}_{tag}", corner, line_point,
+                            (scale * ax, scale * ay), arc_center,
+                            fillet, outer_r)
+
+
+def _cbit_vertical_fillet(sx: int, outer_r: float, half_width: float,
+                          fillet: float, prefix: str) -> dict:
+    """脖子竖边 ``x=sx*half_width`` 与圆 ``outer_r`` 交界的下方凹角补片。"""
+    if fillet <= 0:
+        raise ValueError("fillet 必须为正才能构造凹角补片")
+    cx = sx * (half_width + fillet)
+    radicand = (outer_r + fillet) ** 2 - cx ** 2
+    if radicand <= 0:
+        raise ValueError("脖子竖边与圆没有凹角交点")
+    cy = -math.sqrt(radicand)
+    corner = (sx * half_width, -math.sqrt(outer_r ** 2 - half_width ** 2))
+    arc_center = (cx, cy)
+    scale = outer_r / (outer_r + fillet)
+    tag = "p" if sx > 0 else "n"
+    return _cbit_patch_dict(f"{prefix}_{tag}", corner, (sx * half_width, cy),
+                            (scale * cx, scale * cy), arc_center,
+                            fillet, outer_r)
+
+
+def _cbit_pad_primitives(r_pad: float = CBIT_RECIPE_DEFAULTS["r_pad"],
+                         bar_width: float = CBIT_RECIPE_DEFAULTS["bar_width"],
+                         bar_length: float = CBIT_RECIPE_DEFAULTS["bar_length"],
+                         feed_width: float = CBIT_RECIPE_DEFAULTS["feed_width"],
+                         neck_length: float = CBIT_RECIPE_DEFAULTS["neck_length"],
+                         fillet: float = CBIT_RECIPE_DEFAULTS["fillet"],
+                         neck_fillet: float = CBIT_RECIPE_DEFAULTS["neck_fillet"]
+                         ) -> list[dict]:
+    """金属 pad 图元（实例局部 µm）：圆 + 横臂 + 脖子 + 6 个凹角补片。"""
+    positive = dict(r_pad=r_pad, bar_width=bar_width, bar_length=bar_length,
+                    feed_width=feed_width, neck_length=neck_length)
+    bad = [name for name, value in positive.items() if not float(value) > 0]
+    if bad:
+        raise ValueError(f"Cbit 金属配方参数必须为正：{bad}")
+    bad = [name for name, value in (("fillet", fillet),
+                                    ("neck_fillet", neck_fillet))
+           if float(value) < 0]
+    if bad:
+        raise ValueError(f"Cbit 金属配方圆角不能为负：{bad}")
+    bar_size = [float(bar_length), float(bar_width)]
+    if float(fillet) > 0.5 * min(bar_size):
+        raise ValueError(f"横臂圆角 {fillet} µm 超过半宽/半高 {bar_size}")
+    half_feed = 0.5 * float(feed_width)
+    sagitta = float(r_pad) - math.sqrt(float(r_pad) ** 2 - half_feed ** 2)
+    y_top = -float(r_pad) + sagitta + 0.0005
+    y_bottom = -(float(r_pad) + float(neck_length))
+    neck_center = [0.0, 0.5 * (y_top + y_bottom)]
+    neck_size = [float(feed_width), y_top - y_bottom]
+    prims = [
+        {"type": "circle", "name": "pad_disk",
+         "center": [0.0, 0.0], "r": float(r_pad)},
+        {"type": "rounded_rectangle", "name": "pad_bar",
+         "center": [0.0, 0.0], "size": bar_size,
+         "corner_radius": float(fillet)},
+        {"type": "rounded_rectangle", "name": "pad_neck",
+         "center": neck_center, "size": neck_size,
+         "corner_radius": 0.0},
+    ]
+    if fillet > 0:
+        prims.extend(
+            _cbit_horizontal_fillet(sx, sy, float(r_pad),
+                                    0.5 * float(bar_width), float(fillet),
+                                    "pad_fillet")
+            for sx in (1, -1) for sy in (1, -1))
+    if neck_fillet > 0:
+        prims.extend(
+            _cbit_vertical_fillet(sx, float(r_pad), 0.5 * float(feed_width),
+                                  float(neck_fillet), "pad_neck_fillet")
+            for sx in (1, -1))
+    return prims
+
+
+def _cbit_translate_segments(segs, dx: float, dy: float) -> list[dict]:
+    out = []
+    for seg in segs:
+        if seg["type"] == "line":
+            out.append(_cbit_line((seg["p0"][0] + dx, seg["p0"][1] + dy),
+                                  (seg["p1"][0] + dx, seg["p1"][1] + dy)))
+        else:
+            out.append(_cbit_arc((seg["c"][0] + dx, seg["c"][1] + dy),
+                                 seg["r"], math.degrees(seg["a0"]),
+                                 math.degrees(seg["a1"]), seg["ccw"]))
+    return out
+
+
+def _cbit_rounded_rect_segments(prim: dict) -> list[dict]:
+    """圆角矩形 → 闭合的直线/圆弧段，可直接交给 ``_create_arc_ring``。"""
+    if prim.get("type") != "rounded_rectangle":
+        raise ValueError(f"不是 rounded_rectangle 图元：{prim.get('type')!r}")
+    cx, cy = prim["center"]
+    hw = 0.5 * float(prim["size"][0])
+    hh = 0.5 * float(prim["size"][1])
+    rad = float(prim["corner_radius"])
+    if rad <= 0:
+        pts = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]
+        segs = [_cbit_line(pts[i], pts[(i + 1) % 4]) for i in range(4)]
+    else:
+        if rad > min(hw, hh):
+            raise ValueError(f"圆角 {rad} 超过半宽/半高 {hw},{hh}")
+        kx, ky = hw - rad, hh - rad
+        segs = [
+            _cbit_line((-kx, -hh), (kx, -hh)),
+            _cbit_arc((kx, -ky), rad, -90.0, 0.0),
+            _cbit_line((hw, -ky), (hw, ky)),
+            _cbit_arc((kx, ky), rad, 0.0, 90.0),
+            _cbit_line((kx, hh), (-kx, hh)),
+            _cbit_arc((-kx, ky), rad, 90.0, 180.0),
+            _cbit_line((-hw, ky), (-hw, -ky)),
+            _cbit_arc((-kx, -ky), rad, 180.0, 270.0),
+        ]
+    if abs(cx) > 1e-15 or abs(cy) > 1e-15:
+        segs = _cbit_translate_segments(segs, cx, cy)
+    return segs
+
+
+def _cbit_arc_between(center, radius, p0, p1) -> dict:
+    """从 ``p0`` 到 ``p1`` 走短弧的 arc 段。"""
+    a0 = math.atan2(p0[1] - center[1], p0[0] - center[0])
+    a1 = math.atan2(p1[1] - center[1], p1[0] - center[0])
+    sweep = a1 - a0
+    while sweep > math.pi:
+        sweep -= 2.0 * math.pi
+    while sweep < -math.pi:
+        sweep += 2.0 * math.pi
+    return {"type": "arc", "c": [float(center[0]), float(center[1])],
+            "r": float(radius), "a0": a0, "a1": a0 + sweep,
+            "ccw": bool(sweep > 0)}
+
+
+def _cbit_fillet_segments(prim: dict) -> list[dict]:
+    """凹角补片 → 闭合段：直线 → 凹角弧 → 蚀刻圆短弧。"""
+    if prim.get("type") != "corner_fillet":
+        raise ValueError(f"不是 corner_fillet 图元：{prim.get('type')!r}")
+    return [
+        _cbit_line(prim["corner"], prim["line_point"]),
+        _cbit_arc_between(prim["arc_center"], prim["r"],
+                          prim["line_point"], prim["circle_point"]),
+        _cbit_arc_between((0.0, 0.0), prim["outer_r"],
+                          prim["circle_point"], prim["corner"]),
+    ]
+
+
+def _cbit_primitive_segments(prim: dict) -> list[dict]:
+    """任意 Cbit 蚀刻图元 → 闭合段列表。"""
+    if prim.get("type") == "rounded_rectangle":
+        return _cbit_rounded_rect_segments(prim)
+    if prim.get("type") == "corner_fillet":
+        return _cbit_fillet_segments(prim)
+    raise ValueError(f"不支持的 Cbit 配方图元：{prim.get('type')!r}")
+
+
+def _cbit_feature_points(r_pad: float, feed_width: float,
+                         gap: float) -> list[tuple[float, float]]:
+    """``cbit_gap_CD`` 的两个解析角点（实例局部坐标）。"""
+    hg = 0.5 * float(feed_width) + float(gap)
+    outer_r = float(r_pad) + float(gap)
+    if hg >= outer_r:
+        raise ValueError("脖子侧边已达到/超过蚀刻圆半径，C/D 交点不存在")
+    yg = -math.sqrt(max(outer_r ** 2 - hg * hg, 0.0))
+    return [(-hg, yg), (hg, yg)]
+
+
+def _cbit_arc_points(center, radius, p0, p1, n=8):
+    """短弧上的采样点（不含起点，含终点）。"""
+    a0 = math.atan2(p0[1] - center[1], p0[0] - center[0])
+    a1 = math.atan2(p1[1] - center[1], p1[0] - center[0])
+    sweep = a1 - a0
+    while sweep > math.pi:
+        sweep -= 2.0 * math.pi
+    while sweep < -math.pi:
+        sweep += 2.0 * math.pi
+    return [(center[0] + radius * math.cos(a0 + sweep * k / n),
+             center[1] + radius * math.sin(a0 + sweep * k / n))
+            for k in range(1, n + 1)]
+
+
+def _cbit_fillet_ring(prim: dict, n: int = 8) -> list[tuple[float, float]]:
+    """凹角补片的闭合折线（只用于运行时验收，不建面）。"""
+    ring = [tuple(prim["corner"]), tuple(prim["line_point"])]
+    ring += _cbit_arc_points(prim["arc_center"], prim["r"],
+                             prim["line_point"], prim["circle_point"], n)
+    ring += _cbit_arc_points((0.0, 0.0), prim["outer_r"],
+                             prim["circle_point"], prim["corner"], n)
+    return ring
+
+
+def _cbit_polygon_sdf(x: float, y: float, ring) -> float:
+    """点到闭合折线的有符号距离：内部为负，外部为正。"""
+    inside = False
+    best = float("inf")
+    n = len(ring)
+    for k in range(n):
+        x0, y0 = ring[k]
+        x1, y1 = ring[(k + 1) % n]
+        dx, dy = x1 - x0, y1 - y0
+        length2 = dx * dx + dy * dy
+        if length2 > 0.0:
+            t = ((x - x0) * dx + (y - y0) * dy) / length2
+            t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+            best = min(best, math.hypot(x - (x0 + t * dx), y - (y0 + t * dy)))
+        if ((y0 > y) != (y1 > y)) and (
+                x < (x1 - x0) * (y - y0) / (y1 - y0) + x0):
+            inside = not inside
+    return -best if inside else best
+
+
+def _cbit_primitive_sdf(x: float, y: float, prim: dict) -> float:
+    """有符号距离：圆用解析式，圆角矩形用 rounded-box SDF，补片按折线。"""
+    if prim["type"] == "corner_fillet":
+        return _cbit_polygon_sdf(x, y, _cbit_fillet_ring(prim))
+    cx, cy = prim["center"]
+    if prim["type"] == "circle":
+        return math.hypot(x - cx, y - cy) - float(prim["r"])
+    hw = 0.5 * float(prim["size"][0])
+    hh = 0.5 * float(prim["size"][1])
+    rad = float(prim["corner_radius"])
+    qx = abs(x - cx) - (hw - rad)
+    qy = abs(y - cy) - (hh - rad)
+    outside = math.hypot(max(qx, 0.0), max(qy, 0.0))
+    inside = min(max(qx, qy), 0.0)
+    return outside + inside - rad
+
+
+def _cbit_recipe_params(inst: dict) -> dict:
+    """网表实例 → 配方参数；只覆盖网表实际携带的可变参数。"""
+    params = dict(CBIT_RECIPE_DEFAULTS)
+    for key in ("r_pad", "feed_width", "gap"):
+        value = inst.get(f"{key}_um")
+        if value is None:
+            raise CbitRecipeError(f"{inst.get('name')}: 缺 {key}_um")
+        params[key] = float(value)
+    if inst.get("bar_width_um") is not None:
+        params["bar_width"] = float(inst["bar_width_um"])
+    if inst.get("neck_fillet_um") is not None:
+        params["neck_fillet"] = float(inst["neck_fillet_um"])
+    return params
+
+
+def _cbit_recipe_check(inst: dict, prims: list[dict],
+                       features_by_owner: dict) -> dict:
+    """图元配方对网表 ``etch`` 局部环的验收（纯标准库）。
+
+    最大偏差取并集 SDF 在每个轮廓点上的绝对值；特征点差取
+    ``cbit_gap_CD`` 解析点与网表 ``features`` 的最近距离（世界坐标）。
+    """
+    name = str(inst.get("name"))
+    rows = [r for r in inst.get("local_contours") or [] if r.get("row") == "etch"]
+    rings = (rows[0].get("local_rings") if rows else None) or []
+    ring = (rings[0].get("exterior") if rings else None) or []
+    if len(ring) < 3:
+        return {"pass": False, "max_deviation_um": float("inf"),
+                "feature_delta_um": float("inf"),
+                "reasons": [f"{name}: 缺 etch 局部轮廓，无法验收"]}
+
+    worst = 0.0
+    for point in ring:
+        x, y = float(point[0]), float(point[1])
+        worst = max(worst, abs(min(_cbit_primitive_sdf(x, y, p) for p in prims)))
+
+    reasons = []
+    if not math.isfinite(worst) or worst > CBIT_RECIPE_MAX_DEVIATION_UM:
+        reasons.append(
+            f"{name}: 图元 vs 蚀刻轮廓最大偏差 {worst:.6g} µm > "
+            f"{CBIT_RECIPE_MAX_DEVIATION_UM} µm")
+
+    feature_delta = 0.0
+    got = features_by_owner.get(name) or []
+    if got:
+        params = _cbit_recipe_params(inst)
+        local = _cbit_feature_points(params["r_pad"], params["feed_width"],
+                                     params["gap"])
+        ang, ox, oy = _inst_frame(inst)
+        th = math.radians(ang)
+        ca, sa = math.cos(th), math.sin(th)
+        for x, y in local:
+            wx = ox + x * ca - y * sa
+            wy = oy + x * sa + y * ca
+            feature_delta = max(
+                feature_delta, min(math.hypot(wx - gx, wy - gy)
+                                   for gx, gy in got))
+        if not math.isfinite(feature_delta) \
+                or feature_delta > CBIT_RECIPE_MAX_FEATURE_DELTA_UM:
+            reasons.append(
+                f"{name}: cbit_gap_CD 特征点差 {feature_delta:.6g} µm > "
+                f"{CBIT_RECIPE_MAX_FEATURE_DELTA_UM} µm")
+
+    return {"pass": not reasons, "max_deviation_um": worst,
+            "feature_delta_um": feature_delta, "reasons": reasons}
+
+
+def cbit_etch_recipe_plan(netlist: dict, enabled: bool = False,
+                          raw_etch: bool = False) -> dict:
+    """检查能否用 Cbit 图元配方替换 C 组合并轮廓；不改任何状态。
+
+    只有 ``enabled``、``merged_etches`` 的 C 组可用、provenance 恰是这些
+    Cbit 的 ``etch_<name>``、面数与实例数一致、每颗 Cbit 逐点验收通过，
+    才返回 ``use=True``。任何一条不过都返回 ``use=False`` 和原因。
+    """
+    plan = {"use": False, "instances": [], "by_owner": {}, "group": None,
+            "chip": None, "reasons": [], "max_deviation_um": None,
+            "feature_delta_um": None}
+    if not enabled:
+        return plan
+    if raw_etch:
+        plan["reasons"].append("--raw-etch 指定原始轮廓，不启用图元配方")
+        return plan
+    cbits = [i for i in netlist.get("instances") or []
+             if str(i.get("kind")) == "cbit"]
+    if not cbits:
+        plan["reasons"].append("网表没有 cbit 实例")
+        return plan
+    groups = {str(i.get("etch_group") or "") for i in cbits}
+    if len(groups) != 1 or "" in groups:
+        plan["reasons"].append(f"cbit 的 etch_group 不唯一：{sorted(groups)}")
+        return plan
+    gname = groups.pop()
+    group = next((g for g in merged_etch_groups(netlist)
+                  if str(g.get("group")) == gname), None)
+    if group is None:
+        plan["reasons"].append(f"merged_etches 缺 {gname}")
+        return plan
+    if group.get("status") != "ok":
+        plan["reasons"].append(f"merged_etch {gname} status={group.get('status')}")
+        return plan
+    prov = {str(n) for n in group.get("provenance") or []}
+    expect = {f"etch_{c['name']}" for c in cbits}
+    if prov != expect:
+        plan["reasons"].append(
+            f"{gname} provenance 与 cbit 轮廓不一致：多 {sorted(prov - expect)} "
+            f"缺 {sorted(expect - prov)}")
+        return plan
+    surfaces = group.get("merged_surfaces") or []
+    if len(surfaces) != len(cbits):
+        plan["reasons"].append(
+            f"{gname} 面数 {len(surfaces)} != cbit 数 {len(cbits)}")
+        return plan
+    chips = {str(c.get("chip")) for c in cbits}
+    if len(chips) != 1:
+        plan["reasons"].append(f"cbit 分属多片芯片：{sorted(chips)}")
+        return plan
+    if group.get("chip") is not None and str(group.get("chip")) not in chips:
+        plan["reasons"].append(
+            f"{gname} chip={group.get('chip')} 与 cbit 芯片 {sorted(chips)} 不一致")
+        return plan
+    gz = float(group.get("z_um", 0.0))
+    bad_z = [str(c.get("name")) for c in cbits
+             if abs(float(c.get("z_um", 0.0)) - gz) > 1e-9]
+    if bad_z:
+        plan["reasons"].append(f"cbit z 与 {gname} 不一致：{bad_z}")
+        return plan
+
+    features_by_owner: dict[str, list[tuple[float, float]]] = {}
+    for f in netlist.get("features") or []:
+        if f.get("class") == "cbit_gap_CD":
+            xy = f.get("xy") or (0.0, 0.0)
+            features_by_owner.setdefault(str(f.get("owner")), []).append(
+                (float(xy[0]), float(xy[1])))
+
+    entries = []
+    for c in cbits:
+        try:
+            params = _cbit_recipe_params(c)
+            prims = _cbit_etch_primitives(**params)
+        except (ValueError, CbitRecipeError) as exc:
+            plan["reasons"].append(f"{c.get('name')}: {exc}")
+            return plan
+        check = _cbit_recipe_check(c, prims, features_by_owner)
+        if not check["pass"]:
+            plan["reasons"].extend(check["reasons"])
+            return plan
+        entries.append({"name": str(c["name"]), "inst": c, "params": params,
+                        "prims": prims, "check": check})
+
+    plan.update(
+        use=True, group=gname, chip=chips.pop(), instances=entries,
+        by_owner={e["name"]: e for e in entries},
+        max_deviation_um=max(e["check"]["max_deviation_um"] for e in entries),
+        feature_delta_um=max(e["check"]["feature_delta_um"] for e in entries))
+    return plan
+
+
+def _cbit_pad_check(inst: dict, prims: list[dict]) -> dict:
+    """金属 pad 图元对网表 ``pad`` 局部环的验收（纯标准库）。"""
+    name = str(inst.get("name"))
+    rows = [r for r in inst.get("local_contours") or [] if r.get("row") == "pad"]
+    rings = (rows[0].get("local_rings") if rows else None) or []
+    ring = (rings[0].get("exterior") if rings else None) or []
+    if len(ring) < 3:
+        return {"pass": False, "max_deviation_um": float("inf"),
+                "reasons": [f"{name}: 缺 pad 局部轮廓，无法验收"]}
+    worst = 0.0
+    for point in ring:
+        x, y = float(point[0]), float(point[1])
+        worst = max(worst, abs(min(_cbit_primitive_sdf(x, y, p) for p in prims)))
+    if not math.isfinite(worst) or worst > CBIT_RECIPE_MAX_DEVIATION_UM:
+        return {"pass": False, "max_deviation_um": worst,
+                "reasons": [
+                    f"{name}: 金属图元 vs pad 轮廓最大偏差 {worst:.6g} µm > "
+                    f"{CBIT_RECIPE_MAX_DEVIATION_UM} µm"]}
+    return {"pass": True, "max_deviation_um": worst, "reasons": []}
+
+
+def cbit_pad_recipe_plan(netlist: dict, enabled: bool = False) -> dict:
+    """检查能否用图元配方替换 Cbit 金属 pad；不改任何状态。
+
+    只检查 ``local_contours.pad`` 的稳态轮廓；没有 ``merged_etches`` 依赖。
+    """
+    plan = {"use": False, "instances": [], "by_owner": {}, "reasons": [],
+            "max_deviation_um": None}
+    if not enabled:
+        return plan
+    cbits = [i for i in netlist.get("instances") or []
+             if str(i.get("kind")) == "cbit"]
+    if not cbits:
+        plan["reasons"].append("网表没有 cbit 实例")
+        return plan
+    entries = []
+    for c in cbits:
+        try:
+            params = _cbit_recipe_params(c)
+            prims = _cbit_pad_primitives(
+                r_pad=params["r_pad"], bar_width=params["bar_width"],
+                bar_length=params["bar_length"],
+                feed_width=params["feed_width"],
+                neck_length=params["neck_length"],
+                fillet=params["fillet"], neck_fillet=params["neck_fillet"])
+        except (ValueError, CbitRecipeError) as exc:
+            plan["reasons"].append(f"{c.get('name')}: {exc}")
+            return plan
+        check = _cbit_pad_check(c, prims)
+        if not check["pass"]:
+            plan["reasons"].extend(check["reasons"])
+            return plan
+        entries.append({"name": str(c["name"]), "inst": c, "params": params,
+                        "prims": prims, "check": check})
+    plan.update(use=True, instances=entries,
+                by_owner={e["name"]: e for e in entries},
+                max_deviation_um=max(e["check"]["max_deviation_um"]
+                                     for e in entries))
+    return plan
+
+
+def _cbit_delete_created(modeler, names) -> None:
+    """逐个删除建了一半的图元；对象已被布尔消耗时忽略该名字。"""
+    for name in names:
+        if not name:
+            continue
+        try:
+            modeler.delete([name])
+        except Exception:                               # noqa: BLE001
+            pass
+
+
+def _cbit_etch_contour_segments(prims: list[dict]) -> list[dict]:
+    """etch 并集边界 → 一条闭合的直线/圆弧段。
+
+    不再建 3 个 sheet 再 unite（AEDT 会吃掉输入且不留结果）。边界直接由
+    圆（真弧）、bar 直边/1.5 端弧、脖子直边组成；bar/圆交点是**真弧端点**，
+    邻接弧段很长，post-unite fillet 的 1.26 µm 切点长度有余量。
+    """
+    disk, bar, neck = prims[0], prims[1], prims[2]
+    R = float(disk["r"])
+    length, width = (float(v) for v in bar["size"])
+    fr = float(bar["corner_radius"])
+    nc = neck["center"]
+    nw = float(neck["size"][0])
+    nh = float(neck["size"][1])
+    hx, hy = 0.5 * length, 0.5 * width
+    ex, ey = hx - fr, hy - fr
+    xi = math.sqrt(max(R * R - hy * hy, 0.0))
+    hw = 0.5 * nw
+    y_cd = -math.sqrt(max(R * R - hw * hw, 0.0))
+    y_edge = float(nc[1]) - 0.5 * nh
+    if not (0.0 < hy < R and 0.0 < hw < xi and y_edge < y_cd < -hy):
+        raise ValueError("Cbit etch 轮廓参数退化")
+
+    segs = [
+        _cbit_line((-(ex if fr > 0 else hx), hy), (-xi, hy)),
+        _cbit_arc_between((0.0, 0.0), R, (-xi, hy), (xi, hy)),
+        _cbit_line((xi, hy), (ex if fr > 0 else hx, hy)),
+    ]
+    if fr > 0:
+        segs += [
+            _cbit_arc_between((ex, ey), fr, (ex, hy), (hx, ey)),
+            _cbit_line((hx, ey), (hx, -ey)),
+            _cbit_arc_between((ex, -ey), fr, (hx, -ey), (ex, -hy)),
+        ]
+    else:
+        segs.append(_cbit_line((hx, hy), (hx, -hy)))
+    segs += [
+        _cbit_line((ex if fr > 0 else hx, -hy), (xi, -hy)),
+        _cbit_arc_between((0.0, 0.0), R, (xi, -hy), (hw, y_cd)),
+        _cbit_line((hw, y_cd), (hw, y_edge)),
+        _cbit_line((hw, y_edge), (-hw, y_edge)),
+        _cbit_line((-hw, y_edge), (-hw, y_cd)),
+        _cbit_arc_between((0.0, 0.0), R, (-hw, y_cd), (-xi, -hy)),
+        _cbit_line((-xi, -hy), (-(ex if fr > 0 else hx), -hy)),
+    ]
+    if fr > 0:
+        segs += [
+            _cbit_arc_between((-ex, -ey), fr, (-ex, -hy), (-hx, -ey)),
+            _cbit_line((-hx, -ey), (-hx, ey)),
+            _cbit_arc_between((-ex, ey), fr, (-hx, ey), (-ex, hy)),
+        ]
+    else:
+        segs.append(_cbit_line((-hx, -hy), (-hx, hy)))
+    return segs
+
+
+def _build_cbit_etch_recipe(hfss, inst: dict, prims: list[dict]) -> str:
+    """建 1 条闭合 etch 轮廓（圆真弧 + bar + 脖子），不 unite。"""
+    modeler = hfss.modeler
+    base = f"etch_{inst['name']}"
+    try:
+        segs = _cbit_etch_contour_segments(prims)
+    except ValueError as exc:
+        raise CbitRecipeError(f"{inst['name']}: {exc}") from exc
+    made = _create_arc_ring(modeler, base, segs, 0.0)
+    if made is None:
+        raise CbitRecipeError(f"{inst['name']}: 蚀刻轮廓建面失败")
+    return made
+
+
+def _build_cbit_pad_recipe(hfss, inst: dict, prims: list[dict]) -> str:
+    """在实例 CS 里建金属 pad 图元并 unite，返回金属对象名（``pad_<inst>``）。"""
+    modeler = hfss.modeler
+    base = f"pad_{inst['name']}"
+    created: list[str] = []
+    try:
+        disk = prims[0]
+        made = _create_circle_ring(
+            modeler, base, {"center": disk["center"], "radius": disk["r"]}, 0.0)
+        if made is None:
+            raise CbitRecipeError(f"{inst['name']}: 金属 CreateCircle 失败")
+        created.append(made)
+        for prim in prims[1:]:
+            name = f"{base}__{prim['name']}"
+            made = _create_arc_ring(
+                modeler, name, _cbit_primitive_segments(prim), 0.0)
+            if made is None:
+                raise CbitRecipeError(
+                    f"{inst['name']}: 金属图元 {prim['name']} 建面失败")
+            created.append(made)
+        try:
+            ok = modeler.unite(created)
+        except Exception as exc:                        # noqa: BLE001
+            raise CbitRecipeError(
+                f"{inst['name']}: 金属 unite 异常 {type(exc).__name__}: {exc}"
+            ) from exc
+        alive = set(_all_object_names(hfss))
+        leftovers = [n for n in created[1:] if n in alive]
+        if not ok or leftovers or created[0] not in alive:
+            raise CbitRecipeError(
+                f"{inst['name']}: 金属 unite 失败，残留 {leftovers[:3]}")
+        return created[0]
+    except CbitRecipeError:
+        _cbit_delete_created(modeler, created)
+        raise
+    except Exception as exc:                            # noqa: BLE001
+        _cbit_delete_created(modeler, created)
+        raise CbitRecipeError(
+            f"{inst['name']}: {type(exc).__name__}: {exc}") from exc
+
+
+def _cbit_disable(plan: dict, reason: str) -> dict:
+    """把已通过验收的配方计划改成回退，并保留原因。"""
+    plan = dict(plan)
+    plan["use"] = False
+    plan["reasons"] = list(plan.get("reasons") or []) + [reason]
+    return plan
+
+
 def negative_sheet_counts(netlist: dict, raw_etch: bool = False) -> dict:
     """离线统计负片张数：合并面 + 仍按 raw 建的 sheet。"""
     sheets = construct_sheets(netlist)
@@ -5291,13 +6212,17 @@ def _perf_print(timings: dict) -> None:
 def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                    with_ports: bool = True, with_bridges: bool = True,
                    with_substrate: bool = False, with_airbox: bool = False,
-                   fillet: bool = True, native_build: bool = False) -> dict:
+                   fillet: bool = True, native_build: bool = False,
+                   allow_lc: bool = False) -> dict:
     """干净网表 → AEDT。不连 AEDT 时（未给 hfss 且 cfg 不要求连接）只返回构造摘要。
 
     ``native_build=True`` 是显式 opt-in：网表必须带 ``native_sweep``；配方
     覆盖的 trace/cut sheets 与臂桥种子不再走预计算路径。local 配方在各自
     实例的位置就地建（不排到全部静态单元/replica 之后），global 桥配方在
     bridges 步建。默认路径不变。
+
+    ``allow_lc=True`` 只放行实验 ``cl_i`` 块（``--native-experimental-lc``）；
+    局部配方仍建在锚点实例 CS 里，x 表达式已吸收实例平移。
 
     返回 dict：failures, unite_ok, fillet_ok, bridges_ok, 以及各类计数。
     """
@@ -5310,12 +6235,13 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
     if native_build:
         if not netlist.get("native_sweep"):
             raise NativeError("--native-build 需要网表带 native_sweep")
-        native_errs = check_native(netlist)
+        native_errs = check_native(netlist, allow_lc=allow_lc)
         if native_errs:
             raise NativeError("native_sweep check failed: "
                               + "; ".join(native_errs[:8]))
     cfg = dict(CONFIG, **(cfg or {}))
     cfg["native_build"] = bool(native_build)
+    cfg["allow_lc"] = bool(allow_lc)
     cfg["with_bridges"] = bool(with_bridges)
     # 颜色开关是模块级状态：每次渲染入口按本次 cfg 重置，--no-color 才真正生效。
     global _COLOR_ON
@@ -5334,6 +6260,48 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         netlist, raw_etch=bool(cfg.get("raw_etch")))
     if use_merged:
         sheets = [s for s in sheets if s["name"] not in drop_names]
+    cbit_plan = cbit_etch_recipe_plan(
+        netlist, enabled=bool(cfg.get("cbit_etch_primitives")),
+        raw_etch=bool(cfg.get("raw_etch")))
+    cbit_stash = []
+    if cbit_plan["use"]:
+        if not use_merged:
+            cbit_plan = _cbit_disable(cbit_plan, "merged_etches 未启用")
+        else:
+            stash = [s for s in merged_sheets
+                     if str(s.get("etch_group")) == cbit_plan["group"]]
+            if len(stash) != len(cbit_plan["instances"]):
+                cbit_plan = _cbit_disable(
+                    cbit_plan,
+                    f"待替换合并面 {len(stash)} 与 cbit 实例数 "
+                    f"{len(cbit_plan['instances'])} 不一致")
+            else:
+                cbit_stash = stash
+                merged_sheets = [
+                    s for s in merged_sheets
+                    if str(s.get("etch_group")) != cbit_plan["group"]]
+    if cfg.get("cbit_etch_primitives") and not cbit_plan["use"]:
+        print("[cbit] 图元配方不启用，保持当前轮廓："
+              + "；".join(cbit_plan.get("reasons") or ["未通过验收"]),
+              flush=True)
+    pad_plan = cbit_pad_recipe_plan(
+        netlist, enabled=bool(cfg.get("cbit_pad_primitives")))
+    pad_stash = []
+    if pad_plan["use"]:
+        pad_names = {f"pad_{it['name']}" for it in pad_plan["instances"]}
+        stash = [s for s in sheets if s["name"] in pad_names]
+        if len(stash) != len(pad_plan["instances"]):
+            pad_plan = _cbit_disable(
+                pad_plan,
+                f"待替换 pad 轮廓 {len(stash)} 与 cbit 实例数 "
+                f"{len(pad_plan['instances'])} 不一致")
+        else:
+            pad_stash = stash
+            sheets = [s for s in sheets if s["name"] not in pad_names]
+    if cfg.get("cbit_pad_primitives") and not pad_plan["use"]:
+        print("[cbit] 金属图元配方不启用，保持 pad 轮廓："
+              + "；".join(pad_plan.get("reasons") or ["未通过验收"]),
+              flush=True)
     replicas = replica_plan(netlist)
     targets = feature_fillet_targets(netlist)
     ports = netlist_ports(netlist)
@@ -5374,6 +6342,22 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         "n_bridges_expected": len(bridges),
         "n_bridge_seeds": len({b["segment"] for b in bridges}),
     }
+    if cfg.get("cbit_etch_primitives"):
+        summary.update(
+            cbit_etch_recipe=bool(cbit_plan["use"]),
+            n_cbit_recipe_instances=(len(cbit_plan["instances"])
+                                     if cbit_plan["use"] else 0),
+            n_cbit_recipe_primitives=(
+                len(cbit_plan["instances"])
+                if cbit_plan["use"] else 0))
+    if cfg.get("cbit_pad_primitives"):
+        summary.update(
+            cbit_pad_recipe=bool(pad_plan["use"]),
+            n_cbit_pad_recipe_instances=(len(pad_plan["instances"])
+                                         if pad_plan["use"] else 0),
+            n_cbit_pad_recipe_primitives=(
+                sum(len(it["prims"]) for it in pad_plan["instances"])
+                if pad_plan["use"] else 0))
     if native_build:
         summary.update(
             native_build=True,
@@ -5395,6 +6379,13 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
             tail += (f"；Flip 图元面 {summary['n_flip_faces']} / 图元 "
                      f"{summary['n_flip_primitives']} / 后倒角点 "
                      f"{summary['n_flip_fillet_points']}")
+        if cbit_plan["use"]:
+            tail += (f"；Cbit 图元 {len(cbit_plan['instances'])} 颗 / "
+                     f"{len(cbit_plan['instances'])} 个轮廓"
+                     f"（组 {cbit_plan['group']}）")
+        if cfg.get("cbit_pad_primitives") and pad_plan["use"]:
+            tail += (f"；Cbit 金属 {len(pad_plan['instances'])} 颗 / "
+                     f"{sum(len(it['prims']) for it in pad_plan['instances'])} 个图元")
         print(f"[render] 离线：{summary['n_sheets']} 张构造片，unite {len(steps)} 步，"
               f"倒角目标 {summary['fillet_targets']}，端口 {len(ports)}，"
               f"桥 {len(bridges)} 座（{summary['n_bridge_seeds']} 颗种子）"
@@ -5423,7 +6414,8 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         if native_build:
             # 变量必须在任何几何之前写进 AEDT；G2 已验证变量更新后
             # unite/fillet/PEC 仍有效。
-            native_vars = _native_apply_variables(hfss, netlist)
+            native_vars = _native_apply_variables(hfss, netlist,
+                                                  allow_lc=allow_lc)
             print(f"[native] 变量 " + "  ".join(
                 f"{k}={v:g}um" for k, v in sorted(native_vars.items())), flush=True)
         # ---- 1) 地平面（Global） ----
@@ -5433,6 +6425,49 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
             gname = _draw_ground(hfss, chip, info)
             name_of[f"ground_{chip}"] = gname
         _perf_record(timings, "ground", time.perf_counter() - t, chips=len(chips))
+        # ---- 1b) Cbit 金属 pad 图元（opt-in，建在各自实例 CS） ----
+        pad_created: list[tuple[str, str]] = []
+        pad_fail_reason = None
+        if pad_plan["use"]:
+            t = time.perf_counter()
+            insts_all = {i["name"]: i for i in netlist["instances"]}
+            for entry in pad_plan["instances"]:
+                inst = insts_all[entry["name"]]
+                z = float(inst.get("z_um", (chips.get(inst.get("chip"))
+                                            or {}).get("z_um", 0.0)))
+                _set_wcs(hfss, _instance_cs(hfss, inst, z))
+                try:
+                    made = _build_cbit_pad_recipe(hfss, inst, entry["prims"])
+                except CbitRecipeError as exc:
+                    pad_fail_reason = str(exc)
+                    break
+                pad_created.append((made, f"{entry['name']}.pad"))
+            _set_wcs(hfss, "Global")
+            _perf_record(timings, "cbit_pad", time.perf_counter() - t,
+                         objects=len(pad_created))
+            if pad_fail_reason is not None:
+                _cbit_delete_created(hfss.modeler,
+                                     [m for m, _ in pad_created])
+                sheets.extend(pad_stash)
+                print("[cbit] 金属图元建面失败，回退 pad 轮廓："
+                      f"{pad_fail_reason}", flush=True)
+            else:
+                for made, member in pad_created:
+                    inst = insts_all[member.split(".")[0]]
+                    metals.setdefault(inst.get("chip"), []).append(made)
+                    name_of[member] = made
+                print(f"[cbit] {len(pad_created)} 颗金属 pad：圆 + 2 矩形 + "
+                      f"6 凹角补片 unite 成 pad_<inst>；验收偏差 "
+                      f"{pad_plan['max_deviation_um']:.6g}µm", flush=True)
+        if cfg.get("cbit_pad_primitives"):
+            ok_pad = bool(pad_plan["use"]) and pad_fail_reason is None
+            summary.update(
+                cbit_pad_recipe=ok_pad,
+                n_cbit_pad_recipe_instances=(len(pad_plan["instances"])
+                                             if ok_pad else 0),
+                n_cbit_pad_recipe_primitives=(
+                    sum(len(it["prims"]) for it in pad_plan["instances"])
+                    if ok_pad else 0))
         # ---- 2) 实例相对 CS + 构造（native local 配方随实例就地建） ----
         t = time.perf_counter()
         by_inst = {}
@@ -5446,17 +6481,22 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         native_bridge_plates = 0
         t_native_local = 0.0
         flip_fillet_done = flip_fillet_fail = 0
+        cbit_by_owner = cbit_plan["by_owner"] if cbit_plan["use"] else {}
+        cbit_created: list[str] = []
+        cbit_fail_reason = None
         for iname, inst in insts.items():
             if iname in replica_skip:
                 continue                       # 模板建完统一复制，见下面
             group = by_inst.get(iname) or []
             native_recs_here = native_by_owner.get(iname) or []
-            if not group and not native_recs_here:
+            cbit_rec_here = cbit_by_owner.get(iname)
+            if not group and not native_recs_here and not cbit_rec_here:
                 continue
             z = float(inst.get("z_um", (chips.get(inst.get("chip")) or {}).get("z_um", 0.0)))
             # native owner 在非 fresh 会话里可能已有 CS；先查名字再复用，
             # 不拿 SetWCS 试探（缺失名字的 SetWCS 会污染会话）。
-            cs = (_native_instance_cs(hfss, inst, z) if native_recs_here
+            cs = (_native_instance_cs(hfss, inst, z)
+                  if (native_recs_here or cbit_rec_here)
                   else _instance_cs(hfss, inst, z))
             _set_wcs(hfss, cs)
             face_fillets = [] if fillet else None
@@ -5468,6 +6508,12 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                 native_objects.extend(_native_build_owner_recipes(
                     hfss, native_recs_here, inst, metals, etches, name_of))
                 t_native_local += time.perf_counter() - tn
+            if cbit_rec_here and cbit_fail_reason is None:
+                try:
+                    cbit_created.append(_build_cbit_etch_recipe(
+                        hfss, inst, cbit_rec_here["prims"]))
+                except CbitRecipeError as exc:
+                    cbit_fail_reason = str(exc)
             if iname in replica_by_template:
                 template_drawn[iname] = drawn
             _set_wcs(hfss, "Global")
@@ -5542,6 +6588,35 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         summary["n_replica_copies"] = replicated
         summary["n_flip_fillet_corners"] = flip_fillet_done
         summary["n_flip_fillet_failed"] = flip_fillet_fail
+        # Cbit 图元：全部建成才登记成 subtract 工具；任一颗失败就删掉已建的，
+        # 把 C 组合并面放回计划，几何与默认路径完全一致。
+        if cbit_plan["use"]:
+            if cbit_fail_reason is None \
+                    and len(cbit_created) != len(cbit_plan["instances"]):
+                cbit_fail_reason = (
+                    f"建出 {len(cbit_created)} 颗 != 应建 "
+                    f"{len(cbit_plan['instances'])} 颗")
+            if cbit_fail_reason is not None:
+                _cbit_delete_created(hfss.modeler, cbit_created)
+                merged_sheets.extend(cbit_stash)
+                print(f"[cbit] 建面失败，回退当前 180 点合并轮廓："
+                      f"{cbit_fail_reason}", flush=True)
+                summary.update(cbit_etch_recipe=False,
+                               n_cbit_recipe_instances=0,
+                               n_cbit_recipe_primitives=0)
+                summary["n_merged_etch"] += len(cbit_stash)
+                summary["n_sheets"] += len(cbit_stash)
+                summary["n_etch"] += len(cbit_stash)
+            else:
+                for obj in cbit_created:
+                    etches.setdefault(cbit_plan["chip"], []).append(
+                        (obj, cbit_plan["group"]))
+                print(f"[cbit] {len(cbit_created)} 颗 Cbit：1 条闭合 etch 轮廓 "
+                      f"（圆真弧 + bar + 脖子）建 1 张面，etch_group="
+                      f"{cbit_plan['group']}；验收偏差 "
+                      f"{cbit_plan['max_deviation_um']:.6g}µm，"
+                      f"特征点 {cbit_plan['feature_delta_um']:.3g}µm",
+                      flush=True)
         # 合并负片是全局坐标面，按组自带的 z 在 Global 建一张 sheet。
         if merged_sheets:
             _set_wcs(hfss, "Global")
@@ -5935,6 +7010,9 @@ def main(argv=None) -> int:
                     help="离线校验 native_sweep 图元配方（表达式/锚点/包络/桥座）；旧网表直接通过")
     ap.add_argument("--native-build", dest="native_build", action="store_true",
                     help="opt-in：按 native_sweep 图元配方实时建动特征（需网表带 native_sweep）")
+    ap.add_argument("--native-experimental-lc", dest="native_experimental_lc",
+                    action="store_true",
+                    help="显式允许实验 cl_i + res_length_i 块；默认仍拒绝 L_c/耦合轴")
     ap.add_argument("--require-plan", dest="require_plan", action="store_true",
                     help="要求网表带 bridges.plan，否则报错退出")
     ap.add_argument("--check-api", action="store_true",
@@ -6010,6 +7088,15 @@ def main(argv=None) -> int:
                     help="相减后保留负片 sheet（默认删除）")
     ap.add_argument("--raw-etch", action="store_true",
                     help="忽略 merged_etches，按原始负片路径构造（A/B 对照/兜底）")
+    ap.add_argument("--cbit-etch-primitives", dest="cbit_etch_primitives",
+                    action="store_true",
+                    help="opt-in：Cbit 蚀刻改用 1 条闭合轮廓（圆真弧 + bar + "
+                         "脖子）建 1 张面，取代 180 点合并轮廓；建面失败整组回退")
+    ap.add_argument("--cbit-pad-primitives", dest="cbit_pad_primitives",
+                    action="store_true",
+                    help="opt-in：Cbit 金属 pad 改用图元（圆 + 2 矩形 + 6 凹角"
+                         "补片）unite 成 pad_<inst>，进 metals；验收或建面失败"
+                         "整组回退 pad 轮廓")
     ap.add_argument("--bridges", action="store_true", help="建空气桥")
     ap.add_argument("--color", dest="color", action="store_true", default=True,
                     help="启用对象上色（默认开启）")
@@ -6065,7 +7152,8 @@ def _main_netlist(args) -> int:
             print("  -", e)
         return 1
     print(f"[check] netlist ok: {len(data['instances'])} instances")
-    native_errs = check_native(data)
+    allow_lc = bool(getattr(args, "native_experimental_lc", False))
+    native_errs = check_native(data, allow_lc=allow_lc)
     if native_errs:
         print(f"[native] {len(native_errs)} problem(s):")
         for e in native_errs[:40]:
@@ -6076,7 +7164,7 @@ def _main_netlist(args) -> int:
         return 2
     if getattr(args, "check_native", False):
         if data.get("native_sweep"):
-            prep = _apply_native_variables(data)
+            prep = _apply_native_variables(data, allow_lc=allow_lc)
             print(f"[native] ok: 变量 {sorted(prep['variables'])}  "
                   f"图元 {sum(len(r.get('primitives') or []) for r in data['native_sweep'].get('recipes') or [])}  "
                   f"参数 {prep['param_count']}  随变量 {prep['expr_count']}  "
@@ -6109,11 +7197,16 @@ def _main_netlist(args) -> int:
                                       "fillet_batch": args.fillet_batch,
                                       "fillet_fast_table": args.fillet_fast_table,
                                       "unite_batch": args.unite_batch,
-                                      "verify_booleans": args.verify_booleans},
+                                      "verify_booleans": args.verify_booleans,
+                                      "cbit_etch_primitives":
+                                          bool(args.cbit_etch_primitives),
+                                      "cbit_pad_primitives":
+                                          bool(args.cbit_pad_primitives)},
                            with_ports=bool(args.ports), with_bridges=bool(args.bridges),
                            with_substrate=args.substrate, with_airbox=args.airbox,
                            fillet=not args.no_fillet,
-                           native_build=bool(getattr(args, "native_build", False)))
+                           native_build=bool(getattr(args, "native_build", False)),
+                           allow_lc=allow_lc)
         except NativeError as exc:
             print(f"[native] FAILED: {exc}")
             return 1
@@ -6134,7 +7227,9 @@ def _main_netlist(args) -> int:
                eigen_delta=args.eigen_delta, fillet_batch=args.fillet_batch,
                fillet_fast_table=args.fillet_fast_table,
                unite_batch=args.unite_batch,
-               verify_booleans=args.verify_booleans)
+               verify_booleans=args.verify_booleans,
+               cbit_etch_primitives=bool(args.cbit_etch_primitives),
+               cbit_pad_primitives=bool(args.cbit_pad_primitives))
     if args.solve:
         cfg["solution_type"] = "Eigenmode"
     _own_desktop_cfg(cfg)
@@ -6161,7 +7256,8 @@ def _main_netlist(args) -> int:
                                  with_bridges=bool(args.bridges),
                                  with_substrate=args.substrate, with_airbox=args.airbox,
                                  fillet=not args.no_fillet,
-                                 native_build=bool(getattr(args, "native_build", False)))
+                                 native_build=bool(getattr(args, "native_build", False)),
+                                 allow_lc=allow_lc)
         except NativeError as exc:
             print(f"[native] FAILED: {exc}", flush=True)
             return 1

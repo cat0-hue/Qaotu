@@ -3,10 +3,10 @@
 
 覆盖：
 
-* 锚点：从实例参数重算的 82 个特征点与网表写死的 ``features`` 逐项一致
+* 锚点：从实例参数重算的 122 个特征点与网表写死的 ``features`` 逐项一致
   （含 class/owner/chip/顺序，偏差 ≤1e-6 µm）；
-* 类计数：``5N + 8n`` = 82，七类一个不少；
-* ``arm_i`` / ``res_length_i``：包络内重算不崩溃，且 7 类全部不动
+* 类计数：``9N + 8n`` = 122，八类一个不少；
+* ``arm_i`` / ``res_length_i``：包络内重算不崩溃，且 8 类全部不动
   （实测表见 :func:`test_axis_movement_table_all_zero`）；
 * 重算由几何驱动：移动实例帧后特征点跟着移动，证明没有回读写死 xy；
 * 手改网表 ``features`` 能被 :func:`feature_recompute.feature_drift_errors`
@@ -34,6 +34,7 @@ U10 = OUT / "u10_netlist.json"
 CLASS_COUNTS = {
     "res_shorted_end_ground": 20,
     "cbit_gap_CD": 20,
+    "cbit_bar_circle_concave": 40,
     "tip_23deg": 10,
     "stub_tip_ground": 8,
     "stub_tip_metal": 8,
@@ -62,7 +63,7 @@ def test_anchor_matches_baked_features():
     netlist = _u10()
     got = FR.recompute_features(netlist)
     want = netlist["features"]
-    assert len(got) == len(want) == 82
+    assert len(got) == len(want) == 122
     for i, (g, w) in enumerate(zip(got, want)):
         assert (g["class"], g["owner"], g["chip"]) == \
             (w["class"], w["owner"], w["chip"]), i
@@ -75,7 +76,7 @@ def test_anchor_matches_baked_features():
 def test_class_counts_formula():
     got = FR.recompute_features(_u10())
     assert _counts(got) == CLASS_COUNTS
-    assert len(got) == 5 * 10 + 8 * 4
+    assert len(got) == 9 * 10 + 8 * 4
 
 
 def test_recompute_is_geometry_driven():
@@ -88,7 +89,8 @@ def test_recompute_is_geometry_driven():
             FR.compare_features(base, FR.recompute_features(moved))}
     assert rows["res_shorted_end_ground"]["max_dx_um"] == 100.0
     assert rows["tip_23deg"]["max_dx_um"] == 100.0
-    for cls in ("cbit_gap_CD", "stub_tip_ground", "stub_tip_metal",
+    for cls in ("cbit_gap_CD", "cbit_bar_circle_concave",
+                "stub_tip_ground", "stub_tip_metal",
                 "stub_base_gap_CD", "pf_metal_AB"):
         assert rows[cls]["max_dx_um"] == 0.0
         assert rows[cls]["max_dy_um"] == 0.0
@@ -129,7 +131,7 @@ def test_non_anchor_samples_do_not_crash():
                 (f"res_length_{unit}", 4.0 * arm + 500.0, 4.0 * arm)):
             got = FR.recompute_features(
                 netlist, axis, value, anchor_axis_um=anchor)
-            assert len(got) == 82, (axis, value)
+            assert len(got) == 122, (axis, value)
             assert _counts(got) == base_counts, (axis, value)
 
 

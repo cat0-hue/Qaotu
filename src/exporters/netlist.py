@@ -1736,6 +1736,7 @@ def export_netlist(design=None, *, bridges: bool = True,
                    plan_edge_um=None, contract_v2: bool = False,
                    native_axes=None, native_samples=None,
                    native_edge_um=None, flip_primitives: bool = False,
+                   allow_lc: bool = False, multi_samples=None,
                    **kwargs) -> dict:
     """从已摆好的设计序列化干净网表。不执行建模操作。
 
@@ -1754,6 +1755,11 @@ def export_netlist(design=None, *, bridges: bool = True,
     ``C1_2`` / ``C1_3`` / ``C1_4`` 不再写 4 行 ``local_contours``，改为
     实例级 ``metal_primitives``（circle / arc / polyline + 后倒角点）。
     默认关闭；关闭时网表逐字节不变。
+
+    ``multi_samples`` 是同一单元多变量联合拟合的样本，形如
+    ``{unit: {"params": [...], "samples": [({param: value}, netlist), ...]}}``；
+    ``allow_lc=True`` 只用于显式实验：允许 ``cl_i`` 轴并写
+    ``native_sweep.experimental='lc'``；默认路径仍拒绝该轴。
     """
     if design is None:
         design = _default_design()
@@ -1915,9 +1921,24 @@ def export_netlist(design=None, *, bridges: bool = True,
     if native_axes:
         from ..toolbox_metal import native_sweep as NS
         built = NS.build_block(data, native_samples or {}, native_axes,
-                               bridge_edge_um=native_edge_um)
+                               bridge_edge_um=native_edge_um,
+                               allow_lc=allow_lc,
+                               multi_samples=multi_samples)
         NS.attach(data, built)
-    errs = check_netlist_contract(data)
+        lc_axes = [a for a in native_axes
+                   if str(a.get("kind")) == "cl" or
+                   NS.LC_AXIS_RE.match(str(a.get("param") or ""))]
+        if lc_axes:
+            from . import feature_recompute as FR
+            params = [str(a.get("param")) for a in lc_axes]
+            data["native_sweep"]["lc_fillet"] = FR.lc_fillet_summaries(
+                data, params)
+            data["native_sweep"]["fingerprint"] = NS.fingerprint(
+                data["native_sweep"])
+            ferrs = FR.check_native_features(data, allow_lc=True)
+            if ferrs:
+                raise ValueError("实验 L_c 特征重算失败: " + "; ".join(ferrs[:8]))
+    errs = check_netlist_contract(data, allow_lc=allow_lc)
     if errs:
         raise ValueError("网表合同失败: " + "; ".join(errs))
     return data
@@ -2206,11 +2227,13 @@ def _finite2_um(v) -> bool:
             and all(_numlike(x) for x in v))
 
 
-def check_netlist_contract(data: dict) -> list[str]:
+def check_netlist_contract(data: dict, allow_lc: bool = False) -> list[str]:
     """按机器清单跑导出合同；空列表 = 通过。
 
     规则 ID、失败摘要见 ``contract_rules.EXPORT_RULES``。检查实现集中在
     本模块，顺序与清单一致；新增规则必须两边同时登记，测试会对照。
+
+    ``allow_lc`` 只作用于 ``native_sweep`` 的实验 ``cl_0`` 轴；默认仍拒绝。
     """
     if not isinstance(data, dict):
         # E01 之后的所有规则都假设 dict；提前返回避免属性错误掩盖真因。
@@ -2222,9 +2245,10 @@ def check_netlist_contract(data: dict) -> list[str]:
     if "native_sweep" in data:
         from ..toolbox_metal import native_sweep as NS
         from . import feature_recompute as FR
-        bad.extend(NS.validate(data.get("native_sweep"), data))
+        bad.extend(NS.validate(data.get("native_sweep"), data,
+                               allow_lc=allow_lc))
         # 锚点 features 必须能从实例参数重算；非锚点样本重算不得崩溃。
-        bad.extend(FR.check_native_features(data))
+        bad.extend(FR.check_native_features(data, allow_lc=allow_lc))
     # Flip 金属图元面同样是 opt-in：只在任一实例带该键时校验。
     bad.extend(_metal_primitives_contract(data))
     return bad

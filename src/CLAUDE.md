@@ -76,13 +76,24 @@ python check_model.py
 - After changing `spec.py` or `qlibrary`, re-export the netlist and update its hash in `VARIABLES.md`.
 - `out/*netlist*.json` are generated deliverables; never hand-edit them. Static files in `out/`: `build_hfss.py`, `check_model.py`, `panel.py`, `建模助手.bat`.
 - `TURN_FILLET=25 µm` is the waveguide bend radius, not the 1.5 µm fillet.
-- Fillet policy: fillet is declared as feature classes in the netlist `splice.fillet`; the renderer applies it after unite. PF A/B and Cbit A/B stay geometry-side.
+- Fillet policy: fillet is declared as feature classes in the netlist `splice.fillet`; the renderer applies it after unite. PF A/B, Cbit A/B and the 4 Cbit bar/圆凹角 stay geometry-side only where marked `already_radiused`; the bar/圆凹角是 `cbit_bar_circle_concave`，unite 后由 HFSS 倒。
 - 桥离线检查：`out/build_hfss.py` 的 `check_plan` / `check_native` 必须按整座桥
   footprint 复查（x/y、板宽 `b`、桥墩 `c/d`），不能只看 x。区间网表还要从
   `bridges.seeds` 重算座数与指纹、交叉核对 `splice.seed_cs`；`--plan-from`
   的锚点与当前设计拓扑不一致（4 支节/2 支节、单元数不同）会被
   `design_fingerprint` 拒绝。默认导出仍是 `version: 1`、三份哈希、571 座。
-- Cbit 蚀刻图元配方原型在 `toolbox_metal/cbit_pad_recipe.py`：圆 + 两个圆角矩形，**opt-in**，未接入导出/渲染；离线验收见 `tests/test_cbit_pad_recipe.py`（最大偏差 ≤0.05 µm、`cbit_gap_CD` 特征点差 ≤0.01 µm，不过回退现有 528 点轮廓）。
+- Cbit 蚀刻图元配方在 `toolbox_metal/cbit_pad_recipe.py`（原型）与
+  `out/build_hfss.py`（自包含副本）：`build --cbit-etch-primitives` 才启用，
+  默认仍是 180 点合并轮廓。每颗 Cbit 把圆（真弧）+ bar + 脖子合成
+  **1 条闭合轮廓**、建 1 张 subtract 面（不再 3 sheet + unite，AEDT unite
+  会把输入吃掉）；注册同一 `etch_group`。bar 与圆 4 个凹角保持尖角，由特征类
+  `cbit_bar_circle_concave` 在 unite 后倒 1.5 µm（u10 共 40 个，features 122）。
+  验收线最大偏差 ≤0.05 µm、`cbit_gap_CD` 特征点差 ≤0.01 µm；参数漂移或
+  建面失败整组回退并打印 `[cbit]` 原因。测试见 `tests/test_cbit_pad_recipe.py`。
+- Cbit 金属 pad 图元（`--cbit-pad-primitives`，默认关）：圆 `r_pad` + 横臂
+  `250×12` 圆角 1.5 + 脖子 `10×20`（顶部压进圆盘）+ 4 个 bar/圆凹角 + 2 个
+  A/B 凹角补片，unite 成 `pad_<inst>` 进 metals，`cbit_pad_ground` 成员名不变；
+  验收不过或建面失败整组回退 458 点 pad 轮廓。
 - Flip Q 层金属图元面在 `toolbox_metal/flip_sector_recipe.py`，由 `export --flip-primitives` 开启：`Q_pad` = 圆盘 + 两片 pie 扇形 + 45° 引线 polyline，`C1_x` = annulus 扇环；网表写实例级 `metal_primitives`，渲染端逐面 unite 后按 `fillet_points` 做 1.5 µm HFSS 后倒角。默认关闭，三份交付网表不变；验收见 `tests/test_flip_sector_recipe.py`。
 - **`L_c` policy:** `build_block` (`toolbox_metal/native_sweep.py`), `validate` (same file) and `build_hfss.check_native` share one gate: default reject (`spec.NATIVE_L_C_ALLOWED=False`); a conditional axis needs `l_c.allowed=true` + non-empty `l_c.validated_by`. `build_block` writes `native_sweep.policy.l_c_allowed`; the renderer copy is self-contained and reads only that field. Keep the two gate functions byte-identical; `tests/test_native_sweep.py::test_l_c_policy_three_way_parity` guards all three. Gate-passing still does not mean the `L_c` axis is supported—axis-name/geometry checks remain separate.
 - `build_hfss.py` fillet order is fixed: construct → hygiene → subtract → unite → fillet → PEC → ports → bridges.
@@ -123,6 +134,9 @@ python check_model.py
 | native 的圆弧在 AEDT 里画成尖折线（菱形/六边形） | `_native_arc_points` 的环形扇区首段不能是 Arc。从 a1 径向线的半径中点 M 起笔：`[M, I(a1), I(am), I(a0), O(a0), O(am), O(a1)]` + `["Line","Arc","Line","Arc"]`，收口由 `close_surface` 补 O(a1)→M；两段 Arc 必须保留，不能靠收口把弧变成弦。点数 = 1 + Line×1 + Arc×2 = 7 |
 | Q 合并负片仍是 polyline/弧，没走 `CreateCircle` | 只有 `merged_etch_plan` 标记了 `circle` 的面才走圆。条件是单一外环、无孔、`circle_ring_fit` 通过（Kasa 拟合后顶点径向偏差 ≤ `CIRCLE_FIT_TOL_UM`=0.05 µm、每条弦矢高 ≤0.05 µm、面积与 πr² 差 ≤2πr·0.05 µm²），且弧段的圆心/半径/端点/中点也落在同一圆上。任一条不满足就按设计回退，不要放宽阈值来“凑”圆 |
 | `[circle] ... CreateCircle 失败/返回非名字，回退弧/折线` | 先看 Message Manager：`invalid parameters to CreateCircle` 或 `PK_CURVE_make_wire_body_2` 说明中心/半径传了裸 float。`XCenter/YCenter/ZCenter/Radius` 必须是带 `um` 的字符串。对象名、z、subtract 不变，几何退到导出端弧段再退到折线；不要改用 pyaedt `create_circle` 绕过 |
+| `[cbit] 图元配方不启用，保持当前轮廓：...` | `--cbit-etch-primitives` 开启但验收不过：看最大偏差/特征点差/合并组 provenance。网表 Cbit 参数与默认配方不一致时逐点 SDF 会超 0.05 µm，属预期回退，不是几何错误 |
+| `[cbit] 建面失败，回退当前 180 点合并轮廓` | 折线圆、矩形/补片 polyline 或 unite 失败；本次已建对象已删、C 组合并面已放回，构建可继续。先看 Message Manager 的原始报错，不要放宽验收线 |
+| `[cbit] 金属图元建面失败，回退 pad 轮廓：...` | `--cbit-pad-primitives` 的圆/矩形/补片建面或 unite 失败；已建 pad 图元已删，10 张 458 点 pad 轮廓已放回。不要改回组件预倒凹角 |
 | AEDT 报 `Arc points are collinear` 或 `CreatePolyline` 失败 | 弧点表达式里有纯数字乘积（如 `0.707 * 20`）没有 `um`，AEDT 按无量纲处理，三点被当成共线。半径是数值时先把乘积折成一个常数项，`to_aedt` 才会补 `um`；变量半径才保留乘积 |
 | native u0_res 最后才建，排在静态单元和 replica 之后 | local 配方必须随 `instances` 顺序就地建（实例 CS 里先画静态 sheets、再画该 owner 的 native 配方）；只有 global 桥配方留到 bridges 步。`render_netlist` 的实例循环不能只遍历 `by_inst`，native-only 实例也要在位置上出现 |
 | Eigenmode port has no excitation | expected: `--ports` assigns 50 Ω lumped RLC |

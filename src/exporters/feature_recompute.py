@@ -1,20 +1,23 @@
 # -*- coding: utf-8 -*-
 """特征点重算（离线层）：从实例参数/几何算 ``features``，不读网表里写死的 xy。
 
-网表顶层 ``features`` 是导出时算好的绝对世界坐标（82 点 / 7 类）；渲染端
-``build_hfss.feature_fillet_targets`` 只按芯片分组，不重算。变量轴一动，
-短接端、23° 等点不会跟着走，重倒角就失去正确目标。本模块提供纯函数：
+网表顶层 ``features`` 是导出时算好的绝对世界坐标；渲染端
+``build_hfss.feature_fillet_targets`` 只按芯片分组。变量轴一动，短接端、
+23° 等点不会跟着走，重倒角就失去正确目标。本模块提供纯函数：
 
-* :func:`recompute_features` —— 给定网表与 ``arm_i`` / ``res_length_i``
-  轴取值，按实例参数与几何重算全部特征点；
+* :func:`recompute_features` —— 给定 ``arm_i`` / ``res_length_i`` 或实验
+  ``cl_i`` 轴取值，按实例参数与几何重算全部特征点；
 * :func:`feature_drift_errors` —— 把重算结果与网表写死的 ``features``
-  逐项比较，手改网表或几何/特征不同步时能报出来；
+  逐项比较；
 * :func:`check_native_features` —— ``native_sweep`` 声明后：锚点必须与
   写死值一致（≤1e-6 µm），非锚点样本重算不得崩溃、类计数不得变化；
-* :func:`movement_table` —— 轴包络内每类特征的最大位移，供实测表使用。
+* :func:`movement_table` —— 轴包络内每类特征的最大位移；
+* :func:`lc_fillet_summary` —— 实验 ``cl_i`` 轴下 ``res_shorted_end_ground``
+  的仿射目标表达式（供报告与内网实验参考）。
 
-边界：只做离线检查，不接 AEDT、不改默认导出/渲染路径。``L_c`` 轴仍禁止；
-本层遇到耦合轴名直接报错，不悄悄算出“看起来能用”的点。
+边界：只做离线检查，不接 AEDT、不改默认导出/渲染路径。``L_c``（名字为
+``L_c`` 的官方变量）仍禁止；实验轴固定叫 ``cl_i``，且只有
+``allow_lc=True`` 时才接受。
 """
 from __future__ import annotations
 
@@ -31,14 +34,22 @@ FEATURE_ORDER = ("resonator", "cbit", "purcell_filter")
 #: 锚点/对照比较容差（µm）。网表 xy 保留 6 位小数，重算走同一舍入。
 TOL_UM = 1e-6
 
+#: 实验 L_c 只允许这两类特征点随轴移动（23° 尖角在窗口右沿，实测不动）。
+LC_FILLET_CLASS = "res_shorted_end_ground"
 
-def _parse_axis(axis: str) -> tuple[str, int]:
+
+def _parse_axis(axis: str, allow_lc: bool = False) -> tuple[str, int]:
     param = str(axis)
+    lc = NS.LC_AXIS_RE.match(param)
+    if lc:
+        if not allow_lc:
+            raise ValueError(f"{param}: 实验 L_c 轴默认禁止（需要 allow_lc=True）")
+        return "cl", int(lc.group(1))
     if NS.COUPLING_NAME_RE.search(param):
         raise ValueError(f"{param}: L_c/耦合轴不在特征重算层开放")
     m = NS.AXIS_PARAM_RE.match(param)
     if not m:
-        raise ValueError(f"{param}: 轴名必须形如 arm_i / res_length_i")
+        raise ValueError(f"{param}: 轴名必须形如 arm_i / res_length_i / cl_i")
     return m.group(1), int(m.group(2))
 
 
@@ -72,11 +83,7 @@ def _axis_anchor(netlist: dict, axis: str) -> float | None:
 
 
 def _move_arm(inst: dict, new_arm_um: float) -> None:
-    """按臂长重写臂段远端；右端固定、左端移动（与导出端改选项一致）。
-
-    几何事实：``xl = x1 - arm``。臂段里落在旧 ``xl``（或末段
-    ``xl ± last_arm_extra``）上的端点整体平移 ``xl_new - xl_old``。
-    """
+    """按臂长重写臂段远端；右端固定、左端移动（与导出端改选项一致）。"""
     old_arm = float(inst["arm_length_um"])
     segs = inst.get("segments") or []
     cpl = next((s for s in segs if s.get("role") == "coupling"), None)
@@ -92,7 +99,6 @@ def _move_arm(inst: dict, new_arm_um: float) -> None:
     last = max((int(s.get("index", -1)) for s in arms), default=-1)
     for seg in arms:
         targets = [old_xl]
-        # 只有末段带 last_arm_extra（沿当前臂方向再延长）；其余臂端在 xl。
         if extra and int(seg.get("index", -1)) == last:
             targets += [old_xl + extra, old_xl - extra]
         for key in ("x0_local_um", "x1_local_um"):
@@ -103,11 +109,16 @@ def _move_arm(inst: dict, new_arm_um: float) -> None:
 
 def _instance_at_axis(inst: dict, kind: str, value_um: float,
                       anchor_axis_um: float | None) -> dict:
-    """返回按轴取值更新过臂长的实例副本；不改动传入实例。"""
+    """返回按轴取值更新过几何的实例副本；不改动传入实例。"""
     value = float(value_um)
     if not math.isfinite(value):
         raise ValueError(f"{inst.get('name')}: 轴取值不是有限数")
     out = copy.deepcopy(inst)
+    if kind == "cl":
+        if anchor_axis_um is None:
+            raise ValueError(f"{out.get('name')}: cl 轴需要锚点耦合长度")
+        _move_lc(out, value, float(anchor_axis_um))
+        return out
     old_arm = out.get("arm_length_um")
     if old_arm is None:
         raise ValueError(f"{out.get('name')}: 缺 arm_length_um，无法按轴重算")
@@ -125,6 +136,51 @@ def _instance_at_axis(inst: dict, kind: str, value_um: float,
     _move_arm(out, new_arm)
     out["arm_length_um"] = new_arm
     return out
+
+
+def _move_lc(inst: dict, value: float, anchor: float) -> None:
+    """实验 L_c：实例原点、耦合段、臂段端点按实测仿射关系移动。
+
+    锚点 ``cl`` 下的局域几何：
+
+    * 耦合段 ``x0 = -cl/2``（短接端），``x1 = +cl/2``（窗口右沿）；
+    * 臂段远端 ``x_left = cl/2 - arm``，``arm = anchor_arm - Δcl/4``；
+    * 末段带 ``last_arm_extra``，右端 ``x_right + extra``。
+
+    ``Δcl = value - anchor`` 时：原点 ``-Δcl/2``；耦合左端 ``-Δcl/2``、
+    右端 ``+Δcl/2``；臂远端 ``+3Δcl/4``；末段右端 ``+Δcl/2``。
+    """
+    dcl = float(value) - float(anchor)
+    inst["pos_x_um"] = float(inst["pos_x_um"]) - 0.5 * dcl
+    old_arm = float(inst["arm_length_um"])
+    inst["arm_length_um"] = old_arm - 0.25 * dcl
+    segs = inst.get("segments") or []
+    cpl = next((s for s in segs if s.get("role") == "coupling"), None)
+    if cpl is None:
+        raise ValueError(f"{inst.get('name')}: 缺耦合段，无法按 cl 移动")
+    x_right = float(cpl["x1_local_um"])
+    x_left = float(cpl["x0_local_um"])
+    cpl["x0_local_um"] = x_left - 0.5 * dcl
+    cpl["x1_local_um"] = x_right + 0.5 * dcl
+    extra = float(inst.get("last_arm_extra_um") or 0.0)
+    arm_left = x_right - old_arm
+
+    def _classify(x: float) -> float:
+        if abs(x - x_right) <= 1e-9:
+            return 0.5 * dcl
+        if abs(x - arm_left) <= 1e-9:
+            return 0.75 * dcl
+        if extra and abs(x - (x_right + extra)) <= 1e-9:
+            return 0.5 * dcl
+        raise ValueError(
+            f"{inst.get('name')}: 臂端点 x={x:.9f} 不在锚点几何 "
+            f"x_left={arm_left:.9f} / x_right={x_right:.9f} 上")
+
+    for seg in segs:
+        if seg.get("role") != "arm":
+            continue
+        for key in ("x0_local_um", "x1_local_um"):
+            seg[key] = float(seg[key]) + _classify(float(seg[key]))
 
 
 def _feature_classes(netlist: dict, classes) -> set:
@@ -159,25 +215,21 @@ def recompute_features(netlist: dict, axis: str | None = None,
                        value_um: float | None = None, *,
                        anchor_axis_um: float | None = None,
                        classes=None,
-                       order=FEATURE_ORDER) -> list[dict]:
+                       order=FEATURE_ORDER,
+                       allow_lc: bool = False) -> list[dict]:
     """从实例参数/几何重算 ``features``（``class/owner/chip/xy``）。
 
     ``axis`` 为空时按网表当前实例参数重算（锚点路径）。给 ``arm_i`` /
-    ``res_length_i`` 与取值时，只更新 ``u{i}_res`` 的臂长再重算；其余实例
-    不动。``res_length_i`` 的取值是腔长，锚点腔长由 ``anchor_axis_um`` 或
-    网表 ``native_sweep.axes[].anchor_um`` 提供，臂长按 ``Δarm = Δres/n_arms``
-    派生（与导出端一致）。
-
-    返回值按 :data:`FEATURE_ORDER`（谐振器 → Cbit → PF）和实例顺序排列，
-    与网表导出顺序一致；坐标保留 6 位小数，不读取网表写死的 ``xy``。
+    ``res_length_i`` / ``cl_i`` 与取值时，只更新 ``u{i}_res`` 再重算；
+    其余实例不动。``cl_i`` 是实验轴，必须传 ``allow_lc=True``。
     """
-    # 只有目标实例会被改写；其余实例只读，不做深拷贝（默认网表实例很大）。
+    # 只有目标实例会被改写；其余实例只读，不做深拷贝。
     insts = list(_unit_instances(netlist))
     if axis is None:
         if value_um is not None:
             raise ValueError("给了 value_um 但没给 axis")
     else:
-        kind, unit = _parse_axis(axis)
+        kind, unit = _parse_axis(axis, allow_lc=allow_lc)
         idx = next((k for k, inst in enumerate(insts)
                     if isinstance(inst, dict)
                     and inst.get("name") == f"u{unit}_res"), None)
@@ -215,11 +267,7 @@ def _feature_key(feat: dict) -> tuple:
 
 
 def feature_drift_errors(netlist: dict, *, tol: float = TOL_UM) -> list[str]:
-    """把重算结果与网表写死的 ``features`` 逐项对照；空列表 = 一致。
-
-    只读；不写回网表、不改默认路径。手改 xy、换几何但没重导出、或实例
-    参数与特征点不同步都会在这里报出来。
-    """
+    """把重算结果与网表写死的 ``features`` 逐项对照；空列表 = 一致。"""
     try:
         got = recompute_features(netlist)
     except Exception as exc:                            # noqa: BLE001
@@ -262,11 +310,7 @@ def _class_counts(features: list[dict]) -> dict[str, int]:
 
 def compare_features(reference: list[dict], sample: list[dict], *,
                      tol: float = TOL_UM) -> list[dict]:
-    """逐类汇总 ``sample`` 相对 ``reference`` 的最大位移（µm）。
-
-    要求两份特征点结构一致（数量、顺序、class/owner/chip）；不一致抛错，
-    避免“对不上却报 0 位移”。
-    """
+    """逐类汇总 ``sample`` 相对 ``reference`` 的最大位移（µm）。"""
     if len(reference) != len(sample):
         raise ValueError(
             f"特征点数量不同: {len(reference)} != {len(sample)}")
@@ -290,7 +334,8 @@ def compare_features(reference: list[dict], sample: list[dict], *,
 
 def movement_table(netlist: dict, axis: str,
                    values_um, *,
-                   anchor_axis_um: float | None = None) -> list[dict]:
+                   anchor_axis_um: float | None = None,
+                   allow_lc: bool = False) -> list[dict]:
     """轴包络内的实测移动表：每个取值 × 每个特征类的最大位移。"""
     base = recompute_features(netlist)
     anchor = anchor_axis_um
@@ -299,18 +344,19 @@ def movement_table(netlist: dict, axis: str,
     rows: list[dict] = []
     for value in values_um:
         got = recompute_features(netlist, axis, float(value),
-                                 anchor_axis_um=anchor)
+                                 anchor_axis_um=anchor, allow_lc=allow_lc)
         for row in compare_features(base, got):
             rows.append({"axis": str(axis), "value_um": float(value), **row})
     return rows
 
 
-def check_native_features(netlist: dict, *, tol: float = TOL_UM) -> list[str]:
+def check_native_features(netlist: dict, *, tol: float = TOL_UM,
+                          allow_lc: bool = False) -> list[str]:
     """``native_sweep`` 声明后的特征点离线门禁；空列表 = 通过。
 
     * 锚点：重算必须与网表 ``features`` 逐项一致（≤ ``tol``）；
     * 非锚点（``lo_um`` / ``hi_um``）：重算不得崩溃，类计数不得变化；
-    * 没有 ``native_sweep`` 的旧网表直接通过（默认导出不受影响）。
+    * 没有 ``native_sweep`` 的旧网表直接通过。
     """
     block = netlist.get("native_sweep")
     if not block:
@@ -329,7 +375,7 @@ def check_native_features(netlist: dict, *, tol: float = TOL_UM) -> list[str]:
             continue
         param = str(ax.get("param") or "")
         try:
-            _parse_axis(param)
+            _parse_axis(param, allow_lc=allow_lc)
         except ValueError as exc:
             errs.append(str(exc))
             continue
@@ -346,7 +392,8 @@ def check_native_features(netlist: dict, *, tol: float = TOL_UM) -> list[str]:
                 continue
             try:
                 got = recompute_features(netlist, param, value,
-                                         anchor_axis_um=anchor)
+                                         anchor_axis_um=anchor,
+                                         allow_lc=allow_lc)
             except Exception as exc:                    # noqa: BLE001
                 errs.append(f"{param}={value:g}: 重算失败 "
                             f"{type(exc).__name__}: {exc}")
@@ -356,3 +403,70 @@ def check_native_features(netlist: dict, *, tol: float = TOL_UM) -> list[str]:
                 errs.append(f"{param}={value:g}: 特征类计数变化 "
                             f"{base_counts} -> {counts}")
     return errs
+
+
+def lc_fillet_summaries(netlist: dict, params) -> dict:
+    """多个 ``cl_i`` 轴的短接端重算摘要。
+
+    单轴时返回与 :func:`lc_fillet_summary` 相同的结构（兼容旧块）；多轴
+    时返回 ``{"class": ..., "units": [每单元摘要, ...]}``，每单元自己按
+    ``cl_i`` 重算，不共用 u0 的目标。
+    """
+    params = [str(p) for p in (params or [])]
+    if len(params) == 1:
+        return lc_fillet_summary(netlist, params[0])
+    return {
+        "class": LC_FILLET_CLASS,
+        "units": [lc_fillet_summary(netlist, p) for p in params],
+        "note": ("离线重算：每单元短接端 x 随本单元 −Δcl_i；AEDT fillet 在"
+                 "变量更新后仍需按新目标重选顶点，内网验证"),
+    }
+
+
+def lc_fillet_summary(netlist: dict, param: str = "cl_0") -> dict:
+    """实验 ``cl_i`` 轴下 ``res_shorted_end_ground`` 的仿射目标。
+
+    短接端全局 x 随 ``−Δcl`` 移动，y 不动；23° 尖角在窗口右沿不动。
+    返回的 ``expression`` 与锚点网表一致，供报告/内网实验核对；AEDT 的
+    fillet 仍是建模型时按顶点选一次，变量更新后是否自动跟随需内网验证。
+    """
+    kind, unit = _parse_axis(param, allow_lc=True)
+    if kind != "cl":
+        raise ValueError(f"{param}: 不是 cl 轴")
+    anchor = _axis_anchor(netlist, param)
+    if anchor is None:
+        raise ValueError(f"{param}: 网表 native_sweep 缺锚点")
+    anchor_feats = [
+        f for f in recompute_features(netlist)
+        if f.get("class") == LC_FILLET_CLASS and f.get("owner") == f"u{unit}_res"
+    ]
+    if not anchor_feats:
+        raise ValueError(f"{param}: 找不到 {LC_FILLET_CLASS} 特征点")
+    xs = [float(f["xy"][0]) for f in anchor_feats]
+    ys = [float(f["xy"][1]) for f in anchor_feats]
+    expr = NS._linear_expr(xs[0] + anchor, -1.0, param)
+    points = []
+    for value in (float(anchor) - 10.0, float(anchor), float(anchor) + 40.0):
+        feats = [
+            f for f in recompute_features(netlist, param, value,
+                                          anchor_axis_um=anchor,
+                                          allow_lc=True)
+            if f.get("class") == LC_FILLET_CLASS
+            and f.get("owner") == f"u{unit}_res"
+        ]
+        points.append({
+            "cl_um": value,
+            "xy": [f["xy"] for f in feats],
+        })
+    return {
+        "unit": unit,
+        "class": LC_FILLET_CLASS,
+        "param": param,
+        "anchor_um": float(anchor),
+        "anchor_xy": [[float(x), float(y)] for x, y in zip(xs, ys)],
+        "expression": expr,
+        "delta_x_per_um": -1.0,
+        "samples": points,
+        "note": ("离线重算：短接端 x 随 −Δcl；AEDT fillet 在变量更新后"
+                 "仍需按新目标重选顶点，内网验证"),
+    }

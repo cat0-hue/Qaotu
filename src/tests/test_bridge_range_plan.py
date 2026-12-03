@@ -8,7 +8,7 @@
   与 ``plan.fingerprint`` 相同（构造时保持臂长不变）；
 * plan bundle v2：固定总长 190/200/240（臂长差 Δcl/4）复用锚点 200 的
   ``bridges.seeds``/``sizes``/``plan``，保留各自当前 ``keepouts``；
-* 默认导出 ``u10_netlist.json`` 与交付逐字节一致（sha256 3456…）；
+* 默认导出 ``u10_netlist.json`` 与交付逐字节一致（sha256 289e…）；
 * ``build_hfss.check_plan``：区间两端通过，手改一座桥失败，无 plan 返回空表。
 
 用法（Qaotu 仓库根目录）::
@@ -26,7 +26,7 @@ from pathlib import Path
 from Qaotu.src import spec
 from Qaotu.src.tests.arch_hooks import run_as_script
 
-U10_SHA256 = "3456f924bc1e5c1ad2fe553dab96c2565ddf23d5c43beee6385576b41ac08b4a"
+U10_SHA256 = "289e93b14d339dc4ac5178b44c24c42564f0f3d6b38c9ed8a41e44f61e191a30"
 HERE = Path(__file__).resolve().parents[2]          # projects/Qaotu
 DELIVERY = HERE / "src" / "out" / "u10_netlist.json"
 

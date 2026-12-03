@@ -125,7 +125,7 @@ def test_selfcheck_bridge_breakdown_names_missing_segments():
 
 
 def test_selfcheck_ab_asserts():
-    """A/B：pending → 红；导出端预倒参数 → 红；按特征类 2/支节 → 82 且计划列出 A/B（绿）。"""
+    """A/B：pending → 红；导出端预倒参数 → 红；按特征类 2/支节 → 122 且计划列出 A/B（绿）。"""
     d = _netlist()
     d["splice"]["fillet"]["pending"] = [{"class": "pf_metal_AB", "radius_um": 1.5, "status": "pending"}]
     _expect_red(lambda: ah.assert_step2_fillet_classes(d), "pending")
@@ -134,7 +134,7 @@ def test_selfcheck_ab_asserts():
     _expect_red(lambda: ah.assert_netlist_pf_ab_sharp(d), "预倒角")
     d = _fixed_ab(_netlist())
     ah.assert_step2_fillet_classes(d)
-    assert ah.fillet_feature_total(d) == ah.U10_FILLET_TOTAL_MODEL == 82
+    assert ah.fillet_feature_total(d) == ah.U10_FILLET_TOTAL_NETLIST == 122
     ah.assert_plan_fillets_pf_ab(ah.plan_netlist(d))
     ah.assert_netlist_pf_ab_sharp(d)
 
@@ -291,23 +291,29 @@ def _frozen_bad_renderer(cp):
     return cp.load_renderer_file(p)
 
 
-def test_selfcheck_corner_precision_red_on_bd3ec9b3():
-    """冻结的 build_hfss bd3ec9b3（联机 A 遍所用）：恰好 10 个 Cbit C/D 下角红（角点 + 切点），其余 64 个绿；
-    卫生锚点检查也红。证明门禁抓得住联机 A 遍那个缺陷。"""
+def test_selfcheck_defect_gates_red_on_bd3ec9b3():
+    """冻结 bd3ec9b3：卫生锚点红（删直边端点）+ 旧伪边 triplet 丢 803。
+
+    2026-12-03 Cbit 蚀刻改为法线平移 gap 后，C/D 的伪边从 0.036 µm 变为
+    0.073 µm，旧渲染器不再让 C/D 角点/切点超预算（触发条件消失）；门禁改由
+    锚点检查、legacy triplet 与台阶检查继续抓住它。
+    """
     cp, data, rows = _cp_inputs()
     bad = _frozen_bad_renderer(cp)
-    res = cp.evaluate(cp.netlist_ground(data, bh=bad), rows)
-    red = {d["p"] for d in res if d["corner_dev"] > cp.CORNER_TOL_UM or d["tangent_dev"] > cp.TANGENT_TOL_UM}
-    lower = {d["p"] for d in res if d["cls"] == "cbit_gap_CD_lower"}
-    assert red == lower and len(lower) == 10, (len(red), sorted(red)[:4])
-    assert all(d["tangent_dev"] > cp.TANGENT_TOL_UM and d["corner_dev"] > cp.CORNER_TOL_UM
-               for d in res if d["p"] in lower)
     probs, _, _ = cp.hygiene_anchor_problems(data, bh=bad)
     assert probs and all("删掉了直边端点" in m for m in probs), probs[:3]
+    tri = cp.triplet_problems(bad, cp.LEGACY_CD_TRIPLET)
+    assert tri and all("删掉了 803" in m for m in tri), tri[:2]
+    # 当前 C/D 几何在冻结渲染器上已不偏（旧缺陷的触发条件不存在）。
+    res = cp.evaluate(cp.netlist_ground(data, bh=bad), rows)
+    red = [d for d in res if d["found"]
+           and (d["corner_dev"] or 0) > cp.CORNER_TOL_UM]
+    assert not red, red[:2]
 
 
 def test_selfcheck_hygiene_mutant_goes_red():
-    """把现行 collapse_pseudo_edges 换成"短边一律删后一个端点"的变异体 → 锚点检查红、C/D 下角精度红。"""
+    """把现行 collapse_pseudo_edges 换成"短边一律删后一个端点"的变异体 → 锚点检查红、
+    legacy triplet 丢 803（新 C/D 伪边下不再靠角点精度触发）。"""
     cp, data, rows = _cp_inputs()
     from Qaotu.src.tests import fillet_check as fc
     bh = fc.load_renderer()
@@ -315,12 +321,11 @@ def test_selfcheck_hygiene_mutant_goes_red():
     bh.collapse_pseudo_edges = cp.naive_collapse
     try:
         probs, _, _ = cp.hygiene_anchor_problems(data)
-        res = cp.evaluate(cp.netlist_ground(data), rows)
+        tri = cp.triplet_problems(bh, cp.LEGACY_CD_TRIPLET)
     finally:
         bh.collapse_pseudo_edges = orig
     assert probs and "删掉了直边端点" in probs[0], probs[:3]
-    bad = [m for m in cp.problems(res) if m.startswith("cbit_gap_CD")]
-    assert bad, "变异体没让任何 Cbit C/D 角超预算"
+    assert tri and all("删掉了 803" in m for m in tri), tri[:2]
 
 
 def test_selfcheck_corner_precision_shift():
@@ -385,8 +390,9 @@ def test_selfcheck_naive_collapse_is_old_algorithm():
 
 
 def test_selfcheck_round5_gates_red_on_old_algorithm():
-    """第 5 轮四个新检查在旧算法上必须红：冻结 bd3ec9b3 整个渲染器，以及把现行渲染器的
-    collapse_pseudo_edges 换成 naive_collapse（删掉锚点逻辑）。"""
+    """旧算法（冻结 bd3ec9b3 与 naive 变异体）必须被新检查抓住：锚点、legacy
+    triplet 丢 803、台阶静默改几何。2026-12-03 设计换掉旧伪边后，C/D 角点精度
+    不再在旧算法上红（触发条件消失），不再作为自检项。"""
     cp, data, rows = _cp_inputs()
     from Qaotu.src.tests import fillet_check as fc
     cur = fc.load_renderer()
@@ -396,18 +402,14 @@ def test_selfcheck_round5_gates_red_on_old_algorithm():
         if tag != "bd3ec9b3":
             cur.collapse_pseudo_edges = cp.naive_collapse
         try:
-            res = cp.evaluate(cp.netlist_ground(data, bh=bh), rows)
-            ana, worst = cp.analytic_cd_problems(res)
-            lower = [m for m in ana if m.startswith("cbit_gap_CD_lower")]
-            assert len(lower) == 10 and len(ana) == 10, (tag, len(ana), ana[:2])
-            inv = cp.invariance_problems(cp.start_invariance(data, bh))
-            assert len(inv) == 10 and all("Hausdorff" in m for m in inv), (tag, inv[:2])
-            tri = cp.triplet_problems(bh)
-            assert tri and all("删掉了 803" in m for m in tri), (tag, tri[:2])
+            probs, _, _ = cp.hygiene_anchor_problems(data, bh=bh)
+            tri = cp.triplet_problems(bh, cp.LEGACY_CD_TRIPLET)
             stp, n = cp.step_problems(bh, data)
+            assert probs and all("删掉了直边端点" in m for m in probs), (tag, probs[:2])
+            assert tri and all("删掉了 803" in m for m in tri), (tag, tri[:2])
             assert len(stp) == n and all("没报错" in m for m in stp), (tag, len(stp), n)
-            print(f"      {tag}：解析点 {len(ana)} 红（下角最差 {worst['cbit_gap_CD_lower'][0]}），"
-                  f"起点不变性 {len(inv)} 环红，801/802/803 {len(tri)}/16 丢切点，台阶 {len(stp)}/{n} 静默")
+            print(f"      {tag}：锚点 {len(probs)} 红，legacy triplet {len(tri)}/16 丢 803，"
+                  f"台阶 {len(stp)}/{n} 静默")
         finally:
             cur.collapse_pseudo_edges = orig
 
