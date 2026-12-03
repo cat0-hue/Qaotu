@@ -127,7 +127,12 @@ def polygon_contribution_from_decl(design, comp, name: str, decl: dict,
     metal_faces = []
     metal_rows = set()
     if metal_recipe == "flip_sectors":
-        metal_faces = _flip_metal_faces(design, comp)
+        try:
+            metal_faces = _flip_metal_faces(design, comp)
+        except (KeyError, TypeError, ValueError):
+            # 声明为 flip_unit 但不是 FlipUnit 选项集（如 TransmonStar）：
+            # 没有图元配方所需参数时回到普通多边形贡献，不中断导出。
+            metal_faces = []
         metal_rows = {str(face["row"]) for face in metal_faces}
     elif metal_recipe not in (None, ""):
         raise ValueError(f"{name}: 未注册的金属图元配方 {metal_recipe!r}")

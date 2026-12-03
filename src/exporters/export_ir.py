@@ -348,8 +348,11 @@ def main(argv=None) -> int:
                     help="启用声明式合同 v2（写 version:2 与 declarations 块）")
     ap.add_argument("--flip-primitives", dest="flip_primitives",
                     action="store_true", default=spec.FLIP_PRIMITIVES,
-                    help="opt-in：Flip Q 层金属改用原生图元面"
-                         "（circle/arc/polyline + 后倒角点），默认走轮廓")
+                    help="默认开启：Flip Q 层金属写原生图元面"
+                         "（circle/arc/polyline + 后倒角点）")
+    ap.add_argument("--no-flip-primitives", dest="flip_primitives",
+                    action="store_false",
+                    help="关闭 Flip 图元，回到 4 行金属 local_contours")
     ap.add_argument("--netlist", nargs="?", const="AUTO", default=None,
                     help="已退役：网表是唯一输出，本参数被忽略")
     args = ap.parse_args(argv)

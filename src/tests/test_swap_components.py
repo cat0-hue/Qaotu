@@ -38,6 +38,14 @@ from Qaotu.src.tests.arch_hooks import (
     skip_if_missing,
 )
 
+from Qaotu.src.tests import arch_hooks as _ah
+
+
+def export_swapped_netlist(*args, **kwargs):
+    """几何/合同门禁用旧轮廓路径；默认图元面由 flip 套件覆盖。"""
+    kwargs.setdefault("flip_primitives", False)
+    return _ah.export_swapped_netlist(*args, **kwargs)
+
 
 def _require_swapped_exporter():
     fn = getattr(export_ir, "export_swapped_netlist", None)

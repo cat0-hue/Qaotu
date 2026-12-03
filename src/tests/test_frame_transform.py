@@ -258,8 +258,8 @@ def test_legacy_switch_matches_generic_keep_frame():
                         coupling_lengths=["200um"], mirror=True, **kw)
     d_old = build_array(1, spec.PITCH, res_lengths=["4.2mm"],
                         coupling_lengths=["200um"], mirror="legacy", **kw)
-    m_new = NL.export_netlist(d_new, bridges=True)
-    m_old = NL.export_netlist(d_old, bridges=True)
+    m_new = NL.export_netlist(d_new, bridges=True, flip_primitives=False)
+    m_old = NL.export_netlist(d_old, bridges=True, flip_primitives=False)
     assert _diffs(_inst(m_new, "u0_unit"), _inst(m_old, "u0_unit")) == []
     assert "frame" not in d_old.components["u0_unit"].metadata["qaotu"]
 

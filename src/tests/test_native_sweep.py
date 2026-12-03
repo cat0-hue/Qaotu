@@ -42,11 +42,11 @@ SRC = HERE / "src"
 OUT = SRC / "out"
 DELIVERY = {
     "u10_netlist.json":
-        "289e93b14d339dc4ac5178b44c24c42564f0f3d6b38c9ed8a41e44f61e191a30",
+        "56ccc576045652d9e433fa19d4cec337fb9d071e1ad44beaff07170608ec84b6",
     "sample_netlist.json":
-        "3ffc8cceaa0d0cf65d5cba7130e5cd8c0a9158822b9e166b72ff4e971985ebd1",
+        "cce1521b253aa0d1f398e84bfe94900399cae8c277433d92af4ec854fedda8bd",
     "swapped_netlist.json":
-        "a88935484577af0478825d2e54857b3f5d1e40a6d88ccdad832a96436a9d5be1",
+        "1a487b968533b4c9ddb8037b0eaac4ab0afa4a0bcd45645a094ee866363b68fa",
 }
 EXPORTERS = {
     "u10_netlist.json": export_ir.export_u10_netlist,

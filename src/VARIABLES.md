@@ -64,9 +64,9 @@
 
 | 文件 | 字节 | sha256 |
 |:--|--:|:--|
-| `u10_netlist.json` | 6 419 470 | `289e93b14d339dc4ac5178b44c24c42564f0f3d6b38c9ed8a41e44f61e191a30` |
-| `sample_netlist.json` | 660 929 | `3ffc8cceaa0d0cf65d5cba7130e5cd8c0a9158822b9e166b72ff4e971985ebd1` |
-| `swapped_netlist.json` | 6 408 909 | `a88935484577af0478825d2e54857b3f5d1e40a6d88ccdad832a96436a9d5be1` |
+| `u10_netlist.json` | 4 638 868 | `56ccc576045652d9e433fa19d4cec337fb9d071e1ad44beaff07170608ec84b6` |
+| `sample_netlist.json` | 482 866 | `cce1521b253aa0d1f398e84bfe94900399cae8c277433d92af4ec854fedda8bd` |
+| `swapped_netlist.json` | 4 628 307 | `1a487b968533b4c9ddb8037b0eaac4ab0afa4a0bcd45645a094ee866363b68fa` |
 
 ## 2. 每单元独立变量
 
@@ -92,16 +92,16 @@
 
 | 项目 | `u10_netlist.json` |
 |:--|--:|
-| 文件大小 (B) | 6,419,470 |
+| 文件大小 (B) | 4,638,868 |
 | 实例数 | 41 |
 | 构造段 | 58 |
 | 桥种子 / 桥座 | 57 / 571 |
-| 构造片（默认合并负片） | 100 = 65 金属 + 20 合并负片 + 15 段原生负片 |
+| 构造片（默认图元） | 80 |
 | 负片总数 | 35（旧原始路径 75；`--raw-etch` 回到 140 张构造片） |
 | unite 步 | 25 |
 | 倒角目标 | 122（顶层 `features`；含 Cbit bar/圆凹角 40） |
 | 端口 | 2 |
-| SHA256 | `289e93b14d339dc4ac5178b44c24c42564f0f3d6b38c9ed8a41e44f61e191a30` |
+| SHA256 | `56ccc576045652d9e433fa19d4cec337fb9d071e1ad44beaff07170608ec84b6` |
 
 ## 3.1 全单元原生扫参（opt-in）
 
@@ -179,7 +179,7 @@
 | 实例 / 构造段 | 41 / 58 |
 | 桥种子 / 桥座 | 57 / 569 |
 | 端口 / 倒角目标 | 2 / 82 |
-| 离线 `--check` / `--dry-run` | 通过（100 张构造片、25 步 unite） |
+| 离线 `--check` / `--dry-run` | 通过（80 张构造片、25 步 unite） |
 
 相对默认 u10，镜像只改了 u1：`u1_res` 耦合中心
 `-9201.936 → -7891.936 µm`，`u1_unit` 朝向 `405° → -405°`，
@@ -276,7 +276,7 @@ python build_hfss.py --netlist u10_lc_res.json --fresh --keep-etch --substrate ^
 
 | 文件 | 大小 (B) | SHA256 |
 |:--|--:|:--|
-| `build_hfss.py` | 329,218 | `5fb25d881fcd7e7104da7c6b242abb585b4b8873ba145b041873be21b28e3117` |
+| `build_hfss.py` | 329,567 | `a5cd30e2f6a4ebb159357d47ac60a88d5f74dabf0b5ff1dd56a08e19fad5cb7e` |
 | `check_model.py` | 8,427 | `C296319E32A95C24A691F7ACA8578FD3F3B6F017B63A4B6BEEECBD571449C3B9` |
 
 正式建模参数：
