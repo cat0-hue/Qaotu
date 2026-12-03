@@ -276,7 +276,7 @@ python build_hfss.py --netlist u10_lc_res.json --fresh --keep-etch --substrate ^
 
 | 文件 | 大小 (B) | SHA256 |
 |:--|--:|:--|
-| `build_hfss.py` | 329,567 | `a5cd30e2f6a4ebb159357d47ac60a88d5f74dabf0b5ff1dd56a08e19fad5cb7e` |
+| `build_hfss.py` | 329,698 | `0c258790326e175a8deddcf50242737d9d3d1fb545b5f2c85bf784fd13429be4` |
 | `check_model.py` | 8,427 | `C296319E32A95C24A691F7ACA8578FD3F3B6F017B63A4B6BEEECBD571449C3B9` |
 
 正式建模参数：
