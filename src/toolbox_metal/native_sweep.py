@@ -63,8 +63,18 @@ GRAMMAR = dict(spec.NATIVE_GRAMMAR)
 AFFINE_TOL_UM = spec.NATIVE_AFFINE_TOL_UM
 
 AXIS_PARAM_RE = re.compile(r"^(arm|res_length)_(\d+)$")
+#: 实验性耦合长度轴。变量名刻意用 ``cl_0`` 而不是 ``L_c``：合同禁止
+#: official 变量叫 ``L_c``；``cl_0`` 只在显式 ``allow_lc=True`` 时接受。
+LC_AXIS_RE = re.compile(r"^cl_(\d+)$")
 COUPLING_NAME_RE = re.compile(
     r"(coupling|clength|\bcl\b|l_c(oup)?|coupling_length)", re.I)
+#: 实验 L_c 轴允许移动、因此不能逐字节比对的不变量块。
+LC_MOVING_INVARIANTS = ("features", "bridge_keepouts", "splice_keepouts")
+LC_STATIC_INVARIANTS = tuple(k for k in
+                             ("ports", "features", "chips", "bridge_keepouts",
+                              "splice_keepouts", "merge_groups",
+                              "fillet_classes", "merged_etches")
+                             if k not in LC_MOVING_INVARIANTS)
 
 _TOKEN_RE = re.compile(
     r"\s*(?:(\d+(?:\.\d+)?)|([A-Za-z_][A-Za-z0-9_]*)|([-+*/()]))")
@@ -318,6 +328,131 @@ def _linear_expr(a: float, b: float, param: str) -> str | None:
     if b < 0:
         return f"{_fmt_num(a)} - {_fmt_num(-b)} * {param}"
     return f"{_fmt_num(a)} + {_fmt_num(b)} * {param}"
+
+
+# ---------------------------------------------------------------- 实验 L_c
+def _anchor_frame_recipes(recipes: list[dict], delta_um: float) -> list[dict]:
+    """把样本的实例局部配方换到锚点 CS。
+
+    ``L_c`` 下实例 ``pos_x`` 移动 ``−Δcl/2``，耦合窗口右沿不动。渲染端仍
+    用锚点实例位置建 ``CS_<inst>``（不依赖 AEDT 的变量坐标系）；因此样本
+    局部 x 坐标要减去 ``Δcl/2``，由配方表达式吸收实例平移。只改位置类
+    x 参数，矩形宽度、弧半径和所有 y 参数保持样本原值。
+    """
+    shift = -0.5 * float(delta_um)
+    if abs(shift) <= 1e-15:
+        return recipes
+    out: list[dict] = []
+    for rec in recipes:
+        rec2 = copy.deepcopy(rec)
+        if rec2.get("frame") == "local":
+            for prim in rec2.get("primitives") or []:
+                typ = prim.get("type")
+                if typ == "rectangle":
+                    prim["origin"][0] = float(prim["origin"][0]) + shift
+                elif typ == "box":
+                    prim["origin"][0] = float(prim["origin"][0]) + shift
+                elif typ == "arc":
+                    prim["center"][0] = float(prim["center"][0]) + shift
+                elif typ == "polyline":
+                    for point in prim.get("points") or []:
+                        point[0] = float(point[0]) + shift
+        out.append(rec2)
+    return out
+
+
+def _same_json(a, b) -> bool:
+    return _canonical(a) == _canonical(b)
+
+
+def _lc_feature_errors(anchor_feats: list, sample_feats: list, unit: int,
+                       value: float, anchor: float, tol: float = 1e-5) -> list[str]:
+    """实验 L_c：只允许目标单元 ``res_shorted_end_ground`` 的 x 随 −Δcl 移动。"""
+    errs: list[str] = []
+    if len(anchor_feats) != len(sample_feats):
+        return [f"features 数量 {len(sample_feats)} != 锚点 {len(anchor_feats)}"]
+    want_dx = -(float(value) - float(anchor))
+    for i, (a, s) in enumerate(zip(anchor_feats, sample_feats)):
+        if not isinstance(a, dict) or not isinstance(s, dict):
+            errs.append(f"features[{i}] 不是对象")
+            continue
+        if (a.get("class"), a.get("owner"), a.get("chip")) != (
+                s.get("class"), s.get("owner"), s.get("chip")):
+            errs.append(f"features[{i}] 元数据变化")
+            continue
+        moving = (a.get("class") == "res_shorted_end_ground"
+                  and a.get("owner") == f"u{unit}_res")
+        if not moving:
+            if not _same_json(a, s):
+                errs.append(f"features[{i}] {a.get('class')} 不允许移动")
+            continue
+        try:
+            ax, ay = (float(v) for v in a["xy"])
+            sx, sy = (float(v) for v in s["xy"])
+        except (KeyError, TypeError, ValueError):
+            errs.append(f"features[{i}] xy 不是两个数")
+            continue
+        if abs(ay - sy) > tol:
+            errs.append(f"features[{i}] y 变化 {ay:.6f} -> {sy:.6f}")
+        if abs((sx - ax) - want_dx) > tol:
+            errs.append(f"features[{i}] x 位移 {sx - ax:.6f} != {want_dx:+.6f}")
+    return errs
+
+
+def _lc_keepout_errors(anchor_kos: list, sample_kos: list, unit: int,
+                       value: float, anchor: float, tol: float = 1e-5) -> list[str]:
+    """实验 L_c：只允许目标单元 coupling 禁区的左沿和扩展区间左沿移动。"""
+    errs: list[str] = []
+    if len(anchor_kos) != len(sample_kos):
+        return [f"禁区数量 {len(sample_kos)} != 锚点 {len(anchor_kos)}"]
+    want_dx = -(float(value) - float(anchor))
+    for i, (a, s) in enumerate(zip(anchor_kos, sample_kos)):
+        if not isinstance(a, dict) or not isinstance(s, dict):
+            errs.append(f"keepouts[{i}] 不是对象")
+            continue
+        moving = (a.get("kind") == "coupling"
+                  and int(a.get("unit", -1)) == int(unit))
+        if not moving:
+            if not _same_json(a, s):
+                errs.append(f"keepouts[{i}] {a.get('kind')} 不允许移动")
+            continue
+        for key, dx in (("x0_um", want_dx), ("x1_um", 0.0)):
+            try:
+                got = float(s[key]) - float(a[key])
+            except (KeyError, TypeError, ValueError):
+                errs.append(f"keepouts[{i}].{key} 不是数值")
+                continue
+            if abs(got - dx) > tol:
+                errs.append(f"keepouts[{i}].{key} 位移 {got:.6f} != {dx:+.6f}")
+        ar = a.get("x_range_expanded") or [0.0, 0.0]
+        sr = s.get("x_range_expanded") or [0.0, 0.0]
+        try:
+            for j, dx in ((0, want_dx), (1, 0.0)):
+                got = float(sr[j]) - float(ar[j])
+                if abs(got - dx) > tol:
+                    errs.append(
+                        f"keepouts[{i}].x_range_expanded[{j}] 位移 "
+                        f"{got:.6f} != {dx:+.6f}")
+        except (IndexError, TypeError, ValueError):
+            errs.append(f"keepouts[{i}].x_range_expanded 不是两个数")
+    return errs
+
+
+def _lc_invariant_errors(anchor_inv: dict, sample_inv: dict, unit: int,
+                         value: float, anchor: float) -> list[str]:
+    """实验 L_c 的不变量策略：静态块逐字节等，三个移动块只按预期移动。"""
+    errs: list[str] = []
+    for key in LC_STATIC_INVARIANTS:
+        if not _same_json(sample_inv.get(key), anchor_inv.get(key)):
+            errs.append(f"不变量 {key} 变化")
+    errs.extend(_lc_feature_errors(anchor_inv.get("features") or [],
+                                   sample_inv.get("features") or [],
+                                   unit, value, anchor))
+    for key in ("bridge_keepouts", "splice_keepouts"):
+        errs.extend(_lc_keepout_errors(anchor_inv.get(key) or [],
+                                       sample_inv.get(key) or [],
+                                       unit, value, anchor))
+    return errs
 
 
 # ---------------------------------------------------------------- 图元配方
@@ -680,7 +815,8 @@ def _is_num(v) -> bool:
 
 def build_block(anchor: dict, samples: dict, axes: list[dict],
                 bridge_count: int | None = None,
-                bridge_edge_um: float | None = None) -> dict:
+                bridge_edge_um: float | None = None,
+                allow_lc: bool = False) -> dict:
     """由锚点网表和包络样本生成 ``variables`` / ``native_sweep`` 图元配方。
 
     返回::
@@ -689,6 +825,10 @@ def build_block(anchor: dict, samples: dict, axes: list[dict],
 
     调用方再用 :func:`attach` 把两块写回网表。任何非线性残差、图元拓扑
     变化、不变量漂移或桥座数变化都会抛 :class:`NativeError`。
+
+    ``allow_lc=False``（默认）拒绝 ``cl_i`` 实验轴，块里也不会出现
+    ``experimental`` 标记；只有显式实验才传 ``allow_lc=True``。第一版
+    只支持单单元 ``cl_0``，``unit`` 必须为 0，锚点网表 ``n_units`` 必须为 1。
     """
     if not axes:
         raise NativeError("axes 不能为空")
@@ -709,13 +849,21 @@ def build_block(anchor: dict, samples: dict, axes: list[dict],
     for axis in axes:
         param = str(axis.get("param") or "")
         m = AXIS_PARAM_RE.match(param)
-        if not m:
+        lc = LC_AXIS_RE.match(param)
+        if not m and not lc:
             if COUPLING_NAME_RE.search(param):
                 errors.append(f"轴 {param!r} 是 L_c/耦合轴，v1 禁止原生")
             else:
                 errors.append(f"轴名 {param!r} 必须形如 arm_i / res_length_i")
             continue
-        kind, unit_s = m.group(1), int(m.group(2))
+        if lc:
+            if not allow_lc:
+                errors.append(
+                    f"轴 {param!r} 是实验性 L_c 轴，默认禁止（需要 allow_lc=True）")
+                continue
+            kind, unit_s = "cl", int(lc.group(1))
+        else:
+            kind, unit_s = m.group(1), int(m.group(2))
         unit = int(axis.get("unit", unit_s))
         if unit != unit_s:
             errors.append(f"轴 {param}: unit={unit} 与名字中的 {unit_s} 不一致")
@@ -723,6 +871,14 @@ def build_block(anchor: dict, samples: dict, axes: list[dict],
         if axis.get("kind") not in (None, kind):
             errors.append(f"轴 {param}: kind={axis.get('kind')!r} 与名字不符")
             continue
+        if kind == "cl":
+            if unit != 0:
+                errors.append(f"轴 {param}: 第一版实验 L_c 只支持 u0")
+                continue
+            meta = anchor.get("meta") or {}
+            if int(meta.get("n_units") or meta.get("N") or 0) != 1:
+                errors.append(f"轴 {param}: 第一版实验 L_c 只支持单单元网表")
+                continue
         pairs = _sample_pairs(samples.get(param))
         if len(pairs) < 3:
             errors.append(f"轴 {param}: 至少需要 3 个样本")
@@ -738,7 +894,7 @@ def build_block(anchor: dict, samples: dict, axes: list[dict],
             if kind == "arm":
                 anchor_value = anchor_inst.get("arm_length_um")
             else:
-                errors.append(f"轴 {param}: res_length 轴必须给 anchor_um")
+                errors.append(f"轴 {param}: {kind} 轴必须给 anchor_um")
                 continue
         anchor_value = float(anchor_value)
         lo = float(axis["lo_um"]) if axis.get("lo_um") is not None else min(values)
@@ -762,6 +918,13 @@ def build_block(anchor: dict, samples: dict, axes: list[dict],
                 errors.append(
                     f"轴 {param}: 锚点 {anchor_value} 与网表 arm_length_um={got} 不符")
                 continue
+        if kind == "cl":
+            got = anchor_inst.get("coupling_length_um")
+            if _is_num(got) and abs(float(got) - anchor_value) > 1e-6:
+                errors.append(
+                    f"轴 {param}: 锚点 {anchor_value} 与网表 "
+                    f"coupling_length_um={got} 不符")
+                continue
 
         try:
             anchor_recipes = recipes_for(anchor, unit)
@@ -771,7 +934,10 @@ def build_block(anchor: dict, samples: dict, axes: list[dict],
         sample_recipes = []
         for value, net in pairs:
             try:
-                sample_recipes.append((value, recipes_for(net, unit)))
+                recs = recipes_for(net, unit)
+                if kind == "cl":
+                    recs = _anchor_frame_recipes(recs, float(value) - anchor_value)
+                sample_recipes.append((value, recs))
             except NativeError as exc:
                 errors.append(f"轴 {param} 样本 {value}: {exc}")
                 break
@@ -826,6 +992,9 @@ def build_block(anchor: dict, samples: dict, axes: list[dict],
             if len(prims_out) != len(rec["primitives"]):
                 break
             rec_out["primitives"] = prims_out
+            if kind == "cl" and rec_out.get("frame") == "local":
+                # 实验 L_c：局部配方按锚点 CS 表达，实例位置变化折进 x 表达式。
+                rec_out["frame_origin"] = "anchor"
             if rec_out["name"] in seen_recipe_names:
                 errors.append(f"轴 {param}: 配方名重复 {rec_out['name']}")
             seen_recipe_names.add(rec_out["name"])
@@ -841,10 +1010,18 @@ def build_block(anchor: dict, samples: dict, axes: list[dict],
             if rec.get("frame") == "global":
                 unit_seats += int(dup.get("count") or 0)
 
-        # 不变量块必须逐字节相同（N12）。
+        # 不变量：默认逐字节相同（N12）；实验 L_c 只放开目标单元的三个
+        # 移动块，并由 _lc_invariant_errors 逐项核对位移。
         for value, net in pairs:
             inv = _invariants(net)
-            if _canonical(inv) != _canonical(anchor_inv):
+            if kind == "cl":
+                lc_errs = _lc_invariant_errors(anchor_inv, inv, unit,
+                                               float(value), anchor_value)
+                if lc_errs:
+                    errors.extend(f"轴 {param} 样本 {value}: {e}"
+                                  for e in lc_errs)
+                    break
+            elif _canonical(inv) != _canonical(anchor_inv):
                 diff = [k for k in INVARIANTS
                         if _canonical(inv.get(k)) != _canonical(anchor_inv.get(k))]
                 errors.append(f"轴 {param} 样本 {value}: 不变量变化 {diff}")
@@ -875,6 +1052,7 @@ def build_block(anchor: dict, samples: dict, axes: list[dict],
 
     variables = {"official": official, "incidental": incidental}
     param_count, expr_count = _count_expressions(recipes)
+    lc_units = sorted({a["unit"] for a in block_axes if a.get("kind") == "cl"})
     block = {
         "schema": SCHEMA,
         "grammar": GRAMMAR,
@@ -889,6 +1067,13 @@ def build_block(anchor: dict, samples: dict, axes: list[dict],
         "audit": {k: _digest(anchor_inv.get(k)) for k in INVARIANTS},
         "outside": "reexport",
     }
+    if lc_units:
+        # 实验标记：渲染端/校验端默认看到它就拒绝，只有显式实验开关放行。
+        block["experimental"] = "lc"
+        block["lc_units"] = lc_units
+        block["moving_invariants"] = list(LC_MOVING_INVARIANTS)
+        block["static_invariants"] = list(LC_STATIC_INVARIANTS)
+        block["frame_origin"] = "anchor"
     block["fingerprint"] = fingerprint(block)
     return {"variables": variables, "native_sweep": block,
             "fingerprint": block["fingerprint"]}
@@ -1079,17 +1264,26 @@ def _check_bridge_footprint(rec: dict, values: dict, netlist: dict,
                     f"桥 {rec.get('name')} @{value}: y 不在宿主中心线 {run_y:.3f}")
 
 
-def validate(block: dict, netlist: dict) -> list[str]:
+def validate(block: dict, netlist: dict, allow_lc: bool = False) -> list[str]:
     """离线校验 ``native_sweep`` 块；空列表 = 通过。
 
     覆盖 schema、变量名、锚点一致、包络、图元表达式闭包、端口/特征不变量、
     桥座数与完整 footprint。旧网表没有该块时直接通过。
+
+    ``allow_lc=False``（默认）遇到实验 L_c 块或 ``cl_i`` 轴一律拒绝；
+    只有显式实验才传 ``allow_lc=True``，此时只核对静态不变量块。
     """
     if not block:
         return []
     errs: list[str] = []
     if not isinstance(block, dict):
         return ["native_sweep 必须是对象"]
+    experimental = block.get("experimental")
+    if experimental == "lc" and not allow_lc:
+        return ["native_sweep: 实验性 cl 轴默认禁止"
+                "（需要 allow_lc=True / --native-experimental-lc）"]
+    if experimental not in (None, "lc"):
+        errs.append(f"native_sweep.experimental={experimental!r} 不支持")
     if block.get("schema") != SCHEMA:
         errs.append(f"native_sweep.schema={block.get('schema')!r}，期望 {SCHEMA}")
     if block.get("grammar") != GRAMMAR:
@@ -1104,6 +1298,15 @@ def validate(block: dict, netlist: dict) -> list[str]:
     if not isinstance(recipes, list) or not recipes:
         errs.append("native_sweep.recipes 不能为空")
         return errs
+    has_lc = any(isinstance(ax, dict) and LC_AXIS_RE.match(str(ax.get("param") or ""))
+                 for ax in axes)
+    if has_lc and not allow_lc:
+        return ["native_sweep: 实验性 cl 轴默认禁止"
+                "（需要 allow_lc=True / --native-experimental-lc）"]
+    if has_lc and experimental != "lc":
+        errs.append("native_sweep: cl 轴缺少 experimental='lc' 标记")
+    if experimental == "lc" and not has_lc:
+        errs.append("native_sweep: experimental='lc' 但没有 cl 轴")
 
     try:
         official, incidental = _var_values(netlist)
@@ -1124,18 +1327,27 @@ def validate(block: dict, netlist: dict) -> list[str]:
             continue
         param = str(ax.get("param") or "")
         m = AXIS_PARAM_RE.match(param)
-        if not m:
+        lc = LC_AXIS_RE.match(param)
+        if not m and not lc:
             errs.append(f"轴名 {param!r} 非法")
             continue
+        if lc:
+            if not allow_lc:
+                errs.append(f"轴 {param}: 实验性 cl 轴默认禁止")
+                continue
+            kind, unit = "cl", int(lc.group(1))
+        else:
+            kind, unit = m.group(1), int(m.group(2))
         if param in seen:
             errs.append(f"轴名重复 {param}")
         seen.add(param)
         axis_params.add(param)
-        kind, unit = m.group(1), int(m.group(2))
         if ax.get("kind") != kind:
             errs.append(f"轴 {param}: kind 须为 {kind!r}")
         if int(ax.get("unit", -1)) != unit:
             errs.append(f"轴 {param}: unit 与名字不符")
+        if kind == "cl" and unit != 0:
+            errs.append(f"轴 {param}: 第一版实验 L_c 只支持 u0")
         if param not in official:
             errs.append(f"轴 {param}: 未出现在 variables.official")
         try:
@@ -1157,7 +1369,19 @@ def validate(block: dict, netlist: dict) -> list[str]:
             errs.append(f"轴 {param}: affine_ok 必须为 true")
         if float(ax.get("max_residual_um", 1e9)) > AFFINE_TOL_UM:
             errs.append(f"轴 {param}: 拟合残差超限")
-        if COUPLING_NAME_RE.search(param) and not spec.NATIVE_L_C_ALLOWED:
+        if kind == "cl":
+            try:
+                inst = _arm_instance(netlist, unit)
+                got = inst.get("coupling_length_um")
+                if _is_num(got) and abs(float(got) - anchor) > 1e-6:
+                    errs.append(f"轴 {param}: 锚点与网表 coupling_length_um 不符")
+                meta = netlist.get("meta") or {}
+                if int(meta.get("n_units") or meta.get("N") or 0) != 1:
+                    errs.append(f"轴 {param}: 第一版实验 L_c 只支持单单元网表")
+            except NativeError as exc:
+                errs.append(str(exc))
+        if kind != "cl" and COUPLING_NAME_RE.search(param) \
+                and not spec.NATIVE_L_C_ALLOWED:
             errs.append(f"轴 {param}: L_c 原生默认禁止")
         axis_ranges[param] = {"lo_um": lo, "hi_um": hi}
 
@@ -1257,15 +1481,21 @@ def validate(block: dict, netlist: dict) -> list[str]:
     if seat_block.get("unit") is not None and int(seat_block["unit"]) != seats:
         errs.append(f"seats.unit={seat_block['unit']} 与桥配方 {seats} 不符")
 
-    # 不变量审计：网表当前值与 block.audit 一致。
+    # 不变量审计：网表当前值与 block.audit 一致。实验 L_c 的移动块
+    # （features / keepouts）不比对摘要，其余静态块仍逐字节核对。
     inv = _invariants(netlist)
-    for key in INVARIANTS:
+    audit_keys = (LC_STATIC_INVARIANTS if experimental == "lc" else INVARIANTS)
+    for key in audit_keys:
         want = (block.get("audit") or {}).get(key)
         if want is not None and want != _digest(inv.get(key)):
             errs.append(f"audit.{key} 与网表不变量不一致")
+    if experimental == "lc":
+        for rec in recipes:
+            if rec.get("frame") == "local" and rec.get("frame_origin") != "anchor":
+                errs.append(f"配方 {rec.get('name')}: 实验 cl 局部配方须 frame_origin=anchor")
     return errs
 
 
-def contract_ok(netlist: dict) -> list[str]:
+def contract_ok(netlist: dict, allow_lc: bool = False) -> list[str]:
     """方便渲染端/测试：校验网表里已有的 native_sweep（没有则通过）。"""
-    return validate(netlist.get("native_sweep"), netlist)
+    return validate(netlist.get("native_sweep"), netlist, allow_lc=allow_lc)

@@ -31,7 +31,9 @@ import tempfile
 from pathlib import Path
 
 from Qaotu.src import spec
-from Qaotu.src.exporters import export_ir
+from Qaotu.src.designs.assemble import build_array
+from Qaotu.src.exporters import export_ir, netlist as NL
+from Qaotu.src.exporters import feature_recompute as FR
 from Qaotu.src.tests.arch_hooks import load_build_hfss, run_as_script
 from Qaotu.src.toolbox_metal import native_sweep as NS
 
@@ -587,6 +589,240 @@ def test_build_block_rejects_bad_axes():
         pass
     else:
         raise AssertionError("非线性/断开的坐标应被拒绝")
+
+
+# ---------------------------------------------------------------- 实验 L_c
+_LC_FIXTURE = None
+LC_VALUES = (190.0, 200.0, 240.0)
+LC_ANCHOR = 200.0
+
+
+def _lc_build(cl_um: float):
+    """单单元 u0，按给定耦合长度组装（与 ``export_ir`` 的 cl 路径同参）。"""
+    return build_array(
+        1, spec.PITCH, res_lengths=[spec.RES_LENGTHS[0]],
+        coupling_lengths=[f"{cl_um:g}um"],
+        bus_width=spec.BUS_WIDTH, bus_gap=spec.BUS_GAP,
+        pf_opts=dict(spec.PF_OPTS),
+        res_length_shorten=spec.RES_LENGTH_SHORTEN,
+        res_end_extension=spec.RES_END_EXTENSION)
+
+
+def _lc_fixture():
+    """实验 cl_0 块：190/200/240 三样本，臂长按 −Δcl/4 精确吸附。"""
+    global _LC_FIXTURE
+    if _LC_FIXTURE is not None:
+        return _LC_FIXTURE
+    anchor_design = _lc_build(LC_ANCHOR)
+    anchor_arm = float(anchor_design.parse_value(
+        anchor_design.components["u0_res"].options["arm_length"])) * 1e3
+    nets = {LC_ANCHOR: export_ir.export_netlist(anchor_design, use_cache=False)}
+    for cl in (190.0, 240.0):
+        design = _lc_build(cl)
+        comp = design.components["u0_res"]
+        arm = anchor_arm + (LC_ANCHOR - cl) / 4.0
+        comp.options["arm_length"] = f"{arm / 1000.0:.12f}mm"
+        comp.rebuild()
+        nets[cl] = export_ir.export_netlist(design, use_cache=False)
+    anchor = nets[LC_ANCHOR]
+    samples = [(cl, nets[cl]) for cl in LC_VALUES]
+    axis = {"param": "cl_0", "kind": "cl", "unit": 0,
+            "lo_um": 190.0, "hi_um": 240.0, "anchor_um": LC_ANCHOR}
+    built = NS.build_block(anchor, {"cl_0": samples}, [axis], allow_lc=True)
+    NS.attach(anchor, built)
+    lc_fillet = FR.lc_fillet_summary(anchor)
+    anchor["native_sweep"]["lc_fillet"] = lc_fillet
+    anchor["native_sweep"]["fingerprint"] = NS.fingerprint(
+        anchor["native_sweep"])
+    _LC_FIXTURE = (anchor, built, nets)
+    return _LC_FIXTURE
+
+
+def _lc_res(netlist):
+    return next(i for i in netlist["instances"] if i["name"] == "u0_res")
+
+
+def _lc_rec(block, name):
+    return next(r for r in block["recipes"] if r["name"] == name)
+
+
+def _expr_linear(expr, var="cl_0"):
+    a = NS.eval(expr, {var: 0.0})
+    b = NS.eval(expr, {var: 1.0}) - a
+    return a, b
+
+
+def test_lc_block_structure_and_anchor():
+    netlist, built, _ = _lc_fixture()
+    block = built["native_sweep"]
+    assert block["experimental"] == "lc"
+    assert block["lc_units"] == [0]
+    assert block["frame_origin"] == "anchor"
+    assert block["moving_invariants"] == [
+        "features", "bridge_keepouts", "splice_keepouts"]
+    ax = block["axes"][0]
+    assert (ax["param"], ax["kind"], ax["unit"]) == ("cl_0", "cl", 0)
+    assert (ax["lo_um"], ax["hi_um"], ax["anchor_um"]) == (190.0, 240.0, 200.0)
+    assert ax["samples"] == [190.0, 200.0, 240.0]
+    assert ax["affine_ok"] is True and ax["max_residual_um"] <= NS.AFFINE_TOL_UM
+    assert block["seats"] == {"unit": 17, "total": 432}
+    assert built["variables"]["official"]["cl_0"]["value_um"] == 200.0
+
+    names = [r["name"] for r in block["recipes"]]
+    assert names == ["trace_u0_res", "cut_u0_res",
+                     "AB_res_run0_u0", "AB_res_run1_u0",
+                     "AB_res_run2_u0", "AB_res_run3_u0"]
+    for name in ("trace_u0_res", "cut_u0_res"):
+        rec = _lc_rec(block, name)
+        assert rec["frame"] == "local" and rec["frame_origin"] == "anchor"
+    for rec in block["recipes"]:
+        if rec.get("frame") == "global":
+            assert rec.get("frame_origin") is None
+            assert rec["duplicate"]["count"] > 0
+
+    # 锚点求值：每个图元参数表达式在 cl_0=200 处等于 anchor 数值。
+    values = {"cl_0": 200.0}
+    for rec in block["recipes"]:
+        for prim in rec["primitives"]:
+            for path in NS._prim_paths(prim):
+                expr = NS._get_path(prim, path)
+                assert isinstance(expr, str), (rec["name"], prim["name"], path)
+                got = NS.eval(expr, values)
+                want = NS._prim_anchor(prim, path)
+                assert abs(got - want) <= NS.AFFINE_TOL_UM, (
+                    f"{rec['name']}/{prim['name']} {path}: {got} != {want}")
+
+    # 默认拒绝；显式 allow 才通过。
+    assert NS.validate(block, netlist, allow_lc=True) == []
+    assert NS.validate(block, netlist)
+    assert NL.check_netlist_contract(netlist, allow_lc=True) == []
+    assert NL.check_netlist_contract(netlist)
+    bh = load_build_hfss()
+    assert bh.check_native(netlist, allow_lc=True) == []
+    assert bh.check_native(netlist)
+    assert FR.check_native_features(netlist, allow_lc=True) == []
+    assert FR.feature_drift_errors(netlist) == []
+
+    lc = block["lc_fillet"]
+    assert lc["class"] == "res_shorted_end_ground"
+    assert lc["expression"] == "9000 - cl_0"
+    assert lc["anchor_xy"] == [[8800.0, -20.0], [8800.0, -25.0]]
+    assert [p["xy"][0][0] for p in lc["samples"]] == [8810.0, 8800.0, 8760.0]
+
+
+def test_lc_samples_affine():
+    """三样本的实例 pos/arm/短接端/臂桥 s0 都按 L_c 关系走。"""
+    _, _, nets = _lc_fixture()
+    expect = {
+        190.0: (8905.0, 848.436913, 8810.0, 8275.81225),
+        200.0: (8900.0, 845.936913, 8800.0, 8277.06225),
+        240.0: (8880.0, 835.936913, 8760.0, 8282.06225),
+    }
+    for cl, (px, arm, short_x, s0) in expect.items():
+        inst = _lc_res(nets[cl])
+        assert abs(float(inst["pos_x_um"]) - px) <= 1e-6
+        assert abs(float(inst["arm_length_um"]) - arm) <= 1e-6
+        feat = next(f for f in nets[cl]["features"]
+                    if f["class"] == "res_shorted_end_ground"
+                    and f["owner"] == "u0_res")
+        assert abs(float(feat["xy"][0]) - short_x) <= 1e-6
+        seed = next(s for s in nets[cl]["bridges"]["seeds"]
+                    if s.get("unit") == 0 and s.get("segment") == "res_run0_u0")
+        assert abs(float(seed["seed"]["s0_um"]) - s0) <= 1e-6
+
+    # 配方表达式系数：耦合左端 −1、耦合长度 +1、臂长 −1/4、臂远端 +1/4。
+    block = _lc_fixture()[1]["native_sweep"]
+    coeffs = set()
+    for name in ("trace_u0_res", "cut_u0_res"):
+        for prim in _lc_rec(block, name)["primitives"]:
+            for path in NS._prim_paths(prim):
+                expr = NS._get_path(prim, path)
+                if isinstance(expr, str) and "cl_0" in expr:
+                    _, b = _expr_linear(expr)
+                    coeffs.add(round(b, 9))
+    assert coeffs == {-1.0, -0.25, 0.25, 1.0}, coeffs
+    for idx in range(4):
+        plate = _lc_rec(block, f"AB_res_run{idx}_u0")["primitives"][0]
+        _, b = _expr_linear(plate["origin"][0])
+        assert abs(b - 0.125) <= 1e-12, (idx, b)
+
+    # Cbit / Flip / Moat / PF 与 merged_etches 逐字节静态。
+    def canon(obj):
+        return json.dumps(obj, sort_keys=True, ensure_ascii=False,
+                          separators=(",", ":"))
+
+    base = {i["name"]: i for i in nets[200.0]["instances"] if i["name"] != "u0_res"}
+    base_merged = canon(nets[200.0]["merged_etches"])
+    for cl in (190.0, 240.0):
+        cur = {i["name"]: i for i in nets[cl]["instances"] if i["name"] != "u0_res"}
+        assert set(cur) == set(base)
+        for name in base:
+            assert canon(cur[name]) == canon(base[name]), (cl, name)
+        assert canon(nets[cl]["merged_etches"]) == base_merged, cl
+
+
+def test_lc_geometry_matches_samples_at_endpoints():
+    """固定锚点 CS + 表达式在 190/240 处与重导出几何一致（不为 0 则失败）。"""
+    from shapely.affinity import translate
+    from shapely.geometry import Polygon
+    from shapely.ops import unary_union
+    from Qaotu.src.toolbox_metal import cpw
+
+    netlist, built, nets = _lc_fixture()
+    block = built["native_sweep"]
+    anchor_inst = _lc_res(netlist)
+    ax = float(anchor_inst["pos_x_um"])
+    ay = float(anchor_inst["pos_y_um"])
+    for cl in (190.0, 240.0):
+        inst = _lc_res(nets[cl])
+        ox, oy = float(inst["pos_x_um"]), float(inst["pos_y_um"])
+        sheets = {s["name"]: s for s in inst["sheets"]}
+        values = {"cl_0": cl}
+        for rec_name in ("trace_u0_res", "cut_u0_res"):
+            polys = [_primitive_polygon(p, values, n=4096)
+                     for p in _lc_rec(block, rec_name)["primitives"]
+                     if p["type"] in ("rectangle", "arc")]
+            got = translate(unary_union(polys), xoff=ax, yoff=ay)
+            ring = cpw.segments_to_ring(
+                sheets[rec_name]["segments"], sagitta_um=1e-4)
+            want = translate(Polygon(ring), xoff=ox, yoff=oy)
+            sym = got.symmetric_difference(want).area
+            assert sym <= 1.0, f"{rec_name} @{cl}: 对称差 {sym:.6f} µm²"
+
+
+def test_lc_default_rejection_and_cli_switch():
+    """``build_block`` / ``--check-native`` 默认拒绝，实验开关正反例。"""
+    netlist, built, nets = _lc_fixture()
+    samples = [(cl, nets[cl]) for cl in LC_VALUES]
+    axis = {"param": "cl_0", "kind": "cl", "unit": 0,
+            "lo_um": 190.0, "hi_um": 240.0, "anchor_um": LC_ANCHOR}
+    try:
+        NS.build_block(copy.deepcopy(nets[LC_ANCHOR]), {"cl_0": samples}, [axis])
+    except NS.NativeError as exc:
+        assert "默认禁止" in str(exc) or "allow_lc" in str(exc)
+    else:
+        raise AssertionError("默认 build_block 应拒绝 cl_0 轴")
+
+    bh = load_build_hfss()
+    assert bh.check_native(netlist)
+    assert bh.check_native(netlist, allow_lc=True) == []
+
+    with tempfile.TemporaryDirectory(prefix="qaotu-native-lc-") as td:
+        path = Path(td) / "u1_lc.json"
+        export_ir._write_json(netlist, path)
+        r = _run_build(path, "--check-native")
+        assert r.returncode != 0, r.stdout + r.stderr
+        assert "experimental cl axis" in r.stdout or "默认禁止" in r.stdout
+        r = _run_build(path, "--check-native", "--native-experimental-lc")
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "[native] ok:" in r.stdout
+        assert "cl_0" in r.stdout
+        r = _run_build(path, "--dry-run", "--native-build",
+                       "--native-experimental-lc", "--bridges")
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "[native] 轴 cl_0" in r.stdout
+        assert "9000 - cl_0" in r.stdout
+        assert "原生配方 6 个 / 图元 44 / 桥板 17" in r.stdout
 
 
 # ---------------------------------------------------------------- 渲染端

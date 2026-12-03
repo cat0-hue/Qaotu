@@ -1,5 +1,14 @@
 # 变更说明
 
+## 2026-12-03 原生扫参：实验性 cl_0 轴（默认拒绝）
+
+- 新增单单元实验轴 `cl_0`（190–240），只在 `--native-experimental-lc` 下放行；
+  `build_block`/`validate`/`check_native`/CLI 默认仍拒绝，默认导出与交付不变。
+- 锚点 CS 固定，实例位移和局部几何写成 `cl_0` 表达式；短接端 fillet 目标用
+  `feature_recompute` 的 L_c 分支重算。桥座仅覆盖 u0 的 17 个臂桥，总线/支节桥
+  保持锚点静态，因此实验只用于看谐振器几何，不作 G3 或全区间桥座合同。
+- AEDT 里改 `cl_0` 时，短接端 fillet 是否跟随仍未实机验证。
+
 ## 2026-12-02 原生扫参：CreateCircle 参数补单位
 
 - `_raw_create_circle` 的 `XCenter/YCenter/ZCenter/Radius` 改为带 `um` 的

@@ -1729,7 +1729,8 @@ def export_netlist(design=None, *, bridges: bool = True,
                    plan_range=None, plan_anchor=None,
                    plan_edge_um=None, contract_v2: bool = False,
                    native_axes=None, native_samples=None,
-                   native_edge_um=None, **kwargs) -> dict:
+                   native_edge_um=None, allow_lc: bool = False,
+                   **kwargs) -> dict:
     """从已摆好的设计序列化干净网表。不执行建模操作。
 
     ``design is None`` 时按 ``spec`` 组装默认阵列。``use_cache`` 只作用于
@@ -1742,6 +1743,9 @@ def export_netlist(design=None, *, bridges: bool = True,
     包络上预先导出的 ``{param: [(value_um, netlist), ...]}``。导出端据此
     生成图元配方（rectangle/box/arc）。默认 ``variables: {}``、无
     ``native_sweep``，输出逐字节不变。
+
+    ``allow_lc=True`` 只用于显式实验：允许 ``cl_0``（单单元）轴并写
+    ``native_sweep.experimental='lc'``；默认路径仍拒绝该轴。
     """
     if design is None:
         design = _default_design()
@@ -1881,9 +1885,22 @@ def export_netlist(design=None, *, bridges: bool = True,
     if native_axes:
         from ..toolbox_metal import native_sweep as NS
         built = NS.build_block(data, native_samples or {}, native_axes,
-                               bridge_edge_um=native_edge_um)
+                               bridge_edge_um=native_edge_um,
+                               allow_lc=allow_lc)
         NS.attach(data, built)
-    errs = check_netlist_contract(data)
+        lc_axes = [a for a in native_axes
+                   if str(a.get("kind")) == "cl" or
+                   NS.LC_AXIS_RE.match(str(a.get("param") or ""))]
+        if lc_axes:
+            from . import feature_recompute as FR
+            data["native_sweep"]["lc_fillet"] = FR.lc_fillet_summary(
+                data, str(lc_axes[0].get("param")))
+            data["native_sweep"]["fingerprint"] = NS.fingerprint(
+                data["native_sweep"])
+            ferrs = FR.check_native_features(data, allow_lc=True)
+            if ferrs:
+                raise ValueError("实验 L_c 特征重算失败: " + "; ".join(ferrs[:8]))
+    errs = check_netlist_contract(data, allow_lc=allow_lc)
     if errs:
         raise ValueError("网表合同失败: " + "; ".join(errs))
     return data
@@ -2059,11 +2076,13 @@ EXPORT_CHECKS = {
 }
 
 
-def check_netlist_contract(data: dict) -> list[str]:
+def check_netlist_contract(data: dict, allow_lc: bool = False) -> list[str]:
     """按机器清单跑导出合同；空列表 = 通过。
 
     规则 ID、失败摘要见 ``contract_rules.EXPORT_RULES``。检查实现集中在
     本模块，顺序与清单一致；新增规则必须两边同时登记，测试会对照。
+
+    ``allow_lc`` 只作用于 ``native_sweep`` 的实验 ``cl_0`` 轴；默认仍拒绝。
     """
     if not isinstance(data, dict):
         # E01 之后的所有规则都假设 dict；提前返回避免属性错误掩盖真因。
@@ -2074,7 +2093,7 @@ def check_netlist_contract(data: dict) -> list[str]:
     # 原生扫参不占用 E 规则号：它是 opt-in 的 N 系列合同，只在块存在时校验。
     if "native_sweep" in data:
         from ..toolbox_metal import native_sweep as NS
-        bad.extend(NS.validate(data.get("native_sweep"), data))
+        bad.extend(NS.validate(data.get("native_sweep"), data, allow_lc=allow_lc))
     return bad
 
 

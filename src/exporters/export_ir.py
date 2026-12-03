@@ -268,8 +268,13 @@ def main(argv=None) -> int:
                          "当前取值的 keepouts 保留")
     ap.add_argument("--native-sweep", dest="native_sweep", action="store_true",
                     help="写 opt-in 的 native_sweep 图元配方（臂长/腔长轴，离线生成）")
-    ap.add_argument("--native-axis", choices=("arm", "res_length"), default="arm",
-                    help="原生轴：arm=臂长 arm_i；res_length=腔长 res_length_i")
+    ap.add_argument("--native-axis", choices=("arm", "res_length", "cl"),
+                    default="arm",
+                    help="原生轴：arm=臂长 arm_i；res_length=腔长 res_length_i；"
+                         "cl=实验耦合长度 cl_0（单单元，需 --native-experimental-lc）")
+    ap.add_argument("--native-experimental-lc", dest="native_experimental_lc",
+                    action="store_true",
+                    help="显式允许实验 cl_0 轴（仅单单元 u0；默认仍拒绝）")
     ap.add_argument("--native-unit", default="0",
                     help="原生轴对应的单元号，默认 0；all=全部单元各一条轴")
     ap.add_argument("--native-lo", type=float, default=None,
@@ -377,12 +382,17 @@ def main(argv=None) -> int:
 
     native_axes = None
     native_samples = None
+    is_lc = args.native_axis == "cl"
     if args.native_sweep:
         if res_lengths is None or freqs is not None:
             print("[参数] 原生扫参需要显式 --lengths；--freq/--freqs 不支持")
             return 2
         if plan_range or plan_from is not None:
             print("[参数] 原生扫参与区间桥计划/plan-from 不能同时使用")
+            return 2
+        if is_lc and not args.native_experimental_lc:
+            print("[参数] cl 轴是实验性 L_c 轴，需显式 --native-experimental-lc；"
+                  "默认仍拒绝")
             return 2
         unit_arg = str(args.native_unit).strip().lower()
         if unit_arg == "all":
@@ -398,6 +408,9 @@ def main(argv=None) -> int:
                 print(f"[参数] --native-unit {_u} 越界（units={args.units}）")
                 return 2
             targets = [_u]
+        if is_lc and (args.units != 1 or targets != [0]):
+            print("[参数] 实验 cl 轴第一版只支持单单元 --units 1 --native-unit 0")
+            return 2
         if args.native_anchor is not None and len(targets) > 1:
             print("[参数] --native-anchor 只用于单单元；all 模式请用 --native-span")
             return 2
@@ -422,17 +435,33 @@ def main(argv=None) -> int:
                                res_end_extension=spec.RES_END_EXTENSION,
                                **_anchor_kw)
 
+        def _rebuild_array_cl(cl_um: float):
+            return build_array(args.units, unit_pitch=args.pitch, freqs=None,
+                               coupling_lengths=[f"{cl_um:g}um"],
+                               res_lengths=res_lengths,
+                               bus_width=spec.BUS_WIDTH, bus_gap=spec.BUS_GAP,
+                               pf_opts=pf_opts,
+                               res_length_shorten=spec.RES_LENGTH_SHORTEN,
+                               res_end_extension=spec.RES_END_EXTENSION,
+                               **_anchor_kw)
+
         native_axes = []
         native_samples = {}
         for u in targets:
             comp = design.components[f"u{u}_res"]
             anchor_arm = float(design.parse_value(comp.options["arm_length"])) * 1e3
             anchor_res = spec._to_mm(res_lengths[u]) * 1e3
+            anchor_cl = float(design.parse_value(
+                comp.options["coupling_length"])) * 1e3
             n_arms = int(comp.options.get("n_arms") or 4)
             if args.native_axis == "res_length":
                 anchor = (float(args.native_anchor)
                           if args.native_anchor is not None else anchor_res)
                 step = 4e-4      # Δarm = Δres/4；让臂端落在同一 1e-4 µm 量化格
+            elif is_lc:
+                anchor = (float(args.native_anchor)
+                          if args.native_anchor is not None else anchor_cl)
+                step = None      # cl 轴直接取值，不做臂长量化
             else:
                 anchor = (float(args.native_anchor)
                           if args.native_anchor is not None else anchor_arm)
@@ -448,6 +477,8 @@ def main(argv=None) -> int:
                 return 2
 
             def _snap(value):
+                if step is None:
+                    return round(float(value), 9)
                 return anchor + round((float(value) - anchor) / step) * step
 
             lo, hi = _snap(lo_in), _snap(hi_in)
@@ -465,9 +496,14 @@ def main(argv=None) -> int:
             for value in values:
                 # 直接改臂长选项：右端固定、左端移动，几何严格仿射；
                 # 不走“腔长→臂长”求解，避免求解器 1 nm 容差污染样本。
-                target_arm = (float(value) if args.native_axis == "arm"
-                              else anchor_arm + (float(value) - anchor_res) / n_arms)
-                d = _rebuild_array()
+                if is_lc:
+                    target_arm = anchor_arm + (anchor - float(value)) / n_arms
+                    d = _rebuild_array_cl(float(value))
+                else:
+                    target_arm = (float(value) if args.native_axis == "arm"
+                                  else anchor_arm
+                                  + (float(value) - anchor_res) / n_arms)
+                    d = _rebuild_array()
                 c = d.components[f"u{u}_res"]
                 c.options["arm_length"] = f"{target_arm / 1000.0:.12f}mm"
                 c.rebuild()
@@ -476,7 +512,8 @@ def main(argv=None) -> int:
                                         use_cache=not args.no_cache,
                                         contract_v2=args.contract_v2)
                 samples.append((float(value), sample))
-            native_axes.append({"param": param, "kind": args.native_axis,
+            native_axes.append({"param": param,
+                                "kind": "cl" if is_lc else args.native_axis,
                                 "unit": u, "lo_um": values[0],
                                 "hi_um": values[-1], "anchor_um": anchor})
             native_samples[param] = samples
@@ -488,7 +525,8 @@ def main(argv=None) -> int:
                           plan_edge_um=args.bridge_edge_um,
                           contract_v2=args.contract_v2,
                           native_axes=native_axes,
-                          native_samples=native_samples)
+                          native_samples=native_samples,
+                          allow_lc=bool(is_lc and args.native_sweep))
     if native_axes:
         blk = data.get("native_sweep") or {}
         prims = sum(len(r["primitives"]) for r in blk.get("recipes") or [])
@@ -509,6 +547,10 @@ def main(argv=None) -> int:
             for ax in native_axes:
                 print(f"[native]   {ax['param']} "
                       f"[{ax['lo_um']:g},{ax['hi_um']:g}] 锚 {ax['anchor_um']:g} µm")
+        lc = blk.get("lc_fillet")
+        if lc:
+            print(f"[native] 实验 L_c fillet {lc.get('class')} "
+                  f"目标 {lc.get('anchor_xy')} 表达式 {lc.get('expression')}")
     if plan_from is not None:
         merge_plan_bundle(data, plan_from)
         fp = (data["bridges"].get("plan") or {}).get("fingerprint", "")
