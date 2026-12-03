@@ -2074,7 +2074,10 @@ def check_netlist_contract(data: dict) -> list[str]:
     # 原生扫参不占用 E 规则号：它是 opt-in 的 N 系列合同，只在块存在时校验。
     if "native_sweep" in data:
         from ..toolbox_metal import native_sweep as NS
+        from . import feature_recompute as FR
         bad.extend(NS.validate(data.get("native_sweep"), data))
+        # 锚点 features 必须能从实例参数重算；非锚点样本重算不得崩溃。
+        bad.extend(FR.check_native_features(data))
     return bad
 
 

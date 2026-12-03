@@ -32,6 +32,7 @@ from pathlib import Path
 
 from Qaotu.src import spec
 from Qaotu.src.exporters import export_ir
+from Qaotu.src.exporters import feature_recompute as FR
 from Qaotu.src.tests.arch_hooks import load_build_hfss, run_as_script
 from Qaotu.src.toolbox_metal import native_sweep as NS
 
@@ -515,6 +516,20 @@ def test_recipe_geometry_matches_sheets_at_anchor():
         want = Polygon(ring)
         sym = got.symmetric_difference(want).area
         assert sym <= 1.0, f"{rec_name}: 配方与 sheets 对称差 {sym:.6f} µm²"
+
+
+def test_arm_samples_keep_features_at_anchor():
+    """真实导出对照：arm ±25 µm 的 5 个样本，features 与锚点逐字节相同。
+
+    短接端在耦合段近端、23° 在第一转弯，二者都在臂端上游；Cbit/PF 不动。
+    这里用导出端产物互相比较，再用特征重算离线层复核（不读写死 xy）。
+    """
+    anchor, _, samples = _fixture()
+    ref = anchor["features"]
+    assert len(ref) == 21
+    for value, net in samples:
+        assert net["features"] == ref, value
+        assert FR.feature_drift_errors(net) == [], value
 
 
 def test_native_cut_tip_matches_fillet_feature():
