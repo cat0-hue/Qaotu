@@ -21,6 +21,10 @@ disable-model-invocation: true
 - 多步、跨文件、要试错的活派代理；独立 worktree 或命名分支。模型和
   effort 按 `~/.claude/rules/pstack-models.md`。
 - 代理回来先看 diff、自己跑验证，不采信自报。跑偏立即打断，一句话纠正。
+- 派代理的任务书必须写“提前 handoff”：只要产物能构建，就先写
+  `src/out/_verify/scratch/<task>-handoff/`（`build_hfss.py` + 网表 +
+  `HANDOFF.md` + sha256），立刻把路径报给 Rhys 去内网建模；然后继续补测试
+  和收尾，不要等全部完成才给。代理不能因为还没收尾就压着可构建的文件。
 - 修完追问根因，不接受“已经好了”作为解释。
 
 ## 内网与门禁
