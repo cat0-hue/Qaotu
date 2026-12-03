@@ -32,6 +32,7 @@ from pathlib import Path
 
 from Qaotu.src import spec
 from Qaotu.src.exporters import export_ir
+from Qaotu.src.exporters import feature_recompute as FR
 from Qaotu.src.tests.arch_hooks import load_build_hfss, run_as_script
 from Qaotu.src.toolbox_metal import native_sweep as NS
 
@@ -517,6 +518,20 @@ def test_recipe_geometry_matches_sheets_at_anchor():
         assert sym <= 1.0, f"{rec_name}: 配方与 sheets 对称差 {sym:.6f} µm²"
 
 
+def test_arm_samples_keep_features_at_anchor():
+    """真实导出对照：arm ±25 µm 的 5 个样本，features 与锚点逐字节相同。
+
+    短接端在耦合段近端、23° 在第一转弯，二者都在臂端上游；Cbit/PF 不动。
+    这里用导出端产物互相比较，再用特征重算离线层复核（不读写死 xy）。
+    """
+    anchor, _, samples = _fixture()
+    ref = anchor["features"]
+    assert len(ref) == 21
+    for value, net in samples:
+        assert net["features"] == ref, value
+        assert FR.feature_drift_errors(net) == [], value
+
+
 def test_native_cut_tip_matches_fillet_feature():
     """native cut 的 23° 尖角落在 features.tip_23deg 上，误差 < 1 nm。"""
     from shapely.geometry import Point, Polygon
@@ -657,6 +672,67 @@ def test_render_check_native_rejects_bad_blocks():
     assert bh._apply_native_variables(static)["native"] is False
 
 
+def test_check_native_rejects_empty_seeds_and_fingerprint():
+    """空 bridges.seeds 与 native_sweep 指纹不符都必须红（O-B2）。"""
+    netlist, _, _ = _fixture()
+    bh = load_build_hfss()
+
+    def empty_seeds(d):
+        d["bridges"]["seeds"] = []
+
+    def bad_fp(d):
+        d["native_sweep"]["fingerprint"] = "sha256:deadbeef"
+
+    for name, fn in (("空 seeds", empty_seeds), ("指纹不符", bad_fp)):
+        errs = bh.check_native(_mutate(netlist, fn))
+        assert errs, f"{name} 应被 check_native 拒绝"
+    assert any("seeds" in e for e in bh.check_native(_mutate(netlist, empty_seeds)))
+    assert any("fingerprint" in e for e in bh.check_native(_mutate(netlist, bad_fp)))
+
+
+def test_check_native_full_footprint_negative():
+    """y / b / c / d 与桥墩位置任一越界都必须红（O-B1）。"""
+    netlist, _, _ = _fixture()
+    bh = load_build_hfss()
+    key = next(str(s["size_key"]) for s in netlist["bridges"]["seeds"]
+               if s.get("unit") is not None and int(s.get("n") or 0) > 0)
+
+    def bad_y(d):
+        sd = next(s for s in d["bridges"]["seeds"]
+                  if s.get("unit") is not None and s.get("seed"))
+        sd["seed"]["y_um"] += 5000.0
+
+    def bad_b(d):
+        d["bridges"]["sizes"][key]["b"] = 10.0
+
+    def bad_c(d):
+        d["bridges"]["sizes"][key]["c"] = 100.0
+
+    def bad_d(d):
+        d["bridges"]["sizes"][key]["d"] = 100.0
+
+    def bad_post(d):
+        rec = next(r for r in d["native_sweep"]["recipes"]
+                   if r.get("frame") == "global" and r.get("duplicate"))
+        plate = rec["primitives"][0]
+        box = next(p for p in rec["primitives"] if p.get("type") == "box")
+        # 把下桥墩抬进顶板中心线，直段落 footprint。
+        box["origin"][1] = (f"({plate['origin'][1]}) + "
+                            f"{0.5 * float(plate['size'][1]):g}")
+
+    expect = {
+        "y 移到 5 mm 外": (bad_y, ("y off run centerline", "anchor y")),
+        "板宽 b 过小": (bad_b, ("plate size", "装不下")),
+        "桥墩 c 过大": (bad_c, ("post size", "装不下")),
+        "桥墩 d 过大": (bad_d, ("post size", "超过顶板")),
+        "桥墩进入走线": (bad_post, ("post outside plate", "post overlaps trace")),
+    }
+    for name, (fn, needles) in expect.items():
+        errs = bh.check_native(_mutate(netlist, fn))
+        assert errs, f"{name} 应被 check_native 拒绝"
+        assert any(any(n in e for n in needles) for e in errs), (name, errs[:4])
+
+
 # ---------------------------------------------------------------- parity
 def test_export_render_parity():
     bh = load_build_hfss()
@@ -736,6 +812,107 @@ def test_check_native_and_dry_run_cli():
         r = _run_build(static_path, "--check-native")
         assert r.returncode == 0, r.stdout + r.stderr
         assert "没有 native_sweep" in r.stdout
+
+
+def _policy_kind(errs) -> set[str]:
+    """把三份实现的 L_c 报错归到同一套分类。"""
+    text = " | ".join(str(e) for e in errs)
+    kinds = set()
+    if "forbidden by default" in text:
+        kinds.add("default")
+    if "l_c.allowed=true" in text:
+        kinds.add("missing_allowed")
+    if "l_c.validated_by" in text:
+        kinds.add("missing_validated_by")
+    if ("invalid axis name" in text or "非法" in text
+            or "必须形如" in text):
+        kinds.add("unsupported")
+    return kinds
+
+
+def test_l_c_policy_three_way_parity():
+    """build_block / validate / check_native 对 L_c 走同一门禁。
+
+    默认拒绝；``NATIVE_L_C_ALLOWED`` 为真时仍要求 ``l_c.allowed`` 与
+    ``l_c.validated_by``；条件齐全后三处都落到“轴名不受支持”，而不是
+    某一份实现静默放行。不打开 L_c 几何。
+    """
+    netlist, _, samples = _fixture()
+    bh = load_build_hfss()
+    good_block = copy.deepcopy(netlist["native_sweep"])
+    assert good_block["policy"]["l_c_allowed"] is False
+
+    def build_axis(extra=None):
+        axis = {"param": "L_c", "kind": "arm", "unit": 0,
+                "lo_um": 190.0, "hi_um": 240.0, "anchor_um": 200.0}
+        if extra:
+            axis.update(extra)
+        return axis
+
+    def build_errors(axis):
+        try:
+            NS.build_block(copy.deepcopy(netlist), {"L_c": samples}, [axis])
+        except NS.NativeError as exc:
+            return [str(exc)]
+        raise AssertionError("build_block 应拒绝 L_c 轴")
+
+    def validate_errors(block):
+        return NS.validate(copy.deepcopy(block), copy.deepcopy(netlist))
+
+    def render_errors(block):
+        data = copy.deepcopy(netlist)
+        data["native_sweep"] = copy.deepcopy(block)
+        return bh.check_native(data)
+
+    def mutate_block(axis_extra, policy):
+        block = copy.deepcopy(good_block)
+        ax = block["axes"][0]
+        ax["param"] = "L_c"
+        ax["kind"] = "arm"
+        ax.update(axis_extra)
+        block["policy"]["l_c_allowed"] = policy
+        return block
+
+    cases = [
+        # (案例名, axis 附加字段, spec 开关, 块策略, 期望分类)
+        ("默认", None, False, False, {"default"}),
+        ("缺 l_c.allowed", None, True, True, {"missing_allowed"}),
+        ("缺 validated_by",
+         {"l_c": {"allowed": True}}, True, True, {"missing_validated_by"}),
+        ("条件齐全但轴不支持",
+         {"l_c": {"allowed": True, "validated_by": "O-L1"}},
+         True, True, {"unsupported"}),
+    ]
+    old = spec.NATIVE_L_C_ALLOWED
+    try:
+        for name, extra, flag, policy, want in cases:
+            spec.NATIVE_L_C_ALLOWED = flag
+            axis = build_axis(extra)
+            block = mutate_block(extra or {}, policy)
+            got = [build_errors(axis), validate_errors(block),
+                   render_errors(block)]
+            kinds = [_policy_kind(g) for g in got]
+            for impl, kind in zip(("build_block", "validate", "check_native"),
+                                  kinds):
+                assert kind == want, f"{name}: {impl} 分类 {kind} != {want}"
+            if want == {"default"}:
+                assert any("NATIVE_L_C_ALLOWED=False" in e for e in got[0])
+    finally:
+        spec.NATIVE_L_C_ALLOWED = old
+
+    # 两份自包含实现的门禁逐字一致（含放行时的 None）。
+    for axis in ({"param": "L_c"}, build_axis(),
+                 build_axis({"l_c": {"allowed": True}}),
+                 build_axis({"l_c": {"allowed": True, "validated_by": "O-L1"}})):
+        for allowed in (False, True):
+            assert (NS.l_c_policy_error("L_c", axis, allowed)
+                    == bh.native_l_c_policy_error("L_c", axis, allowed))
+
+    # 默认块（非 L_c）在三处都通过。
+    spec.NATIVE_L_C_ALLOWED = old
+    assert NS.validate(copy.deepcopy(netlist["native_sweep"]),
+                       copy.deepcopy(netlist)) == []
+    assert bh.check_native(copy.deepcopy(netlist)) == []
 
 
 if __name__ == "__main__":

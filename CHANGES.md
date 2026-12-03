@@ -35,6 +35,98 @@
   （4 个图元面 / 7 个图元 / 24 个后倒角点）。扇形是否圆、Q pad 是否闭合、
   后倒角是否落在正确顶点仍需内网建模确认。
 
+## 2026-12-03 门禁分组与表示结构门禁
+
+- `tests/run_all.py` 新增 `GROUPS` 与 `CHANGE_GROUPS`：
+  - `--group native etch` 只跑指定组；`--list-groups` 列组；
+  - `--changed` 按当前工作树改动路径选组，未匹配的代码改动回退全量，
+    只改 `docs/` 跳过；
+  - 新增 `test_structure_representation` 到 `QUICK`（共 25 个快套件）。
+- 新增 `tests/test_structure_representation.py`：只锁实例表示结构，
+  不锁数值。
+  - `segments`：id/kind/role 顺序、`already_radiused`；
+  - `sheets`：name/member/subtract、逐段类型顺序；
+  - `local_contours`：row/subtract、环数、每个环的外环/内环顶点数；
+  - 三份默认交付的 golden；值变化（平移、改宽）不触发；
+    拆线、弧换线、`sheets` 重排、`local_contours` 换 `sheets` 都必须红。
+- `tests/test_suite_registry.py` 增加归组检查：组只能引用已注册套件、
+  每个套件至少归一组、`CHANGE_GROUPS` 只引用已定义组、路径选择符合预期。
+- 新增 `docs/netlist-path/19-gate-groups.md`，记录“改动 → 组 → 套件”。
+- 默认交付、渲染计划和三份哈希不变。
+
+## 2026-12-03 特征点重算离线层（O-F1/F2/F3）
+
+- 新增 `src/exporters/feature_recompute.py`：从实例参数/几何重算网表
+  `features`，不读已写死的绝对 `xy`。
+  - `recompute_features(netlist, axis, value_um)` 支持 `arm_i` /
+    `res_length_i`；`res_length` 的臂长按 `Δarm = Δres/n_arms` 派生，
+    锚点腔长取 `native_sweep.axes[].anchor_um` 或显式参数。`L_c`/耦合轴
+    仍直接报错。
+  - `feature_drift_errors` 逐项对照重算值与网表写死值（≤1e-6 µm），
+    手改 `xy`/owner 会报出具体下标。
+  - `check_native_features`：`native_sweep` 存在时校验锚点一致、包络两端
+    重算不崩溃且特征类计数不变；旧网表（无 `native_sweep`）直接通过。
+  - `movement_table` / `compare_features` 输出每类特征的最大位移。
+- `exporters/netlist.py` 的 `check_netlist_contract` 在 `native_sweep`
+  存在时追加 `check_native_features`。默认导出没有该块，路径与字节不变。
+- 实测：默认 u10 的 82 点锚点重算残差 0（逐项 ≤1e-6 µm）。`arm_i` /
+  `res_length_i` 包络内 7 类特征全部不动（各 10 个单元、每轴两端）：
+
+  | class | n | max Δx | max Δy |
+  |:--|--:|--:|--:|
+  | `res_shorted_end_ground` | 20 | 0 | 0 |
+  | `cbit_gap_CD` | 20 | 0 | 0 |
+  | `tip_23deg` | 10 | 0 | 0 |
+  | `stub_tip_ground` | 8 | 0 | 0 |
+  | `stub_tip_metal` | 8 | 0 | 0 |
+  | `stub_base_gap_CD` | 8 | 0 | 0 |
+  | `pf_metal_AB` | 8 | 0 | 0 |
+
+  原因：短接端在耦合段近端、23° 在第一转弯缝外沿，二者都在臂端上游；
+  Cbit/PF 不随谐振器臂长移动。
+- 测试：新增 `tests/test_feature_recompute.py`（10 例），已登记
+  `run_all.QUICK`；`tests/test_native_sweep.py` 增加真实导出对照
+  （arm ±25 µm 的 5 个样本 features 与锚点逐字节相同）。覆盖锚点一致性、
+  类计数、几何驱动、轴两端、手改检出、`native_sweep` 门禁、`L_c` 拒绝、
+  输入不被修改。
+- 未做：实时渲染重算/重倒角、`L_c` 条件轴、G2/G3 内网验证。
+
+## 2026-12-03 桥检查补全 footprint：x/y/b/c/d、座数/指纹重算、seed_cs 与设计指纹
+
+- `out/build_hfss.py` 的 `check_plan` / `check_native` 现在按整座桥复查：
+  顶板 x/y 跨度、板宽 `b`、桥墩 `c/d` 与 `s`；板与桥墩必须在当前窗口/
+  运行段外，`b` 要覆盖宿主槽宽，桥墩内沿不得进入走线。
+- `check_plan` 从 `bridges.seeds` 重算 bus/stub/arm/total 座数与
+  `plan.fingerprint`，空 `seeds` 直接红；核对 `plan.seats.total`，
+  并要求当前设计的每个单元都有臂桥种子（template 只含 u0 时会红）。
+- `bridges.seeds` 与 `splice.seed_cs` 逐条交叉核对；`merge_plan_bundle`
+  随新 seeds 重写 `seed_cs`，并用 `design_fingerprint` 校验锚点与当前
+  设计拓扑一致，4 支节锚点套到 2 支节设计等不一致会拒绝。
+- 原生 `check_native` 同步：重算 `native_sweep.fingerprint`、拒绝空
+  `bridges.seeds`、要求 2 个桥墩 box 的完整 footprint；
+  `toolbox_metal/native_sweep.py` 的 `validate` 保持对等。
+- 负向测试：`tests/test_bridge_range_plan.py` 覆盖空 seeds、座数、指纹、
+  seed_cs、y/b/c/d 越界、template 缺单元、plan-from 设计不一致；
+  `tests/test_native_sweep.py` 覆盖空 seeds、指纹、y/b/c/d 与桥墩越界。
+- 默认导出/渲染不变：三份交付网表哈希与 571 座不变。
+## 2026-12-03 `L_c` 实测验与三处原生策略统一
+
+- 真实导出 u0 的 `cl=190/200/240`（其余单元 200）并做逐项 diff：
+  `L_c` 只平移 `u0_res` 的实例原点、trace/cut 段和
+  `res_shorted_end_ground`；Cbit/Flip/Moat 的实例位置、`local_contours`、
+  `chips`、`ports` 与全部 11 组 `merged_etches` 逐字节不变；`tip_23deg`
+  不动。doc 15 §3.2/§7 的“平移 Cbit/Flip/Moat、移动合并组”偏大。
+  对照导出十个单元同时 240：总线 177→175、总座 569；只改 u0 时仍是 571。
+- `build_block`、`validate`、`build_hfss.check_native` 改为同一门禁：
+  默认拒绝；`NATIVE_L_C_ALLOWED` 为真且轴带 `l_c.allowed=true` 与非空
+  `l_c.validated_by` 才放行门禁。`build_block` 在 `native_sweep` 块写
+  `policy.l_c_allowed`（默认 `false`）。放行门禁不等于支持 `L_c` 轴，
+  三处随后都按轴名不受支持拒绝。
+- 新增 `tests/test_native_sweep.py::test_l_c_policy_three_way_parity`，
+  四类输入在三处得到同一分类；套件仍 18 项全过。
+- `L_c` 未开放；默认导出、三份交付哈希与 571 座不变。审计细节见
+  `docs/netlist-path/18-lc-audit.md`。
+
 ## 2026-12-03 装配/导出：通用实例级镜像变换（opt-in）
 
 - 新增 `src/toolbox_metal/frame_transform.py`：`mirror_x` 实例级 frame

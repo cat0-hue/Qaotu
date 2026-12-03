@@ -42,6 +42,8 @@ set PYTHONPATH=projects;.
     --lengths 4.248177mm,... --couplings 200um,... --bridge-state no
 .venv\Scripts\python.exe projects\Qaotu\src\tests\test_geometry.py
 .venv\Scripts\python.exe projects\Qaotu\src\tests\test_regressions.py
+.venv\Scripts\python.exe projects\Qaotu\src\tests\run_all.py --changed   rem 按改动选门禁组
+.venv\Scripts\python.exe projects\Qaotu\src\tests\run_all.py --group native etch
 ```
 
 `out/panel.py` must keep working from a bare `out/` copy (no QM, no repo):
@@ -75,8 +77,14 @@ python check_model.py
 - `out/*netlist*.json` are generated deliverables; never hand-edit them. Static files in `out/`: `build_hfss.py`, `check_model.py`, `panel.py`, `建模助手.bat`.
 - `TURN_FILLET=25 µm` is the waveguide bend radius, not the 1.5 µm fillet.
 - Fillet policy: fillet is declared as feature classes in the netlist `splice.fillet`; the renderer applies it after unite. PF A/B and Cbit A/B stay geometry-side.
+- 桥离线检查：`out/build_hfss.py` 的 `check_plan` / `check_native` 必须按整座桥
+  footprint 复查（x/y、板宽 `b`、桥墩 `c/d`），不能只看 x。区间网表还要从
+  `bridges.seeds` 重算座数与指纹、交叉核对 `splice.seed_cs`；`--plan-from`
+  的锚点与当前设计拓扑不一致（4 支节/2 支节、单元数不同）会被
+  `design_fingerprint` 拒绝。默认导出仍是 `version: 1`、三份哈希、571 座。
 - Cbit 蚀刻图元配方原型在 `toolbox_metal/cbit_pad_recipe.py`：圆 + 两个圆角矩形，**opt-in**，未接入导出/渲染；离线验收见 `tests/test_cbit_pad_recipe.py`（最大偏差 ≤0.05 µm、`cbit_gap_CD` 特征点差 ≤0.01 µm，不过回退现有 528 点轮廓）。
 - Flip Q 层金属图元面在 `toolbox_metal/flip_sector_recipe.py`，由 `export --flip-primitives` 开启：`Q_pad` = 圆盘 + 两片 pie 扇形 + 45° 引线 polyline，`C1_x` = annulus 扇环；网表写实例级 `metal_primitives`，渲染端逐面 unite 后按 `fillet_points` 做 1.5 µm HFSS 后倒角。默认关闭，三份交付网表不变；验收见 `tests/test_flip_sector_recipe.py`。
+- **`L_c` policy:** `build_block` (`toolbox_metal/native_sweep.py`), `validate` (same file) and `build_hfss.check_native` share one gate: default reject (`spec.NATIVE_L_C_ALLOWED=False`); a conditional axis needs `l_c.allowed=true` + non-empty `l_c.validated_by`. `build_block` writes `native_sweep.policy.l_c_allowed`; the renderer copy is self-contained and reads only that field. Keep the two gate functions byte-identical; `tests/test_native_sweep.py::test_l_c_policy_three_way_parity` guards all three. Gate-passing still does not mean the `L_c` axis is supported—axis-name/geometry checks remain separate.
 - `build_hfss.py` fillet order is fixed: construct → hygiene → subtract → unite → fillet → PEC → ports → bridges.
 - AOCI does not cover `qiskit-metal-main`; use `ARCHITECTURE.md` and the source, not `aoci.code.txt`, for Qaotu state.
 - Keep generated logs/PNGs and `out/*netlist*.json` out of git unless they are the checked-in deliverable.
@@ -91,6 +99,8 @@ python check_model.py
 | 离线套件清单只在 `tests/run_all.py` 的 `QUICK`/`SLOW` 维护 | 架构：SKILL/runbook 只引用命令，不再复制清单 |
 | 改代码的提交必须同时更新 `CHANGES.md` | `tests/test_changelog_sync.py`（查 HEAD 提交的文件清单） |
 | 新增测试必须注册进 `run_all` 或写进 `EXEMPT` 并给理由 | `tests/test_suite_registry.py`（扫 `test_*.py` 对照清单） |
+| 门禁按改动类型分组，不一股脑跑全量；每个套件至少归一组 | `tests/run_all.py` 的 `GROUPS`/`CHANGE_GROUPS`；`--changed`/`--group`/`--list-groups`；`tests/test_suite_registry.py` 检查归组覆盖 |
+| 实例表示结构（segments/sheets/local_contours 的种类、顺序、数量）不能悄悄变；只改数值不触发 | `tests/test_structure_representation.py`（三份交付 golden + 拆线/弧换线/重排/换表示负向自证） |
 | 特性与修复在命名分支上，main 只通过合并推进 | 流程约束，代理任务必须写明分支（无静态检查） |
 | `etches` 条目是 `(名字, 组)` 元组，消费前用 `_etch_names` | `tests/test_source_guards.py` |
 | 文档、注释、commit message 用中文 | 流程约束 |

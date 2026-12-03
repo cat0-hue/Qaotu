@@ -105,6 +105,7 @@ set PYTHONPATH=..;../..
 | [14-bridge-cache.md](14-bridge-cache.md) | 桥布局缓存：key、存储、命中行为与验证 |
 | [15-contract-v2.md](15-contract-v2.md) | 合同 v2 设计：声明式器件接入与原生 AEDT 扫参 |
 | [16-modeling-inventory.md](16-modeling-inventory.md) | u10 每一部分怎么建模：网表形态、渲染操作、实测点数与原生图元迁移建议 |
+| [19-gate-groups.md](19-gate-groups.md) | 门禁按改动类型分组：改什么跑哪组、表示结构门禁、`--changed` 用法 |
 | [inspect_netlist.py](inspect_netlist.py) | 离线检查器 |
 | [manifest.tsv](manifest.tsv) | 文件清单：层、角色、行数、是否生成 |
 

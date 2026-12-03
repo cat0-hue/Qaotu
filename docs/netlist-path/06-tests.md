@@ -4,6 +4,9 @@
 （`QAOTU_RUN_AEDT=1` 才启动 AEDT）。所有测试都能当脚本直接跑，
 输出 `OK / FAIL / SKIP` 与 `RESULT:`。
 
+按改动类型选组（不一股脑跑全量）见
+[19-gate-groups.md](19-gate-groups.md)：`run_all.py --changed` / `--group`。
+
 ```bat
 cd /d D:\quibte_aotu\qiskit-metal-main\projects\Qaotu
 set PYTHONPATH=..;../..

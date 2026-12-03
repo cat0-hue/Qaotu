@@ -129,9 +129,24 @@
   （u0..u9 各 17 座，共 170）。
 - 渲染端 `build --native-build` 按实例顺序建全部 `u*_res`，跳过配方
   覆盖的 trace/cut sheets 与 40 颗臂桥种子；失败即停。
-- `L_c` 轴仍拒绝；G3 未开放。
+- `L_c` 轴仍拒绝；`build_block` / `validate` / `check_native` 共用同一门禁，
+  块内 `policy.l_c_allowed=false`（`NATIVE_L_C_ALLOWED=False`）；G3 未开放。
+  实测验与“只动 `uN_res`、不动 Cbit/Flip/Moat/合并负片”的结论见
+  `docs/netlist-path/18-lc-audit.md`。
 
-## 3.2 单单元镜像（opt-in）
+## 3.2 桥离线检查（区间 / 原生）
+
+- `build_hfss.py --check-plan` 从 `bridges.seeds` 重算 bus/stub/arm/total
+  座数与 `plan.fingerprint`，空 seeds 拒绝；`bridges.seeds` 与
+  `splice.seed_cs` 必须逐条一致。
+- `--check-native` 重算 `native_sweep.fingerprint`，空 `bridges.seeds`
+  拒绝；桥配方必须有 2 个桥墩 box。
+- 两条检查都按整座桥 footprint 复查窗口/运行段：x/y、板宽 `b`、桥墩
+  `c/d`；`b` 覆盖宿主槽宽、桥墩内沿不进入走线。
+- 默认导出不变：`version: 1`、`variables: {}`、57 颗种子 / 571 座、
+  三份交付网表 sha256 与上表一致。
+
+## 3.3 单单元镜像（opt-in）
 
 默认导出不启用；下面参数只在显式 `--unit-mirror x --mirror-units` 时生效。
 镜像在导出端只应用一次：选定单元的谐振器 / Cbit / FlipUnit / Moat 作为
@@ -172,7 +187,7 @@
 
 镜像布局的视觉与连接需内网建模确认；离线只证明几何/合同。
 
-## 3.3 Flip Q 层金属图元面（opt-in）
+## 3.4 Flip Q 层金属图元面（opt-in）
 
 默认导出仍是 4 行金属 `local_contours`（Q_pad 1339 点、C1 各 249/250 点）。
 显式 `--flip-primitives` 才把 Q_pad / C1_2 / C1_3 / C1_4 写成实例级
@@ -208,7 +223,7 @@
 
 | 文件 | 大小 (B) | SHA256 |
 |:--|--:|:--|
-| `build_hfss.py` | 261,787 | `a0271c25c11e09d8c97285b91704ef83a911b6020adf6c49de1f56eaa6450115` |
+| `build_hfss.py` | 277,532 | `d38aa990860d235368a8ac2c7745df9c8067069ece00ffa249cdcb657d6673d5` |
 | `check_model.py` | 8,427 | `C296319E32A95C24A691F7ACA8578FD3F3B6F017B63A4B6BEEECBD571449C3B9` |
 
 正式建模参数：

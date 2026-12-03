@@ -66,6 +66,36 @@ AXIS_PARAM_RE = re.compile(r"^(arm|res_length)_(\d+)$")
 COUPLING_NAME_RE = re.compile(
     r"(coupling|clength|\bcl\b|l_c(oup)?|coupling_length)", re.I)
 
+
+def l_c_policy_error(param: str, axis: dict, allowed: bool) -> str | None:
+    """``L_c``/耦合轴的统一门禁；非耦合轴返回 ``None``。
+
+    ``build_block`` / ``validate`` / ``build_hfss.check_native`` 共用同一
+    判定：默认拒绝；只有 ``NATIVE_L_C_ALLOWED`` 为真且轴上带
+    ``l_c.allowed=true`` 与非空 ``l_c.validated_by`` 时才放行门禁。
+    放行门禁不等于 v2.0 支持该轴——轴名/几何支持仍是独立的检查。
+    """
+    if not COUPLING_NAME_RE.search(param) or AXIS_PARAM_RE.match(param):
+        return None
+    if not allowed:
+        return (f"{param}: L_c axis forbidden by default "
+                "(NATIVE_L_C_ALLOWED=False)")
+    cond = axis.get("l_c") if isinstance(axis, dict) else None
+    if not isinstance(cond, dict) or cond.get("allowed") is not True:
+        return f"{param}: L_c conditional axis requires l_c.allowed=true"
+    if not str(cond.get("validated_by") or "").strip():
+        return (f"{param}: L_c conditional axis requires non-empty "
+                "l_c.validated_by")
+    return None
+
+
+def _l_c_allowed(block: dict) -> bool:
+    """导出端判定：spec 开关与块内策略声明都必须为真。"""
+    policy = block.get("policy") if isinstance(block, dict) else None
+    return bool(spec.NATIVE_L_C_ALLOWED
+                and isinstance(policy, dict)
+                and policy.get("l_c_allowed") is True)
+
 _TOKEN_RE = re.compile(
     r"\s*(?:(\d+(?:\.\d+)?)|([A-Za-z_][A-Za-z0-9_]*)|([-+*/()]))")
 _PREC = {"+": 1, "-": 1, "*": 2, "/": 2}
@@ -722,12 +752,13 @@ def build_block(anchor: dict, samples: dict, axes: list[dict],
 
     for axis in axes:
         param = str(axis.get("param") or "")
+        policy_err = l_c_policy_error(param, axis, spec.NATIVE_L_C_ALLOWED)
+        if policy_err:
+            errors.append(policy_err)
+            continue
         m = AXIS_PARAM_RE.match(param)
         if not m:
-            if COUPLING_NAME_RE.search(param):
-                errors.append(f"轴 {param!r} 是 L_c/耦合轴，v1 禁止原生")
-            else:
-                errors.append(f"轴名 {param!r} 必须形如 arm_i / res_length_i")
+            errors.append(f"轴名 {param!r} 必须形如 arm_i / res_length_i")
             continue
         kind, unit_s = m.group(1), int(m.group(2))
         unit = int(axis.get("unit", unit_s))
@@ -901,6 +932,7 @@ def build_block(anchor: dict, samples: dict, axes: list[dict],
         "seats": {"unit": unit_seats, "total": total_seats},
         "bridge_edge_um": round(edge, 6),
         "audit": {k: _digest(anchor_inv.get(k)) for k in INVARIANTS},
+        "policy": {"l_c_allowed": bool(spec.NATIVE_L_C_ALLOWED)},
         "outside": "reexport",
     }
     block["fingerprint"] = fingerprint(block)
@@ -1028,10 +1060,30 @@ def _find_metal_rect(recipes: list[dict], owner: str, run_edge) -> dict | None:
                  if p.get("name") == name), None)
 
 
+def _bridge_size_errors(key, size) -> list[str]:
+    """桥尺寸自洽：桥墩 d 在顶板 a 内、桥墩 s/2+c 在顶板 b 内。"""
+    try:
+        a = float(size["a"])
+        b = float(size["b"])
+        c = float(size["c"])
+        d = float(size["d"])
+        s = float(size["s"])
+    except (KeyError, TypeError, ValueError):
+        return [f"bridges.sizes 缺 {key} 的 a/b/c/d/s"]
+    errs = []
+    if min(a, b, c, d, s) <= 0:
+        errs.append(f"桥型 {key}: a/b/c/d/s 必须为正")
+    if a + 1e-6 < d:
+        errs.append(f"桥型 {key}: 桥墩 d={d:g} 超过顶板 a={a:g}")
+    if b + 1e-6 < s + 2.0 * c:
+        errs.append(f"桥型 {key}: 顶板 b={b:g} 装不下桥墩 s={s:g}+2c={2.0 * c:g}")
+    return errs
+
+
 def _check_bridge_footprint(rec: dict, values: dict, netlist: dict,
                             recipes: list[dict], axis_ranges: dict,
                             edge: float, errors: list):
-    """包络两端：座数不变，桥板仍在宿主直段内，y 在中心线上。"""
+    """包络两端：座数不变，整座 footprint（x/y、b、c/d）仍在宿主直段内。"""
     dup = rec.get("duplicate") or {}
     n = int(dup.get("count") or 0)
     vec = dup.get("vector") or []
@@ -1042,14 +1094,23 @@ def _check_bridge_footprint(rec: dict, values: dict, netlist: dict,
     if rect is None:
         errors.append(f"桥 {rec.get('name')}: 找不到宿主直段矩形")
         return
-    sizes = ((netlist.get("bridges") or {}).get("sizes") or {}).get(
-        str(rec.get("size_key")))
+    size_key = str(rec.get("size_key"))
+    sizes = ((netlist.get("bridges") or {}).get("sizes") or {}).get(size_key)
     if sizes is None:
-        errors.append(f"桥 {rec.get('name')}: bridges.sizes 缺 {rec.get('size_key')}")
+        errors.append(f"桥 {rec.get('name')}: bridges.sizes 缺 {size_key}")
         return
+    errors.extend(_bridge_size_errors(size_key, sizes))
     a = float(sizes.get("a") or 0.0)
     b = float(sizes.get("b") or 0.0)
+    c = float(sizes.get("c") or 0.0)
+    d = float(sizes.get("d") or 0.0)
     plate = rec["primitives"][0]
+    boxes = [p for p in (rec.get("primitives") or [])
+             if isinstance(p, dict) and p.get("type") == "box"]
+    if len(boxes) != 2:
+        errors.append(f"桥 {rec.get('name')}: footprint 需要 2 个桥墩 box，"
+                      f"实际 {len(boxes)}")
+        return
     owner = rec.get("owner") or ""
     inst = next((i for i in netlist.get("instances") or []
                  if isinstance(i, dict) and i.get("name") == owner), None)
@@ -1072,25 +1133,60 @@ def _check_bridge_footprint(rec: dict, values: dict, netlist: dict,
                 oh = eval(rect["size"][1], vals)
                 px = eval(plate["origin"][0], vals)
                 py = eval(plate["origin"][1], vals)
+                pw = eval(plate["size"][0], vals)
+                ph = eval(plate["size"][1], vals)
                 pitch = eval(vec[0], vals) if isinstance(vec[0], str) else float(vec[0])
-            except NativeError as exc:
+                post = [(eval(box["origin"][0], vals),
+                         eval(box["origin"][1], vals),
+                         eval(box["size"][0], vals),
+                         eval(box["size"][1], vals)) for box in boxes]
+            except (NameError, SyntaxError, TypeError, ZeroDivisionError) as exc:
                 errors.append(f"桥 {rec.get('name')} @{value}: {exc}")
                 continue
+            if abs(pw - a) > 1e-6 or abs(ph - b) > 1e-6:
+                errors.append(f"桥 {rec.get('name')} @{value}: 顶板尺寸 "
+                              f"{pw:g}x{ph:g} 与 sizes a/b {a:g}x{b:g} 不符")
+            for bx, by, bw, bh in post:
+                if abs(bw - d) > 1e-6 or abs(bh - c) > 1e-6:
+                    errors.append(f"桥 {rec.get('name')} @{value}: 桥墩尺寸 "
+                                  f"{bw:g}x{bh:g} 与 sizes d/c {d:g}x{c:g} 不符")
             left, right = ox, ox + ow
             run_y = oy + 0.5 * oh
-            for k in range(n):
-                x = px + 0.5 * a + k * pitch
-                if x - 0.5 * a < left + edge - 1e-3:
-                    errors.append(
-                        f"桥 {rec.get('name')} @{value}: 座 {x:.2f} 左净距 < {edge:g}")
-                    break
-                if x + 0.5 * a > right - edge + 1e-3:
-                    errors.append(
-                        f"桥 {rec.get('name')} @{value}: 座 {x:.2f} 右净距 < {edge:g}")
-                    break
-            if abs(py + 0.5 * b - run_y) > 1e-6:
+            plate_y0, plate_y1 = py, py + ph
+            yc = py + 0.5 * ph
+            if abs(yc - run_y) > 1e-6:
                 errors.append(
                     f"桥 {rec.get('name')} @{value}: y 不在宿主中心线 {run_y:.3f}")
+            for bx, by, bw, bh in post:
+                if by < plate_y0 - 1e-6 or by + bh > plate_y1 + 1e-6:
+                    errors.append(
+                        f"桥 {rec.get('name')} @{value}: 桥墩超出顶板 b")
+                    break
+            lower = min(post, key=lambda q: q[1])
+            upper = max(post, key=lambda q: q[1])
+            if lower[1] + lower[3] > run_y - 0.5 * oh + 1e-6:
+                errors.append(
+                    f"桥 {rec.get('name')} @{value}: 下桥墩进入走线")
+            if upper[1] < run_y + 0.5 * oh - 1e-6:
+                errors.append(
+                    f"桥 {rec.get('name')} @{value}: 上桥墩进入走线")
+            for k in range(n):
+                x0 = px + k * pitch
+                x1 = x0 + pw
+                if x0 < left + edge - 1e-3:
+                    errors.append(
+                        f"桥 {rec.get('name')} @{value}: 座 {x0:.2f} 左净距 < {edge:g}")
+                    break
+                if x1 > right - edge + 1e-3:
+                    errors.append(
+                        f"桥 {rec.get('name')} @{value}: 座 {x1:.2f} 右净距 < {edge:g}")
+                    break
+                for bx, _by, bw, _bh in post:
+                    bx0 = bx + k * pitch
+                    if bx0 < left + edge - 1e-3 or bx0 + bw > right - edge + 1e-3:
+                        errors.append(
+                            f"桥 {rec.get('name')} @{value}: 桥墩 {bx0:.2f} 超出运行段")
+                        break
 
 
 def validate(block: dict, netlist: dict) -> list[str]:
@@ -1128,6 +1224,11 @@ def validate(block: dict, netlist: dict) -> list[str]:
     declared = set(values)
     if block.get("variables_digest") != _digest(netlist.get("variables") or {}):
         errs.append("variables_digest 与网表 variables 不一致")
+    want_fp = block.get("fingerprint")
+    if want_fp is not None:
+        got_fp = _digest({k: v for k, v in block.items() if k != "fingerprint"})
+        if got_fp != want_fp:
+            errs.append(f"native_sweep.fingerprint 与块内容不一致：{want_fp} != {got_fp}")
 
     seen: set[str] = set()
     axis_params: set[str] = set()
@@ -1137,6 +1238,10 @@ def validate(block: dict, netlist: dict) -> list[str]:
             errs.append("axis 不是对象")
             continue
         param = str(ax.get("param") or "")
+        policy_err = l_c_policy_error(param, ax, _l_c_allowed(block))
+        if policy_err:
+            errs.append(policy_err)
+            continue
         m = AXIS_PARAM_RE.match(param)
         if not m:
             errs.append(f"轴名 {param!r} 非法")
@@ -1171,8 +1276,6 @@ def validate(block: dict, netlist: dict) -> list[str]:
             errs.append(f"轴 {param}: affine_ok 必须为 true")
         if float(ax.get("max_residual_um", 1e9)) > AFFINE_TOL_UM:
             errs.append(f"轴 {param}: 拟合残差超限")
-        if COUPLING_NAME_RE.search(param) and not spec.NATIVE_L_C_ALLOWED:
-            errs.append(f"轴 {param}: L_c 原生默认禁止")
         axis_ranges[param] = {"lo_um": lo, "hi_um": hi}
 
     # 端口/特征仍是数值（N15/N16）。
@@ -1231,6 +1334,8 @@ def validate(block: dict, netlist: dict) -> list[str]:
     seeds = (netlist.get("bridges") or {}).get("seeds") or []
     seats = 0
     bridge_recipes = [r for r in recipes if r.get("frame") == "global"]
+    if bridge_recipes and not seeds:
+        errs.append("bridges.seeds 为空，无法证明臂桥座覆盖")
     for rec in bridge_recipes:
         dup = rec.get("duplicate") or {}
         n = int(dup.get("count") or 0)
