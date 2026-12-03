@@ -143,7 +143,8 @@ def cmd_export(args) -> int:
         }
         kwargs = dict(bridge_mode=args.bridge_mode,
                       use_cache=not getattr(args, "no_cache", False),
-                      contract_v2=getattr(args, "contract_v2", False))
+                      contract_v2=getattr(args, "contract_v2", False),
+                      flip_primitives=getattr(args, "flip_primitives", False))
         if getattr(args, "coupling_range", None):
             try:
                 lo_s, hi_s = args.coupling_range.split(":")
@@ -220,6 +221,8 @@ def cmd_export(args) -> int:
         argv += ["--plan-from", args.plan_from]
     if getattr(args, "contract_v2", False):
         argv += ["--contract-v2"]
+    if getattr(args, "flip_primitives", False):
+        argv += ["--flip-primitives"]
     if getattr(args, "native_sweep", False):
         argv += ["--native-sweep", "--native-axis", args.native_axis,
                  "--native-unit", str(args.native_unit)]
@@ -351,6 +354,9 @@ def main(argv=None) -> int:
                     help="启用声明式合同 v2（写 version:2 与 declarations 块）")
     p3.add_argument("--native-sweep", dest="native_sweep", action="store_true",
                     help="写 opt-in 的 native_sweep 图元配方（臂长/腔长轴）")
+    p3.add_argument("--flip-primitives", dest="flip_primitives",
+                    action="store_true", default=spec.FLIP_PRIMITIVES,
+                    help="opt-in：Flip Q 层金属改用原生图元面（默认走轮廓）")
     p3.add_argument("--native-axis", choices=("arm", "res_length"),
                     default="arm",
                     help="原生轴：arm=臂长 arm_i；res_length=腔长 res_length_i")

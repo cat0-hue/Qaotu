@@ -426,6 +426,122 @@ RENDER_CHECKS = {
 }
 
 
+#: Flip 金属图元面允许的类型（静态数值，不接受变量表达式）。
+FLIP_PRIMITIVE_TYPES = ("circle", "arc", "polyline", "rectangle")
+
+
+def _flip_num(v):
+    """数值或数值字符串 → float；否则 None（Flip 图元不接受变量表达式）。"""
+    if isinstance(v, bool):
+        return None
+    try:
+        out = float(v)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _flip_point(v) -> bool:
+    return (isinstance(v, (list, tuple)) and len(v) == 2
+            and _flip_num(v[0]) is not None and _flip_num(v[1]) is not None)
+
+
+def _flip_primitive_errors(prim, where: str) -> list:
+    if not isinstance(prim, dict):
+        return [f"{where}: 图元不是对象"]
+    typ = prim.get("type")
+    if typ not in FLIP_PRIMITIVE_TYPES:
+        return [f"{where}: 未知图元类型 {typ!r}（支持 {FLIP_PRIMITIVE_TYPES}）"]
+    bad = []
+    if typ == "circle":
+        if not _flip_point(prim.get("center")):
+            bad.append(f"{where}: circle 缺 center")
+        r = _flip_num(prim.get("r"))
+        if r is None or r <= 0:
+            bad.append(f"{where}: circle.r 须为正")
+    elif typ == "arc":
+        if not _flip_point(prim.get("center")):
+            bad.append(f"{where}: arc 缺 center")
+        inner = _flip_num(prim.get("inner"))
+        outer = _flip_num(prim.get("outer"))
+        if inner is None or outer is None:
+            bad.append(f"{where}: arc 缺 inner/outer")
+        elif not inner < outer:
+            bad.append(f"{where}: arc 须 inner < outer")
+        for key in ("start_deg", "sweep_deg"):
+            if _flip_num(prim.get(key)) is None:
+                bad.append(f"{where}: arc 缺数值 {key}")
+    elif typ == "polyline":
+        pts = prim.get("points")
+        if not isinstance(pts, list) or len(pts) < 3:
+            bad.append(f"{where}: polyline 至少 3 点")
+        else:
+            for i, p in enumerate(pts):
+                if not _flip_point(p):
+                    bad.append(f"{where}: polyline.points[{i}] 须是两个数值")
+    else:
+        if not _flip_point(prim.get("origin")):
+            bad.append(f"{where}: rectangle 缺 origin")
+        size = prim.get("size")
+        if (not isinstance(size, (list, tuple)) or len(size) != 2
+                or any((_flip_num(v) is None or float(v) <= 0) for v in size)):
+            bad.append(f"{where}: rectangle.size 须是两个正数")
+    if "z" in prim and _flip_num(prim.get("z")) is None:
+        bad.append(f"{where}: z 须是数值")
+    return bad
+
+
+def check_flip_primitives(netlist: dict) -> list:
+    """离线校验实例级 ``metal_primitives``；默认网表没有该键，直接通过。"""
+    errs = []
+    for inst in netlist.get("instances") or []:
+        faces = inst.get("metal_primitives")
+        if faces is None:
+            continue
+        name = str(inst.get("name") or "?")
+        if not isinstance(faces, list) or not faces:
+            errs.append(f"{name}: metal_primitives 须是非空列表")
+            continue
+        metal_rows = {str(r.get("row")) for r in inst.get("local_contours") or []
+                      if not r.get("subtract")}
+        seen = set()
+        for k, face in enumerate(faces):
+            where = f"{name}.metal_primitives[{k}]"
+            if not isinstance(face, dict):
+                errs.append(f"{where}: 面不是对象")
+                continue
+            row = str(face.get("row") or "")
+            if not row:
+                errs.append(f"{where}: 缺 row")
+            elif row in seen:
+                errs.append(f"{where}: 行 {row!r} 重复")
+            else:
+                seen.add(row)
+            if row and row in metal_rows:
+                errs.append(f"{name}.{row}: 同时有 metal_primitives 与"
+                            " 金属 local_contours")
+            radius = _flip_num(face.get("fillet_radius_um"))
+            if radius is None or radius < 0:
+                errs.append(f"{name}.{row}: fillet_radius_um 须为非负数")
+            pts = face.get("fillet_points")
+            if pts is not None:
+                if not isinstance(pts, list):
+                    errs.append(f"{name}.{row}: fillet_points 须是列表")
+                else:
+                    for i, p in enumerate(pts):
+                        if not _flip_point(p):
+                            errs.append(f"{name}.{row}: fillet_points[{i}]"
+                                        " 须是两个数值")
+            prims = face.get("primitives")
+            if not isinstance(prims, list) or not prims:
+                errs.append(f"{name}.{row}: primitives 须是非空列表")
+                continue
+            for j, prim in enumerate(prims):
+                errs.extend(_flip_primitive_errors(
+                    prim, f"{name}.{row}.primitives[{j}]"))
+    return errs
+
+
 def check_netlist(data: dict) -> list[str]:
     """网表离线合同：按机器清单 R01–R13 跑，不依赖绝对 fillet_targets。"""
     errs = []
@@ -433,6 +549,8 @@ def check_netlist(data: dict) -> list[str]:
         return ["not a qaotu netlist"]
     for rule in RENDER_RULES:
         errs.extend(RENDER_CHECKS[rule["id"]](data))
+    # Flip 金属图元面是 opt-in 的实例级块：只在出现时校验，不占 R 规则号。
+    errs.extend(check_flip_primitives(data))
     return errs
 
 
@@ -1411,38 +1529,62 @@ def _native_arc_points(prim: dict):
 
 def _native_build_primitive(hfss, recipe: dict, prim: dict,
                             name: str | None = None) -> str:
-    """按固定枚举调 raw Draw；未知类型直接报错。"""
+    """按固定枚举调 raw Draw；未知类型直接报错。
+
+    ``circle`` 是 Flip 图元面专用（``CreateCircle``），不进入 native_sweep
+    的固定操作枚举，``check_native`` 仍按原集合拒绝它。
+    """
     typ = prim.get("type")
-    op = NATIVE_DRAW_OPS.get(typ)
-    if op is None:
-        raise NativeError(f"{recipe.get('name')}.{prim.get('name')}: "
-                          f"unsupported op {typ!r}")
     if name is None:
         name = f"{recipe.get('name')}_{prim.get('name')}"
         if prim.get("name") == "plate":
             name = f"{recipe.get('name')}_plate"
     modeler = hfss.modeler
+    if typ == "circle":
+        # 静态整圆；参数是数值。``_create_circle_ring`` 内部走 raw
+        # ``CreateCircle``（参数补 um），失败返回 None 由调用方中止，
+        # 不静默折成折线。
+        try:
+            center = [float(prim["center"][0]), float(prim["center"][1])]
+            radius = float(prim["r"])
+            z = float(prim.get("z", 0.0))
+        except (TypeError, ValueError, KeyError) as exc:
+            raise NativeError(
+                f"{recipe.get('name')}.{prim.get('name')}: circle 只支持静态数值参数"
+            ) from exc
+        made = _create_circle_ring(modeler, name,
+                                   {"center": center, "radius": radius}, z)
+        if not made:
+            raise NativeError(
+                f"{recipe.get('name')}.{prim.get('name')}: CreateCircle 失败")
+        return made
+    op = NATIVE_DRAW_OPS.get(typ)
+    if op is None:
+        raise NativeError(f"{recipe.get('name')}.{prim.get('name')}: "
+                          f"unsupported op {typ!r}")
     if typ == "rectangle":
         return _raw_create_rectangle(
             modeler,
-            [native_to_aedt(prim["origin"][0]),
-             native_to_aedt(prim["origin"][1]),
-             native_to_aedt(prim["z"])],
-            [native_to_aedt(prim["size"][0]),
-             native_to_aedt(prim["size"][1])],
+            [native_to_aedt(_native_expr_str(prim["origin"][0])),
+             native_to_aedt(_native_expr_str(prim["origin"][1])),
+             native_to_aedt(_native_expr_str(prim["z"]))],
+            [native_to_aedt(_native_expr_str(prim["size"][0])),
+             native_to_aedt(_native_expr_str(prim["size"][1]))],
             name)
     if typ == "box":
         return _raw_create_box(
             modeler,
-            [native_to_aedt(prim["origin"][0]),
-             native_to_aedt(prim["origin"][1]),
-             native_to_aedt(prim["origin"][2])],
-            [native_to_aedt(prim["size"][0]),
-             native_to_aedt(prim["size"][1]),
-             native_to_aedt(prim["size"][2])],
+            [native_to_aedt(_native_expr_str(prim["origin"][0])),
+             native_to_aedt(_native_expr_str(prim["origin"][1])),
+             native_to_aedt(_native_expr_str(prim["origin"][2]))],
+            [native_to_aedt(_native_expr_str(prim["size"][0])),
+             native_to_aedt(_native_expr_str(prim["size"][1])),
+             native_to_aedt(_native_expr_str(prim["size"][2]))],
             name, prim.get("material"))
     if typ == "polyline":
-        pts = [(native_to_aedt(p[0]), native_to_aedt(p[1]), native_to_aedt(prim["z"]))
+        pts = [(native_to_aedt(_native_expr_str(p[0])),
+                native_to_aedt(_native_expr_str(p[1])),
+                native_to_aedt(_native_expr_str(prim["z"])))
                for p in prim.get("points") or []]
         made = modeler.create_polyline(pts, close_surface=bool(prim.get("closed", True)),
                                        cover_surface=True, name=name)
@@ -1734,6 +1876,7 @@ def _replica_contract(data: dict) -> list[str]:
         base = inst[template]
         base_hash = _replica_hash(base.get("local_contours") or [])
         seg_hash = _replica_hash(base.get("segments") or [])
+        prim_hash = _replica_hash(base.get("metal_primitives") or [])
         bx, by = (float(base.get("pos_x_um", 0.0)),
                   float(base.get("pos_y_um", 0.0)))
         bz = _as_float(base.get("z_um", 0.0))
@@ -1750,6 +1893,8 @@ def _replica_contract(data: dict) -> list[str]:
                 bad.append(f"replica {gid}: {m} 的 local_contours 与模板不同")
             if _replica_hash(mi.get("segments") or []) != seg_hash:
                 bad.append(f"replica {gid}: {m} 的 segments 与模板不同")
+            if _replica_hash(mi.get("metal_primitives") or []) != prim_hash:
+                bad.append(f"replica {gid}: {m} 的 metal_primitives 与模板不同")
             z = _as_float(mi.get("z_um", 0.0))
             ang = _as_float(mi.get("orientation_deg", 0.0))
             if z is None or bz is None or abs(z - bz) > REPLICA_TOL_UM:
@@ -1984,6 +2129,26 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
     if native_step is not None:
         # 图元配方在 subtract 之前建；默认路径不插入该步。
         steps.insert(2, native_step)
+    flip_faces = [face for inst in data.get("instances") or []
+                  for face in (inst.get("metal_primitives") or [])]
+    flip_step = None
+    if flip_faces:
+        flip_step = {
+            "op": "flip_metal_primitives",
+            "method": "primitive_recipe",
+            "faces": len(flip_faces),
+            "primitives": sum(len(f.get("primitives") or [])
+                              for f in flip_faces),
+            "fillet_points": sum(len(f.get("fillet_points") or [])
+                                 for f in flip_faces),
+            "unite_per_face": True,
+            "fillet": "after_unite_on_face",
+            "note": "Q_pad / C1_x 用 circle+arc+polyline 建面并逐面 unite；"
+                    "1.5 µm 圆角在 unite 之后按声明的 fillet_points 后倒角",
+        }
+        idx = next(i for i, s in enumerate(steps)
+                   if s.get("op") == "subtract_etches")
+        steps.insert(idx, flip_step)
     bridge_step = next(s for s in steps if s.get("op") == "bridges")
     if not native_build:
         # 默认计划保持原样：不出现 native 键，note 也不提 native。
@@ -2024,6 +2189,8 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
     }
     if native_step is not None:
         result["native_build"] = native_step
+    if flip_step is not None:
+        result["flip_primitives"] = flip_step
     return result
 
 
@@ -4290,6 +4457,16 @@ def construct_sheets(netlist: dict, skip_names=None):
         frame = _inst_frame(inst)
         base = dict(inst=name, chip=inst.get("chip"), z_um=float(inst.get("z_um", 0.0)),
                     frame=frame, etch_group=inst.get("etch_group"))
+        if inst.get("metal_primitives"):
+            # Flip Q 层金属：一面一组原生图元，渲染端 unite + 后倒角。
+            for face in inst["metal_primitives"]:
+                row = str(face["row"])
+                sheets.append(dict(
+                    base, name=f"{row}_{name}",
+                    member=f"{name}.{row}",
+                    subtract=False, primitives=face["primitives"],
+                    fillet_points=face.get("fillet_points"),
+                    fillet_radius_um=face.get("fillet_radius_um")))
         if inst.get("sheets"):
             # 图元配方由导出端声明：逐张照抄 name/member/subtract/segments，
             # 其余（inst/chip/z_um/frame）取自实例。渲染端不再按 kind 构造。
@@ -4313,7 +4490,7 @@ def construct_sheets(netlist: dict, skip_names=None):
                                        member=f"{name}.{row['row']}",
                                        subtract=bool(row.get("subtract")),
                                        rings=_attach_ring_arcs(rings, lr)))
-        else:
+        elif not inst.get("metal_primitives"):
             raise ValueError(f"instance {name}: 缺 sheets 与 local_contours，无法构造")
     for sh in sheets:
         if sh.get("segments"):
@@ -4627,8 +4804,19 @@ def _set_wcs(hfss, name: str):
     _PART_CS = name
 
 
+def _build_primitive_face(hfss, sheet: dict):
+    """Flip 金属面：图元逐个 Draw，再 unite 成一个以 sheet 名命名的对象。"""
+    rec = {"name": str(sheet["name"]), "primitives": sheet["primitives"]}
+    try:
+        return _native_build_recipe_group(hfss, rec)
+    except NativeError as exc:
+        raise NativeError(f"flip face {sheet['name']}: {exc}") from exc
+
+
 def _draw_local_sheet(hfss, sheet: dict):
     """在当前（实例）坐标系里画一张 sheet，z=0（CS 原点已在芯片 z）。"""
+    if sheet.get("primitives"):
+        return _build_primitive_face(hfss, sheet)
     if sheet.get("segments"):
         obj = {"name": sheet["name"], "segments": sheet["segments"], "z_um": 0.0,
                "rings": [[list(p) for p in segments_to_ring(sheet["segments"])]]}
@@ -4654,11 +4842,14 @@ def _etch_names(items):
             for item in items or []]
 
 
-def _draw_sheet_list(hfss, sheets, metals, etches, name_of, failures):
+def _draw_sheet_list(hfss, sheets, metals, etches, name_of, failures,
+                     metal_fillets=None):
     """在当前 CS 里画一组 sheet；返回 [(sheet, 对象名或 None)]，顺序不变。
 
     负片进 ``etches`` 时记 ``(对象名, etch_group)``：``--keep-etch`` 的
-    合并粒度来自网表声明，不再解析对象名。
+    合并粒度来自网表声明，不再解析对象名。``metal_fillets`` 非 None 时，
+    带 ``fillet_points`` 的金属面追加一条后倒角任务（世界坐标在切回
+    Global 后算）。
     """
     drawn = []
     for sh in sheets:
@@ -4672,10 +4863,38 @@ def _draw_sheet_list(hfss, sheets, metals, etches, name_of, failures):
                 (made, sh.get("etch_group") or f"etch_{sh['chip']}"))
         else:
             metals.setdefault(sh["chip"], []).append(made)
+            if metal_fillets is not None and sh.get("fillet_points"):
+                metal_fillets.append({
+                    "object": made,
+                    "points": [list(p) for p in sh["fillet_points"]],
+                    "radius_um": float(sh.get("fillet_radius_um") or 1.5),
+                    "frame": tuple(sh["frame"]),
+                })
         if sh.get("member"):
             name_of[sh["member"]] = made
         drawn.append((sh, made))
     return drawn
+
+
+def _apply_flip_fillets(hfss, tasks, failures, batch_size: int = 1,
+                        fast_table: bool = False):
+    """对已 unite 的 Flip 金属面按世界坐标做后倒角；失败记入 failures。"""
+    done = fail = 0
+    for task in tasks or []:
+        obj = task["object"]
+        frame = task.get("frame") or (0.0, 0.0, 0.0)
+        local = [(float(p[0]), float(p[1])) for p in task.get("points") or []]
+        if not local:
+            continue
+        world = transform_points(local, *frame)
+        d, f = fillet_after_unite(
+            hfss, obj, world, radius_um=float(task.get("radius_um") or 1.5),
+            batch_size=max(1, int(batch_size)), fast_table=bool(fast_table))
+        done += d
+        fail += f
+        if f:
+            failures.append(f"fillet {obj}: {f} 个后倒角未倒")
+    return done, fail
 
 
 def _duplicate_sheet(hfss, source: str, dx_um: float, n_total: int):
@@ -4799,6 +5018,8 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
     _perf_record(timings, "plan", time.perf_counter() - t,
                  sheets=len(sheets) + len(merged_sheets), unite_steps=len(steps),
                  ports=len(ports), bridges=len(bridges))
+    flip_faces = [face for inst in netlist.get("instances") or []
+                  for face in (inst.get("metal_primitives") or [])]
     summary = {
         "plan": plan,
         "n_sheets": len(sheets) + len(merged_sheets),
@@ -4809,6 +5030,11 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         "n_etch_dropped": len(drop_names) if use_merged else 0,
         "n_replica_groups": len(replicas["groups"]),
         "n_replica_copies": 0,
+        "n_flip_faces": len(flip_faces),
+        "n_flip_primitives": sum(len(f.get("primitives") or [])
+                                 for f in flip_faces),
+        "n_flip_fillet_points": sum(len(f.get("fillet_points") or [])
+                                    for f in flip_faces),
         "unite_steps": steps,
         "fillet_targets": {k: len(v) for k, v in targets.items()},
         "fillet_pending": [p.get("class") for p in
@@ -4834,6 +5060,10 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
             tail = (f"；原生配方 {summary['n_native_recipes']} 个 / 图元 "
                     f"{summary['n_native_primitives']} / 桥板 "
                     f"{summary['n_native_bridge_plates']}")
+        if summary["n_flip_faces"]:
+            tail += (f"；Flip 图元面 {summary['n_flip_faces']} / 图元 "
+                     f"{summary['n_flip_primitives']} / 后倒角点 "
+                     f"{summary['n_flip_fillet_points']}")
         print(f"[render] 离线：{summary['n_sheets']} 张构造片，unite {len(steps)} 步，"
               f"倒角目标 {summary['fillet_targets']}，端口 {len(ports)}，"
               f"桥 {len(bridges)} 座（{summary['n_bridge_seeds']} 颗种子）"
@@ -4884,6 +5114,7 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         native_objects: list[str] = []
         native_bridge_plates = 0
         t_native_local = 0.0
+        flip_fillet_done = flip_fillet_fail = 0
         for iname, inst in insts.items():
             if iname in replica_skip:
                 continue                       # 模板建完统一复制，见下面
@@ -4897,7 +5128,9 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
             cs = (_native_instance_cs(hfss, inst, z) if native_recs_here
                   else _instance_cs(hfss, inst, z))
             _set_wcs(hfss, cs)
-            drawn = (_draw_sheet_list(hfss, group, metals, etches, name_of, failures)
+            face_fillets = [] if fillet else None
+            drawn = (_draw_sheet_list(hfss, group, metals, etches, name_of,
+                                      failures, metal_fillets=face_fillets)
                      if group else [])
             if native_recs_here:
                 tn = time.perf_counter()
@@ -4907,6 +5140,14 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
             if iname in replica_by_template:
                 template_drawn[iname] = drawn
             _set_wcs(hfss, "Global")
+            if face_fillets:
+                # 模板面先倒角，随后的 DuplicateAlongLine 复制件继承圆角。
+                d, f = _apply_flip_fillets(
+                    hfss, face_fillets, failures,
+                    batch_size=max(1, int(cfg.get("fillet_batch", FILLET_BATCH_SIZE))),
+                    fast_table=bool(cfg.get("fillet_fast_table", False)))
+                flip_fillet_done += d
+                flip_fillet_fail += f
         if native_build:
             _perf_record(timings, "native", t_native_local,
                          objects=len(native_objects))
@@ -4947,17 +5188,29 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                 z = float(inst.get("z_um",
                                     (chips.get(inst.get("chip")) or {}).get("z_um", 0.0)))
                 _set_wcs(hfss, _instance_cs(hfss, inst, z))
+                member_fillets = [] if fillet else None
                 for idx in idxs:
                     if idx >= len(member_sheets):
                         failures.append(
                             f"replica {grp['group']} {m}: 缺第 {idx} 张 sheet 定义")
                         continue
                     _draw_sheet_list(hfss, [member_sheets[idx]], metals, etches,
-                                     name_of, failures)
+                                     name_of, failures,
+                                     metal_fillets=member_fillets)
                 _set_wcs(hfss, "Global")
+                if member_fillets:
+                    d, f = _apply_flip_fillets(
+                        hfss, member_fillets, failures,
+                        batch_size=max(1, int(cfg.get("fillet_batch",
+                                                      FILLET_BATCH_SIZE))),
+                        fast_table=bool(cfg.get("fillet_fast_table", False)))
+                    flip_fillet_done += d
+                    flip_fillet_fail += f
             print(f"[replica] {grp['group']}: 模板 {tname}，{len(members)} 个成员"
                   f"（回退 {len(missing)} 个）", flush=True)
         summary["n_replica_copies"] = replicated
+        summary["n_flip_fillet_corners"] = flip_fillet_done
+        summary["n_flip_fillet_failed"] = flip_fillet_fail
         # 合并负片是全局坐标面，按组自带的 z 在 Global 建一张 sheet。
         if merged_sheets:
             _set_wcs(hfss, "Global")

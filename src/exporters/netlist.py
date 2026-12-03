@@ -752,7 +752,8 @@ def _declared_components(design):
     return host_name, host_comp, host_decl, units, loose
 
 
-def _contribution(design, name: str, comp, decl: dict, unit):
+def _contribution(design, name: str, comp, decl: dict, unit,
+                  metal_recipe: str | None = None):
     """按声明能力分派贡献函数；几何形态只看 ``contributor`` / 配方名。"""
     recipe = decl.get("sheets_recipe")
     if recipe == "cpw.purcell_filter":
@@ -761,7 +762,8 @@ def _contribution(design, name: str, comp, decl: dict, unit):
         return resonator_contribution_from_decl(design, comp, name, decl, unit=unit)
     if decl.get("contributor") == "segments":
         return segment_contribution(design, comp, name, decl, unit=unit)
-    return polygon_contribution_from_decl(design, comp, name, decl, unit=unit)
+    return polygon_contribution_from_decl(design, comp, name, decl, unit=unit,
+                                          metal_recipe=metal_recipe)
 
 
 def _polygon_in_world(local_rings, frame):
@@ -1445,6 +1447,7 @@ def _replica_groups(instances: list[dict],
             round(float(inst.get("orientation_deg", 0.0)), 6),
             _replica_hash(contours),
             _replica_hash(inst.get("segments") or []),
+            _replica_hash(inst.get("metal_primitives") or []),
         )
         buckets.setdefault(key, []).append(inst)
 
@@ -1533,6 +1536,7 @@ def _replica_contract(data: dict) -> list[str]:
         base = inst[template]
         base_hash = _replica_hash(base.get("local_contours") or [])
         seg_hash = _replica_hash(base.get("segments") or [])
+        prim_hash = _replica_hash(base.get("metal_primitives") or [])
         bx, by = _pos_um(base)
         bz = _as_float(base.get("z_um", 0.0))
         bang = _as_float(base.get("orientation_deg", 0.0))
@@ -1548,6 +1552,8 @@ def _replica_contract(data: dict) -> list[str]:
                 bad.append(f"replica {gid}: {m} 的 local_contours 与模板不同")
             if _replica_hash(mi.get("segments") or []) != seg_hash:
                 bad.append(f"replica {gid}: {m} 的 segments 与模板不同")
+            if _replica_hash(mi.get("metal_primitives") or []) != prim_hash:
+                bad.append(f"replica {gid}: {m} 的 metal_primitives 与模板不同")
             z = _as_float(mi.get("z_um", 0.0))
             ang = _as_float(mi.get("orientation_deg", 0.0))
             if z is None or bz is None or abs(z - bz) > REPLICA_TOL_UM:
@@ -1729,7 +1735,8 @@ def export_netlist(design=None, *, bridges: bool = True,
                    plan_range=None, plan_anchor=None,
                    plan_edge_um=None, contract_v2: bool = False,
                    native_axes=None, native_samples=None,
-                   native_edge_um=None, **kwargs) -> dict:
+                   native_edge_um=None, flip_primitives: bool = False,
+                   **kwargs) -> dict:
     """从已摆好的设计序列化干净网表。不执行建模操作。
 
     ``design is None`` 时按 ``spec`` 组装默认阵列。``use_cache`` 只作用于
@@ -1742,12 +1749,22 @@ def export_netlist(design=None, *, bridges: bool = True,
     包络上预先导出的 ``{param: [(value_um, netlist), ...]}``。导出端据此
     生成图元配方（rectangle/box/arc）。默认 ``variables: {}``、无
     ``native_sweep``，输出逐字节不变。
+
+    ``flip_primitives`` 显式开启 Flip Q 层金属图元面：``Q_pad`` /
+    ``C1_2`` / ``C1_3`` / ``C1_4`` 不再写 4 行 ``local_contours``，改为
+    实例级 ``metal_primitives``（circle / arc / polyline + 后倒角点）。
+    默认关闭；关闭时网表逐字节不变。
     """
     if design is None:
         design = _default_design()
     raw_decls = _raw_declarations(design)
     decls = {name: D.normalize(meta, name)
              for name, meta in raw_decls.items()}
+    metal_recipe_of: dict[str, str] = {}
+    for name, decl in decls.items():
+        if (flip_primitives
+                and decl.get("metal_recipe") == "flip_sectors"):
+            metal_recipe_of[name] = "flip_sectors"
     v2 = _v2_requested(design, contract_v2)
     if v2:
         derrs = D.check_declarations(
@@ -1761,8 +1778,16 @@ def export_netlist(design=None, *, bridges: bool = True,
 
     def _make(name, comp, decl, unit):
         from ..toolbox_metal import frame_transform as FT
+        metal_recipe = metal_recipe_of.get(name)
         tf = FT.from_meta(decl)
-        c = _contribution(design, name, comp, decl, unit)
+        if (metal_recipe and tf is not None
+                and tf.representation == "keep_frame"):
+            # 图元参数只能做轴对齐镜像；把旧的 keep_frame 表示换成等价的
+            # frame 表示（几何相同，局部 x -> -x、帧取反），不烤多边形。
+            tf = FT.FrameTransform(tf.op, tf.axis_um, "frame")
+            decl = dict(decl, frame=tf.to_meta())
+        c = _contribution(design, name, comp, decl, unit,
+                          metal_recipe=metal_recipe)
         if tf is not None:
             # frame transform 只在导出时应用一次：贡献层的局部/世界几何
             # 同时烘焙，下游 sheets / features / ports / bridges 全部消费
@@ -2068,6 +2093,119 @@ EXPORT_CHECKS = {
 }
 
 
+def _metal_primitives_contract(data: dict) -> list[str]:
+    """实例级 ``metal_primitives`` 的形态（opt-in；默认网表没有该键）。
+
+    只认静态数值图元（circle / arc / polyline / rectangle）；同一实例不得
+    同时留下同名的金属 ``local_contours`` 行，避免重复建面。
+    """
+    bad: list[str] = []
+    for inst in data.get("instances") or []:
+        faces = inst.get("metal_primitives")
+        if faces is None:
+            continue
+        name = str(inst.get("name") or "?")
+        if not isinstance(faces, list) or not faces:
+            bad.append(f"{name}: metal_primitives 须是非空列表")
+            continue
+        seen_rows: set[str] = set()
+        metal_rows = {str(r.get("row")) for r in inst.get("local_contours") or []
+                      if not r.get("subtract")}
+        for k, face in enumerate(faces):
+            if not isinstance(face, dict):
+                bad.append(f"{name}: metal_primitives[{k}] 不是对象")
+                continue
+            row = str(face.get("row") or "")
+            if not row:
+                bad.append(f"{name}: metal_primitives[{k}] 缺 row")
+            elif row in seen_rows:
+                bad.append(f"{name}: metal_primitives 行 {row!r} 重复")
+            else:
+                seen_rows.add(row)
+            if row and row in metal_rows:
+                bad.append(f"{name}: {row} 同时出现在 metal_primitives 与"
+                           " local_contours")
+            radius = face.get("fillet_radius_um")
+            if not _numlike(radius) or float(radius) < 0:
+                bad.append(f"{name}/{row}: fillet_radius_um 须为非负数")
+            pts = face.get("fillet_points") or []
+            if not isinstance(pts, list):
+                bad.append(f"{name}/{row}: fillet_points 须是列表")
+            else:
+                for i, p in enumerate(pts):
+                    if (not isinstance(p, (list, tuple)) or len(p) != 2
+                            or not all(_numlike(v) for v in p)):
+                        bad.append(f"{name}/{row}: fillet_points[{i}] 须是两个数值")
+            prims = face.get("primitives")
+            if not isinstance(prims, list) or not prims:
+                bad.append(f"{name}/{row}: primitives 须是非空列表")
+                continue
+            for j, prim in enumerate(prims):
+                bad.extend(_metal_primitive_contract(
+                    prim, f"{name}/{row}.primitives[{j}]"))
+    return bad
+
+
+def _numlike(v) -> bool:
+    if isinstance(v, bool):
+        return False
+    if isinstance(v, (int, float)):
+        return math.isfinite(float(v))
+    if isinstance(v, str):
+        try:
+            return math.isfinite(float(v))
+        except ValueError:
+            return False
+    return False
+
+
+def _metal_primitive_contract(prim, where: str) -> list[str]:
+    if not isinstance(prim, dict):
+        return [f"{where}: 图元不是对象"]
+    typ = prim.get("type")
+    bad: list[str] = []
+    if typ == "circle":
+        if not _finite2_um(prim.get("center")):
+            bad.append(f"{where}: circle 缺 center")
+        if not _numlike(prim.get("r")) or float(prim["r"]) <= 0:
+            bad.append(f"{where}: circle.r 须为正")
+    elif typ == "arc":
+        if not _finite2_um(prim.get("center")):
+            bad.append(f"{where}: arc 缺 center")
+        for key in ("inner", "outer", "start_deg", "sweep_deg"):
+            if not _numlike(prim.get(key)):
+                bad.append(f"{where}: arc 缺数值 {key}")
+        if (_numlike(prim.get("inner")) and _numlike(prim.get("outer"))
+                and not float(prim["inner"]) < float(prim["outer"])):
+            bad.append(f"{where}: arc 须 inner < outer")
+    elif typ == "polyline":
+        pts = prim.get("points")
+        if not isinstance(pts, list) or len(pts) < 3:
+            bad.append(f"{where}: polyline 至少 3 点")
+        else:
+            for i, p in enumerate(pts):
+                if (not isinstance(p, (list, tuple)) or len(p) != 2
+                        or not all(_numlike(v) for v in p)):
+                    bad.append(f"{where}: polyline.points[{i}] 须是两个数值")
+    elif typ == "rectangle":
+        if not _finite2_um(prim.get("origin")):
+            bad.append(f"{where}: rectangle 缺 origin")
+        size = prim.get("size")
+        if (not isinstance(size, (list, tuple)) or len(size) != 2
+                or not all(_numlike(v) and float(v) > 0 for v in size)):
+            bad.append(f"{where}: rectangle.size 须是两个正数")
+    else:
+        bad.append(f"{where}: 未知图元类型 {typ!r}")
+    if "z" in prim and not _numlike(prim.get("z")):
+        bad.append(f"{where}: z 须是数值")
+    return bad
+
+
+def _finite2_um(v) -> bool:
+    return (isinstance(v, (list, tuple)) and len(v) == 2
+            and all(_numlike(x) for x in v))
+
+
 def check_netlist_contract(data: dict) -> list[str]:
     """按机器清单跑导出合同；空列表 = 通过。
 
@@ -2084,6 +2222,8 @@ def check_netlist_contract(data: dict) -> list[str]:
     if "native_sweep" in data:
         from ..toolbox_metal import native_sweep as NS
         bad.extend(NS.validate(data.get("native_sweep"), data))
+    # Flip 金属图元面同样是 opt-in：只在任一实例带该键时校验。
+    bad.extend(_metal_primitives_contract(data))
     return bad
 
 

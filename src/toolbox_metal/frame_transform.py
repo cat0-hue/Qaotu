@@ -45,6 +45,7 @@ _KNOWN_INSTANCE_KEYS = frozenset({
     "name", "kind", "object_name", "chip", "layer", "etch_group",
     "z_um", "pos_x_um", "pos_y_um", "orientation_deg",
     "already_radiused", "local_contours", "segments", "sheets",
+    "metal_primitives",
     # 谐振器
     "coupling_length_um", "arm_length_um", "n_arms", "pitch_um",
     "fillet_um", "first_turn_gap_um", "last_arm_extra_um",
@@ -369,23 +370,42 @@ def mirror_bridge_span(span: dict, axis_um: float,
 # 原生图元（参数层）
 # =====================================================================
 
-def _expr_neg(v):
+def _as_number(v):
+    """数值或可解析的数值字符串 → float；其余（含变量表达式）→ None。"""
     if _is_num(v):
-        return -float(v)
+        return float(v)
+    if isinstance(v, str):
+        try:
+            out = float(v)
+        except ValueError:
+            return None
+        return out if math.isfinite(out) else None
+    return None
+
+
+def _expr_neg(v):
+    n = _as_number(v)
+    if n is not None:
+        out = -n
+        return 0.0 if abs(out) < 1e-12 else out
     if isinstance(v, str):
         return f"-({v})"
     raise FrameTransformError(f"原生图元参数须是数值或表达式，实际 {v!r}")
 
 
 def _expr_sub(a, b):
-    if _is_num(a) and _is_num(b):
-        return float(a) - float(b)
+    na, nb = _as_number(a), _as_number(b)
+    if na is not None and nb is not None:
+        out = na - nb
+        return 0.0 if abs(out) < 1e-12 else out
     return f"({a}) - ({b})"
 
 
 def _expr_add(a, b):
-    if _is_num(a) and _is_num(b):
-        return float(a) + float(b)
+    na, nb = _as_number(a), _as_number(b)
+    if na is not None and nb is not None:
+        out = na + nb
+        return 0.0 if abs(out) < 1e-12 else out
     return f"({a}) + ({b})"
 
 
@@ -439,6 +459,19 @@ def mirror_native_primitive(prim: dict) -> dict:
             a["center"][0] = -float(a["center"][0])
             a["start_deg"] = 180.0 - float(a["start_deg"])
             a["sweep_deg"] = -float(a["sweep_deg"])
+
+        _mirror_prim_anchor(out, _anchor)
+        return out
+    if typ == "circle":
+        center = prim.get("center")
+        if not isinstance(center, (list, tuple)) or len(center) < 2:
+            raise FrameTransformError(f"{prim.get('name')}: circle 缺 center")
+        out["center"] = list(center)
+        out["center"][0] = _expr_neg(center[0])
+
+        def _anchor(a):
+            a["center"] = list(a["center"])
+            a["center"][0] = -float(a["center"][0])
 
         _mirror_prim_anchor(out, _anchor)
         return out
@@ -502,6 +535,25 @@ def mirror_part(part, where: str = "part"):
     )
 
 
+def mirror_metal_face(face: dict, where: str = "metal_face") -> dict:
+    """Flip Q 层金属面：图元参数级镜像 + 后倒角点 ``x -> -x``。"""
+    if not isinstance(face, dict):
+        raise FrameTransformError(f"{where}: 面须是对象")
+    prims = face.get("primitives")
+    if not isinstance(prims, (list, tuple)) or not prims:
+        raise FrameTransformError(f"{where}: primitives 须是非空列表")
+    out = copy.deepcopy(face)
+    out["primitives"] = [mirror_native_primitive(p)
+                         for p in prims]
+    if "fillet_points" in face:
+        pts = face["fillet_points"]
+        if not isinstance(pts, (list, tuple)):
+            raise FrameTransformError(f"{where}: fillet_points 须是列表")
+        out["fillet_points"] = [_local_point(p, f"{where}.fillet_points[{i}]")
+                                for i, p in enumerate(pts)]
+    return out
+
+
 def mirror_contribution(contrib, tf: FrameTransform):
     """把一个 ``InstanceContribution`` 烘焙成镜像后的贡献，返回新对象。"""
     if tf.op != "mirror_x":
@@ -511,7 +563,7 @@ def mirror_contribution(contrib, tf: FrameTransform):
             raise FrameTransformError(
                 f"{contrib.name}: extra 里无法变换的几何字段 {key!r}")
     if tf.representation == "keep_frame":
-        if contrib.segments or contrib.declared_sheets:
+        if contrib.segments or contrib.declared_sheets or contrib.metal_primitives:
             raise FrameTransformError(
                 f"{contrib.name}: keep_frame 只支持多边形组件，"
                 "段式/原生图元须用 representation='frame'")
@@ -533,6 +585,9 @@ def mirror_contribution(contrib, tf: FrameTransform):
                   for i, s in enumerate(contrib.segments)],
         declared_sheets=[mirror_sheet(s, f"{contrib.name}.sheets[{i}]")
                          for i, s in enumerate(contrib.declared_sheets)],
+        metal_primitives=[mirror_metal_face(
+                              f, f"{contrib.name}.metal_primitives[{i}]")
+                          for i, f in enumerate(contrib.metal_primitives)],
         keepouts=[mirror_keepout(k, tf.axis_um, f"{contrib.name}.keepouts[{i}]")
                   for i, k in enumerate(contrib.keepouts)],
         bridge_spans=[mirror_bridge_span(s, tf.axis_um,
@@ -554,6 +609,11 @@ def _mirror_instance_local_parts(inst: dict, tf: FrameTransform) -> dict:
                 f"{inst.get('name')}.local_contours[{i}].local_rings")
             rows.append(item)
         out["local_contours"] = rows
+    if "metal_primitives" in inst:
+        out["metal_primitives"] = [
+            mirror_metal_face(face,
+                              f"{inst.get('name')}.metal_primitives[{i}]")
+            for i, face in enumerate(inst.get("metal_primitives") or [])]
     if "segments" in inst:
         out["segments"] = [mirror_segment(s, tf,
                                           f"{inst.get('name')}.segments[{i}]")
@@ -591,7 +651,7 @@ def mirror_instance(inst: dict, tf: FrameTransform,
 def _mirror_instance_keep_frame(inst: dict, tf: FrameTransform,
                                 frame: tuple[float, float, float]) -> dict:
     """旧兼容：帧不变，局部点关于世界竖线的局部像做反射。"""
-    if inst.get("segments") or inst.get("sheets"):
+    if inst.get("segments") or inst.get("sheets") or inst.get("metal_primitives"):
         raise FrameTransformError(
             f"{inst.get('name')}: keep_frame 只支持 local_contours")
     ang, ox, oy = (float(v) for v in frame)

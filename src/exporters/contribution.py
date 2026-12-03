@@ -72,6 +72,8 @@ class InstanceContribution:
     bridge_sizes: dict = field(default_factory=dict)
     #: 新段式器件自带的图元配方；内置 PF/谐振器仍由 ``segment_sheets`` 生成。
     declared_sheets: list = field(default_factory=list)
+    #: Flip Q 层金属的原生图元面（opt-in）。每面含 row/primitives/fillet。
+    metal_primitives: list[dict] = field(default_factory=list)
 
 
 def etch_group_for(chip: str, layer: str, unit) -> str:
@@ -81,8 +83,34 @@ def etch_group_for(chip: str, layer: str, unit) -> str:
     return f"etch_{chip}"
 
 
+def _flip_metal_faces(design, comp) -> list[dict]:
+    """从 FlipUnit 实例选项算 Q 层金属图元面（局部坐标，µm）。
+
+    几何参数只读组件选项；与 ``qlibrary/flip_q.py`` 的构造顺序一致。
+    面只存局部图元/倒角点；``<实例>.<行名>`` 的 member 由渲染端派生，
+    保证 replica 成员逐字段一致。
+    """
+    from . import netlist as nl
+    from ..toolbox_metal import flip_sector_recipe as FS
+
+    faces = FS.flip_faces(
+        radius_Q=nl._opt_um(design, comp, "radius_Q"),
+        deg_Q=float(comp.options["deg_Q"]),
+        W_JJ=nl._opt_um(design, comp, "W_JJ"),
+        gap_Q_C=nl._opt_um(design, comp, "gap_Q_C"),
+        W_C1=nl._opt_um(design, comp, "W_C1"),
+        gap_50um=nl._opt_um(design, comp, "gap_50um"),
+        sub_Q=nl._opt_um(design, comp, "sub_Q"),
+        deg_Q_C=float(comp.options["deg_Q_C"]),
+        fillet_um=nl._opt_um(design, comp, "fillet"),
+        with_couplers=_truthy(comp.options.get("with_couplers", True)),
+    )
+    return faces
+
+
 def polygon_contribution_from_decl(design, comp, name: str, decl: dict,
-                                   unit=None, already_radiused=None
+                                   unit=None, already_radiused=None,
+                                   metal_recipe=None
                                    ) -> InstanceContribution:
     """执行多边形组件的几何工作，返回贡献记录（不认 kind）。"""
     from . import netlist as nl
@@ -96,9 +124,19 @@ def polygon_contribution_from_decl(design, comp, name: str, decl: dict,
     policy = nl.fit_policy_for_decl(decl)
     tf = FT.from_meta(decl)
     legacy_mirror = (tf is not None and tf.representation == "keep_frame")
+    metal_faces = []
+    metal_rows = set()
+    if metal_recipe == "flip_sectors":
+        metal_faces = _flip_metal_faces(design, comp)
+        metal_rows = {str(face["row"]) for face in metal_faces}
+    elif metal_recipe not in (None, ""):
+        raise ValueError(f"{name}: 未注册的金属图元配方 {metal_recipe!r}")
     parts = []
     for _, row in comp.qgeometry_table("poly").iterrows():
         is_metal = not bool(row["subtract"])
+        if is_metal and str(row["name"]) in metal_rows:
+            # 该行由原生图元面替代；不得同时留下轮廓，避免重复建面。
+            continue
         geom = row.geometry
         if legacy_mirror:
             # 旧 FlipUnit 兼容路径：先在**世界坐标**做与 mirror_component_x
@@ -150,6 +188,7 @@ def polygon_contribution_from_decl(design, comp, name: str, decl: dict,
         already_radiused=already_radiused,
         parts=parts,
         etch_group=etch.get("group") or etch_group_for(chip, layer, unit),
+        metal_primitives=metal_faces,
     )
     if extra_recipe == "cbit":
         contrib.extra["object_name"] = name
@@ -623,5 +662,8 @@ def to_instance(contrib: InstanceContribution, decl: dict | None = None) -> dict
         ],
         "segments": list(contrib.segments),
     }
+    if contrib.metal_primitives:
+        # opt-in：Q 层金属由原生图元面表达；默认导出不含该键。
+        inst["metal_primitives"] = [dict(face) for face in contrib.metal_primitives]
     inst.update(contrib.extra)
     return inst

@@ -55,6 +55,7 @@
 | 倒角 | 23° 线–弧尖角 | 10 | 个 | 每单元 1 个，含在 82 内 |
 | 导出 | `BRIDGES` | — | — | 网表总是声明桥；渲染端 `--bridges` 决定是否建 |
 | 导出 | `BRIDGE_MODE` | exact | — | 每单元按自己的 trace 布桥 |
+| 导出 | `FLIP_PRIMITIVES` | False | — | opt-in：Flip Q 层金属写 `metal_primitives`（circle/arc/polyline） |
 | 导出 | `OUT_NETLIST` | `out/u10_netlist.json` | — | 唯一导出文件名 |
 | 端口 | `PORT_PINS` | p1、p2 | — | PF 两个端口 |
 | 端口 | 端口阻抗 | 50 | Ω | Eigenmode 下赋 50 Ω 集总 RLC |
@@ -171,11 +172,43 @@
 
 镜像布局的视觉与连接需内网建模确认；离线只证明几何/合同。
 
+## 3.3 Flip Q 层金属图元面（opt-in）
+
+默认导出仍是 4 行金属 `local_contours`（Q_pad 1339 点、C1 各 249/250 点）。
+显式 `--flip-primitives` 才把 Q_pad / C1_2 / C1_3 / C1_4 写成实例级
+`metal_primitives`：
+
+- `Q_pad`：`circle` r=66 + 两片 inner=0 扇形（轴 45°/225°，r=127，±12.5°）
+  + 45° 引线 `polyline`（4 × 156 µm）；
+- `C1_x`：`arc` 扇环 75→137 µm，±24°，轴 90°/180°/270°；
+- 扇形线优先：扇环 `[Line,Arc,Line,Arc]`、实心扇形 `[Line,Arc]`；
+- 每面带 1.5 µm 后倒角点（Q_pad 12、C1 各 4），渲染端在 unite 之后按
+  世界坐标做 HFSS 后倒角；图元本身不烤圆角；
+- 镜像走通用 frame transform：arc `start_deg -> 180-start`、
+  `sweep_deg -> -sweep`，circle/polyline `x -> -x`；不调用
+  `mirror_component_x`；
+- replica：模板图元面倒角后由 `DuplicateAlongLine` 复制，10 单元顺序不变。
+
+离线验收（`tests/test_flip_sector_recipe.py`）：图元并集 + 后倒角 vs 现有
+轮廓 Hausdorff ≤0.016 µm，面积等效边界偏差 ≤0.0013 µm；尖角版 0.63 µm。
+
+内网交付物（不连 AEDT，1 单元）：
+
+| 文件（scratch） | 字节 | sha256 |
+|:--|--:|:--|
+| u1_flip.json | 579,398 | `2ac63d40ab01b875a84ba0d1733740f87feddae959d653a0c18938f70568437f` |
+| u1_flip_mirror.json | 579,383 | `d8fa58bdcb69b858bafda9aae951d875389dafef91b1d0798f53f1e1aef6e28d` |
+
+`u1_flip.json` 用默认 FlipUnit 镜像（引线朝左，远端 x≈−108.9 µm）；
+`u1_flip_mirror.json` 用 `--unit-mirror x --mirror-units 0`。离线
+`--check` / `--dry-run` 通过（4 个图元面 / 7 个图元 / 24 个后倒角点）。
+内网需看扇形是否圆、Q pad 是否闭合、后倒角是否落在正确顶点。
+
 ## 4. 建模脚本
 
 | 文件 | 大小 (B) | SHA256 |
 |:--|--:|:--|
-| `build_hfss.py` | 249,499 | `d2b0f372d10159c0bd90a87656b6d99f5fa6703de5e914400e18ed1bb23d5126` |
+| `build_hfss.py` | 261,787 | `a0271c25c11e09d8c97285b91704ef83a911b6020adf6c49de1f56eaa6450115` |
 | `check_model.py` | 8,427 | `C296319E32A95C24A691F7ACA8578FD3F3B6F017B63A4B6BEEECBD571449C3B9` |
 
 正式建模参数：
