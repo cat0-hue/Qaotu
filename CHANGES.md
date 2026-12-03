@@ -1,5 +1,39 @@
 # 变更说明
 
+## 2026-12-03 Cbit 蚀刻改为法线平移 gap；bar/圆凹角走 unite 后倒角
+
+- `qlibrary/cbit.py` 的蚀刻不再用 `pad.buffer(gap)` 做回心放大，改为：
+  圆 `r_pad+gap`；横臂 `(bar_length+2gap)×(bar_width+2gap)` 圆角保留金属的
+  `fillet`（1.5），四角圆心相对金属角平移 (±gap, ±gap)；脖子
+  `(feed_width+2gap)×(neck_length+2gap)` 是直角矩形。C/D 的 `gap_fillet`
+  opening 只作用于 C/D 附近，脖子底部两个直角不再被重新倒圆。金属 pad 不变。
+- bar 与圆交界的 4 个凹角在组件 etch 里保持尖角；导出端新增特征类
+  `cbit_bar_circle_concave`（每颗 4 个，u10 共 40），坐标是局部
+  (±58.983, ±11.000) 经实例变换。`features` 从 82 变为 **122**，`splice.fillet`
+  增加 `count_per=4` 的条目；它们在 subtract/unite 之后由 HFSS `fillet`
+  1.5 µm，不在组件里预倒，也不回退组件几何。
+- 三份交付网表重导：
+  `u10_netlist.json` 6 424 584 B `a8461fd0…`；
+  `sample_netlist.json` 661 429 B `6cd7b73c…`；
+  `swapped_netlist.json` 6 414 023 B `9bd183ca…`。
+  每颗 Cbit 蚀刻局部轮廓 188 点、合并面 184 点（旧 1,215 / 528），
+  u10 桥座仍 571，`cbit_gap_CD` 20 个特征点逐字节不变。
+- `toolbox_metal/cbit_pad_recipe.py` 与 `out/build_hfss.py` 的蚀刻图元同步为
+  3 个（圆 + 横臂 1.5 圆角矩形 + 脖子直角矩形）。u10 验收：原始/合并最大偏差
+  0.0181/0.0190 µm，C/D 特征点差 1.69e-7 µm，均过 0.05/0.01 线；`--cbit-etch-primitives`
+  失败仍整组回退 184 点合并轮廓。
+- 内网实测：`--cbit-etch-primitives` 用 raw `CreateCircle` 时，40 个
+  `cbit_bar_circle_concave` 里有 20 个（朝谐振器一侧）post-unite fillet 选到
+  180° 弧采样点。改为与组件一致的 32 段/象限折线圆后，bar/圆角点落在
+  (58.9695, ±11)，与默认 184 点轮廓相同；设备端等待复测。
+- 新增金属 pad 图元配方（opt-in `--cbit-pad-primitives`）：圆 `r_pad` + 横臂
+  `250×12`（1.5 圆角）+ 脖子 `10×20`（顶部压进圆盘、底部直角）+ 4 个 bar/圆
+  凹角 + 2 个 A/B 凹角补片，unite 成 `pad_<inst>` 进 metals，`cbit_pad_ground`
+  成员名不变；验收 0.0198 µm。默认路径仍是 458 点 pad 轮廓。
+- 同步 `VARIABLES.md`、`src/CLAUDE.md`、`arch_hooks`（122）与相关测试
+  （交付哈希、`test_merged_etch` 点数、`test_step2_gaps` 计数、
+  `test_cbit_pad_recipe` 图元/特征/假 AEDT 建面与回退）。
+
 ## 2026-12-03 Cbit 蚀刻原生图元配方：渲染端 opt-in，失败整组回退
 
 - `out/build_hfss.py` 新增 `--cbit-etch-primitives`（默认关）。开启时每颗

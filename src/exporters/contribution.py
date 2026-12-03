@@ -144,8 +144,9 @@ def polygon_contribution_from_decl(design, comp, name: str, decl: dict,
     if extra_recipe == "cbit":
         contrib.extra["object_name"] = name
         contrib.extra["neck_fillet_um"] = nl._opt_um(design, comp, "neck_fillet")
-        # 渲染端算 Cbit 脖子–圆盘缝 C/D 角（特征类 cbit_gap_CD）用的参数
-        for key in ("r_pad", "feed_width", "gap"):
+        # 渲染端算 Cbit 脖子–圆盘缝 C/D 角（特征类 cbit_gap_CD）与
+        # bar/圆凹角（cbit_bar_circle_concave）用的参数。
+        for key in ("r_pad", "feed_width", "gap", "bar_width"):
             contrib.extra[f"{key}_um"] = nl._opt_um(design, comp, key)
     for key, value in (decl.get("extra") or {}).items():
         contrib.extra.setdefault(key, value)
@@ -561,18 +562,32 @@ def pf_features(inst: dict, classes) -> list[dict]:
 
 
 def cbit_features(inst: dict, classes) -> list[dict]:
-    """Cbit 特征点：脖子圆盘缝 C/D 两角，仍按 cbit 实例参数算。"""
-    if classes is not None and "cbit_gap_CD" not in classes:
-        return []
+    """Cbit 特征点：脖子圆盘缝 C/D 两角 + bar/圆 4 个凹角。"""
     r_pad, fw, gap = (inst.get("r_pad_um"), inst.get("feed_width_um"),
                       inst.get("gap_um"))
     if None in (r_pad, fw, gap):
         raise ValueError(f"{inst['name']}: 网表缺 r_pad_um/feed_width_um/gap_um，"
-                         "算不出 C/D 角")
-    hg = 0.5 * float(fw) + float(gap)
-    yg = -math.sqrt(max((float(r_pad) + float(gap)) ** 2 - hg * hg, 0.0))
-    return [_world_feature(inst, "cbit_gap_CD", inst["name"], (sx * hg, yg))
-            for sx in (-1, 1)]
+                         "算不出 Cbit 特征点")
+    out = []
+    if classes is None or "cbit_gap_CD" in classes:
+        hg = 0.5 * float(fw) + float(gap)
+        yg = -math.sqrt(max((float(r_pad) + float(gap)) ** 2 - hg * hg, 0.0))
+        out.extend(_world_feature(inst, "cbit_gap_CD", inst["name"],
+                                  (sx * hg, yg)) for sx in (-1, 1))
+    if classes is None or "cbit_bar_circle_concave" in classes:
+        bar_width = inst.get("bar_width_um")
+        if bar_width is None:
+            raise ValueError(f"{inst['name']}: 网表缺 bar_width_um，"
+                             "算不出 bar/圆凹角")
+        outer_r = float(r_pad) + float(gap)
+        edge = 0.5 * float(bar_width) + float(gap)
+        if edge >= outer_r:
+            raise ValueError(f"{inst['name']}: bar_width/2+gap 超过蚀刻圆")
+        cx = math.sqrt(outer_r ** 2 - edge ** 2)
+        out.extend(_world_feature(inst, "cbit_bar_circle_concave",
+                                  inst["name"], (sx * cx, sy * edge))
+                   for sx in (-1, 1) for sy in (-1, 1))
+    return out
 
 
 #: 特征点配方注册表。顺序即旧渲染端的汇总顺序（谐振器 → Cbit → PF）。

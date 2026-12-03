@@ -25,11 +25,12 @@ def _mask(targets, reach):
     return unary_union([Point(t).buffer(reach, resolution=32) for t in targets])
 
 
-def _round_metal_corners(poly, targets, radius, reach=None):
-    """在 ``targets`` 附近把**凹角**填圆（加金属）。
+def _fillet_concave_corners(poly, targets, radius, reach=None):
+    """在 ``targets`` 附近的**凹角**补圆角（加材料），其它角不动。
 
-    做法：闭运算（先膨胀再腐蚀）只改凹角，再与目标附近的小圆取交集，
-    避免影响器件其它角。``radius`` / 坐标单位都是 mm。
+    闭运算（先膨胀再腐蚀）只填凹角，再与目标附近的小圆取交集，避免影响
+    器件其它角。金属 A/B 凹角用这一实现；蚀刻的 bar/圆凹角保持尖角，交给
+    unite 后的 HFSS 倒角。``radius`` / 坐标单位都是 mm。
     """
     if radius <= 0 or poly.is_empty:
         return poly
@@ -40,6 +41,33 @@ def _round_metal_corners(poly, targets, radius, reach=None):
     return out if out.is_valid else out.buffer(0)
 
 
+def _open_concave_corners(poly, targets, radius, reach=None):
+    """只在 ``targets`` 附近做 opening，用来清理 C/D 拼接点。
+
+    全局 opening 会把脖子底部的凸角重新倒圆；这里把去除量限制在目标附近
+    的小圆内，脖子底部保持直角。
+    """
+    if radius <= 0 or poly.is_empty:
+        return poly
+    reach = 4.0 * radius if reach is None else reach
+    opened = poly.buffer(-radius, join_style=1).buffer(radius, join_style=1)
+    remove = poly.difference(opened).intersection(_mask(targets, reach))
+    out = poly.difference(remove)
+    return out if out.is_valid else out.buffer(0)
+
+
+def _rounded_rectangle(width, height, radius):
+    """以原点为中心的圆角矩形；``radius=0`` 时保持直角。"""
+    rect = draw.rectangle(width, height, 0.0, 0.0)
+    if radius <= 0:
+        return rect
+    half_min = 0.5 * min(width, height)
+    if radius > half_min:
+        raise ValueError(f"圆角 {radius} 超过半宽/半高 {half_min}")
+    # 先内缩成直边（mitre），再外扩补圆角；四角圆心距金属角 (±radius)。
+    return rect.buffer(-radius, join_style=2).buffer(radius, join_style=1)
+
+
 class Cbit(QComponent):
     """谐振器末端圆盘（默认 r=55 µm）+ 两根短臂。
 
@@ -47,6 +75,14 @@ class Cbit(QComponent):
     * 金属 2 个角（A/B）由 ``neck_fillet``（默认 1.5 µm）在组件几何里倒圆；
     * 缝隙 2 个角（C/D）在导出时写进 ``fillet_targets``，由建模端
       在 ``ground_C_chip`` 上统一倒角，避免在 etch 里产生零宽夹缝。
+
+    蚀刻（``etch``，负片）按外法线平移 gap 构造，不做同心放大：
+    * 圆：``r_pad + gap``，同心；
+    * 横臂：``(bar_length+2gap) × (bar_width+2gap)`` 圆角矩形，圆角等于
+      金属的 ``fillet``（默认 1.5 µm），四角圆心相对金属角平移 (±gap, ±gap)；
+    * 脖子：``(feed_width+2gap) × (neck_length+2gap)`` 直角矩形，底部保持直角；
+    * bar 与圆交界的 4 个凹角在组件里保持尖角；导出端写特征类
+      ``cbit_bar_circle_concave``，由 HFSS 在 unite 后倒 1.5 µm。
     """
 
     # 每个象限的圆弧离散段数。32 对 55 µm 半径的圆盘已足够细，
@@ -116,18 +152,37 @@ class Cbit(QComponent):
 
         # 脖子与圆盘相接的 2 个金属角（A/B）：直接在组件几何里倒圆。
         if neck_fillet > 0:
-            pad = _round_metal_corners(
+            pad = _fillet_concave_corners(
                 pad, [(-half_feed, y_top), (half_feed, y_top)],
                 neck_fillet)
 
-        # 4. 单独生成蚀刻缝；不对金属 pad 做额外缓冲。
+        # 4. 蚀刻：直边各外移 gap；横臂圆角保留金属半径 fillet，四角圆心
+        #    相对金属角沿外法线平移 (±gap, ±gap)；bar 与圆交界的 4 个凹角
+        #    保持尖角（由导出端特征类 cbit_bar_circle_concave 在 unite 后
+        #    交给 HFSS 倒角）；脖子底部保持直角。金属 pad 不变。
         etch = None
         if gap > 0:
-            etch = pad.buffer(gap, join_style=1)
+            outer_r = r + gap
+            half_bar = 0.5 * w + gap
+            if half_bar >= outer_r:
+                raise ValueError(f"{self.name}: bar_width/2 + gap 不小于蚀刻圆半径")
+            etch = draw.union([
+                draw.Point(0.0, 0.0).buffer(
+                    outer_r, resolution=self.CIRCLE_RESOLUTION),
+                _rounded_rectangle(length + 2.0 * gap, w + 2.0 * gap, fillet),
+                draw.rectangle(feed_w + 2.0 * gap, neck + 2.0 * gap,
+                               0.0, -(r + 0.5 * neck)),
+            ])
+            # C/D 是拼接后才出现的缝；opening 只作用于 C/D 附近，脖子底部
+            # 的 2 个直角不受影响。
             if gap_fillet > 0:
-                etch = etch.buffer(-gap_fillet, join_style=1).buffer(
-                    gap_fillet, join_style=1
-                )
+                half_neck = 0.5 * feed_w + gap
+                y_cd = -math.sqrt(
+                    max(outer_r * outer_r - half_neck * half_neck, 0.0))
+                etch = _open_concave_corners(
+                    etch,
+                    [(sx * half_neck, y_cd) for sx in (-1, 1)],
+                    gap_fillet)
 
         # 5. 统一在几何构建完成后做旋转和平移，避免中间对象反复变换。
         origin = (0.0, 0.0)

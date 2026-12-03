@@ -113,8 +113,8 @@ def test_merged_etch_counts_and_totals():
     assert len(q) == 10 and all(len(g["merged_surfaces"]) == 1 for g in q)
     assert sum(len(g["provenance"]) for g in groups) == 60
     assert sum(g["raw_n"] for g in groups) == 60
-    assert sum(g["raw_points"] for g in groups) == 54340
-    assert sum(g["merged_points"] for g in groups) == 15530
+    assert sum(g["raw_points"] for g in groups) == 44070
+    assert sum(g["merged_points"] for g in groups) == 12090
     counts = BH.negative_sheet_counts(data)
     assert counts["merged"] == 20 and counts["raw"] == 15 and counts["total"] == 35, counts
     assert counts["failures"] == [], counts["failures"]
@@ -124,9 +124,9 @@ def test_merged_etch_counts_sample_and_swapped():
     """sample / swapped 跟随同一导出：轮廓全部合并且 segment 负片不动。"""
     expect = {
         "sample": {"groups": 2, "surfaces": 2, "contour": 6, "raw": 4, "total": 6,
-                   "merged_points": 1553},
+                   "merged_points": 1209},
         "swapped": {"groups": 11, "surfaces": 20, "contour": 60, "raw": 13,
-                    "total": 33, "merged_points": 15530},
+                    "total": 33, "merged_points": 12090},
     }
     for name, exp in expect.items():
         data = _netlist(name)

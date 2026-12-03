@@ -98,7 +98,7 @@ def test_transmon_swap_clearance_and_offline_render():
     assert summary["live"] is False
     assert summary["failures"] == []
     assert summary["n_sheets"] > 0
-    assert summary["fillet_targets"] == {"ground_C_chip": 82}
+    assert summary["fillet_targets"] == {"ground_C_chip": 122}
     assert summary["n_bridge_seeds"] == 57
 
 

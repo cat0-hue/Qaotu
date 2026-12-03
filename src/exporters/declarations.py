@@ -86,6 +86,8 @@ BUILTIN_DECLARATIONS = {
         "fillet": [
             {"class": "cbit_gap_CD", "order": 1, "after": "unite_ground",
              "per": "unit", "count_per": 2},
+            {"class": "cbit_bar_circle_concave", "order": 2,
+             "after": "unite_ground", "per": "unit", "count_per": 4},
         ],
     },
     "flip_unit": {

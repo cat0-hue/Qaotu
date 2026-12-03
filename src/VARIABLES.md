@@ -49,7 +49,7 @@
 | Moat | `MOAT_CLEARANCE` | 20 | µm | 相对 JJ 枝节末端的余量 |
 | Moat | 实际半径 | 176 | µm | JJ 枝节 156 + 20 |
 | 倒角 | 半径 | 1.5 | µm | 网表 `splice.fillet` 特征类 |
-| 倒角 | 目标数 | 82 | 个 | 5×N + 8×n（N=10, n=4；含 PF A/B 8 个、支节尖端 8 个） |
+| 倒角 | 目标数 | 122 | 个 | 5×N + 8×n + 4×N（N=10, n=4；含 PF A/B 8 个、支节尖端 8 个、Cbit bar/圆凹角 40 个） |
 | 倒角 | 23° 线–弧尖角 | 10 | 个 | 每单元 1 个，含在 82 内 |
 | 导出 | `BRIDGES` | — | — | 网表总是声明桥；渲染端 `--bridges` 决定是否建 |
 | 导出 | `BRIDGE_MODE` | exact | — | 每单元按自己的 trace 布桥 |
@@ -57,13 +57,13 @@
 | 端口 | `PORT_PINS` | p1、p2 | — | PF 两个端口 |
 | 端口 | 端口阻抗 | 50 | Ω | Eigenmode 下赋 50 Ω 集总 RLC |
 
-### 1.1 网表交付哈希（2026-12-01）
+### 1.1 网表交付哈希（2026-12-03）
 
 | 文件 | 字节 | sha256 |
 |:--|--:|:--|
-| `u10_netlist.json` | 7 300 634 | `3456f924bc1e5c1ad2fe553dab96c2565ddf23d5c43beee6385576b41ac08b4a` |
-| `sample_netlist.json` | 747 690 | `9ceedf9632f611016959c5c3f3c232af6ecf3a991e67596f8f12a86155571373` |
-| `swapped_netlist.json` | 7 290 073 | `0de7492ad0b439c89cabc138980297bc770f2f03bde38b558f7237b3ff709064` |
+| `u10_netlist.json` | 6 424 584 | `a8461fd05ab09acfcab7f05974b27dcc999ce8f334ad9aaf30ec1e338800f752` |
+| `sample_netlist.json` | 661 429 | `6cd7b73c2aacbd1ba067c3a5e87151b41c5857f9d437bebb5b9ee95bf50f1ce4` |
+| `swapped_netlist.json` | 6 414 023 | `9bd183ca8b48691384def1d051cae15226788e5a932ce9d6eb9a6a42753f85d6` |
 
 ## 2. 每单元独立变量
 
@@ -89,16 +89,16 @@
 
 | 项目 | `u10_netlist.json` |
 |:--|--:|
-| 文件大小 (B) | 7,300,634 |
+| 文件大小 (B) | 6,424,584 |
 | 实例数 | 41 |
 | 构造段 | 58 |
 | 桥种子 / 桥座 | 57 / 571 |
 | 构造片（默认合并负片） | 100 = 65 金属 + 20 合并负片 + 15 段原生负片 |
 | 负片总数 | 35（旧原始路径 75；`--raw-etch` 回到 140 张构造片） |
 | unite 步 | 25 |
-| 倒角目标 | 82（顶层 `features`） |
+| 倒角目标 | 122（顶层 `features`；含 Cbit bar/圆凹角 40） |
 | 端口 | 2 |
-| SHA256 | `3456f924bc1e5c1ad2fe553dab96c2565ddf23d5c43beee6385576b41ac08b4a` |
+| SHA256 | `a8461fd05ab09acfcab7f05974b27dcc999ce8f334ad9aaf30ec1e338800f752` |
 
 ## 3.1 全单元原生扫参（opt-in）
 
@@ -132,7 +132,7 @@
 
 | 文件 | 大小 (B) | SHA256 |
 |:--|--:|:--|
-| `build_hfss.py` | 272,965 | `fd0f5ef27a8577d9562c9aa400902807cef74ef58aed77a1d88540bee34a6eaf` |
+| `build_hfss.py` | 286,542 | `044d2cf010a98593d93e7eb91db8ae762093e451ba7ebcce13a33bc6824cc1e6` |
 | `check_model.py` | 8,427 | `C296319E32A95C24A691F7ACA8578FD3F3B6F017B63A4B6BEEECBD571449C3B9` |
 
 正式建模参数：
@@ -141,7 +141,8 @@
 |:--|:--|
 | 输入 | `--netlist u10_netlist.json`（`--json` 已停用） |
 | 倒角 | unite 后按网表特征类，半径 1.5 µm；`--no-fillet` 关闭 |
-| Cbit 图元（opt-in） | `--cbit-etch-primitives`，默认关；验收或建面失败整组回退合并轮廓 |
+| Cbit 蚀刻图元（opt-in） | `--cbit-etch-primitives`，默认关；验收或建面失败整组回退合并轮廓 |
+| Cbit 金属图元（opt-in） | `--cbit-pad-primitives`，默认关；验收或建面失败整组回退 pad 轮廓 |
 | 端口 | `--ports`（Eigenmode 50 Ω 终端） |
 | 求解 | `--solve` |
 | 无桥命令 | `python build_hfss.py --netlist u10_netlist.json --fresh --keep-etch --substrate --airbox --ports --solve` |
@@ -172,4 +173,5 @@ set PYTHONPATH=projects;.
 ```
 
 > `TURN_FILLET=25 µm` 是波导转弯半径；倒角统一为 1.5 µm。  
-> Cbit C/D 角在导出端对 `etch_C_chip` 做 0.10 µm simplify，清掉布尔合并留下的约 0.036 µm 微小三角，使 `minimum_clearance > 1 µm`，并避免 AEDT `cant_blend_vertex`。
+> Cbit C/D 角在导出端对 `etch_C_chip` 做 0.10 µm simplify，清掉布尔合并留下的约 0.036 µm 微小三角，使 `minimum_clearance > 1 µm`，并避免 AEDT `cant_blend_vertex`。  
+> Cbit 蚀刻改为按外法线平移 gap 构造（不回心放大）：横臂端部 1.5 弧、脖子底部直角；bar 与圆 4 个凹角在组件里保持尖角，导出为 `cbit_bar_circle_concave`，在 subtract/unite 后由 HFSS 倒 1.5 µm。

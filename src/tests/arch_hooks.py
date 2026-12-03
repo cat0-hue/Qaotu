@@ -1334,7 +1334,13 @@ U10_FILLET_TOTAL = 66  # 5N+4n, N=10, n=4（不含 PF A/B；步骤 1 / 旧 JSON 
 U10_PF_AB_PER_STUB = 2
 U10_FILLET_TOTAL_STEP2 = 74
 #: P4b 之后当前模型的目标数：+ 2n 个支节金属尖端（缝隙末端与中心导体交界）。
+#: 这是旧参考 JSON 的模型数；网表新增 Cbit bar/圆凹角后见
+#: ``U10_FILLET_TOTAL_NETLIST``。
 U10_FILLET_TOTAL_MODEL = 82
+#: 每颗 Cbit 的 bar/圆 4 个凹角（组件保持尖角，unite 后由 HFSS 倒）。
+U10_CBIT_BAR_CIRCLE_PER_UNIT = 4
+#: 当前网表特征类合计：82 + 4N = 122（N=10）。
+U10_FILLET_TOTAL_NETLIST = 122
 U10_PORT_COUNT = 2
 # 对象数：三个数含义不同，不要混用
 U10_JSON_OBJECTS = 72              # 旧交付 JSON 的 objects 条数（C_chip 22 + Q_chip 50），不是 AEDT 数
@@ -1813,10 +1819,11 @@ U10_STUB_TIP_METAL_PER_STUB = 2
 
 
 def assert_step2_fillet_classes(netlist: dict, u10: bool = True):
-    """步骤 2 倒角特征类：5N + 8n = 82（N=10, n=4）。
+    """步骤 2 倒角特征类：5N + 8n + 4N = 122（N=10, n=4）。
 
     66 = 5N+4n 是旧路径/步骤 1 的地面目标；之后每根支节再加 4 个：
     PF A/B 的 T 结金属角 2 个，以及缝隙末端与中心导体之间的直角 2 个。
+    每颗 Cbit 另加 4 个 bar/圆凹角（cbit_bar_circle_concave）。
     """
     from Qaotu.src import spec
     n_units, n_stubs = _netlist_n_units_stubs(netlist)
@@ -1838,13 +1845,14 @@ def assert_step2_fillet_classes(netlist: dict, u10: bool = True):
     n_ab_geom = len(netlist_pf_ab_points(netlist)) if n_stubs else 0
     got = fillet_feature_total(netlist)
     exp = (5 * n_units + 4 * n_stubs + U10_PF_AB_PER_STUB * n_stubs
-           + U10_STUB_TIP_METAL_PER_STUB * n_stubs)
+           + U10_STUB_TIP_METAL_PER_STUB * n_stubs
+           + U10_CBIT_BAR_CIRCLE_PER_UNIT * n_units)
     assert n_ab_geom == U10_PF_AB_PER_STUB * n_stubs, (n_ab_geom, n_stubs)
     assert got == exp, (
-        f"倒角特征类合计 {got}，应为 5N+8n = {5 * n_units + 4 * n_stubs}+{n_ab_geom}+{2 * n_stubs} = {exp}"
+        f"倒角特征类合计 {got}，应为 5N+8n+4N = {5 * n_units + 4 * n_stubs}+{n_ab_geom}+{2 * n_stubs}+{4 * n_units} = {exp}"
         f"（N={n_units}, n={n_stubs}）")
     if n_units == 10 and n_stubs == 4:
-        assert exp == U10_FILLET_TOTAL_MODEL == U10_FILLET_TOTAL + 16
+        assert exp == U10_FILLET_TOTAL_NETLIST == U10_FILLET_TOTAL + 56
 
 
 def assert_plan_fillets_pf_ab(plan: dict):

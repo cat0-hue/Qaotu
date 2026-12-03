@@ -1,16 +1,18 @@
 # -*- coding: utf-8 -*-
 """Cbit 蚀刻原生 pad-offset 图元配方的验收与 opt-in 接线（不连 AEDT）。
 
-* 配方由 ``toolbox_metal/cbit_pad_recipe.py`` 给出（圆 + 两个圆角矩形）；
-* 参考是 u10 网表里 Cbit 的 ``local_contours.etch``（1,215 点未卫生环）与
-  ``merged_etches.etch_C_chip``（每面 528 点、10 面）；
+* 配方由 ``toolbox_metal/cbit_pad_recipe.py`` 给出（圆 + 横臂 1.5 圆角矩形
+  + 脖子直角矩形）；bar/圆 4 个凹角在组件里保持尖角，由导出端特征类
+  ``cbit_bar_circle_concave`` 在 unite 后交给 HFSS 倒 1.5 µm；
+* 参考是 u10 网表里 Cbit 的 ``local_contours.etch``（188 点未卫生环）与
+  ``merged_etches.etch_C_chip``（每面 184 点、10 面）；
 * 验收线：最大偏差 ≤ 0.05 µm，``cbit_gap_CD`` 特征点差 ≤ 0.01 µm；
   不过则 ``select_source`` 明确回退轮廓；
 * ``build_hfss.py --cbit-etch-primitives`` 是显式 opt-in：每颗 Cbit 在实例
-  CS 建 1 圆 + 2 圆角矩形、unite 成一个 subtract 工具，注册同一
-  ``etch_group``；默认路径不调用，三份交付网表哈希与 571 座桥不变；
-* 假 AEDT 记录 CreateCircle / 圆角矩形 polyline / unite，并验证建面或
-  unite 失败时整组回退到现有合并轮廓。
+  CS 建 1 圆 + 2 矩形 + 4 凹角补片、unite 成一个 subtract 工具，注册同一
+  ``etch_group``；默认路径不调用，三份交付网表哈希与 571 座桥按新设计固定；
+* 假 AEDT 记录 CreateCircle / polyline / unite，并验证建面或 unite 失败时
+  整组回退到现有合并轮廓。
 
 用法（Qaotu 工作树根目录）::
 
@@ -38,11 +40,11 @@ OUT = SRC / "out"
 
 DELIVERY = {
     "u10_netlist.json":
-        "3456f924bc1e5c1ad2fe553dab96c2565ddf23d5c43beee6385576b41ac08b4a",
+        "a8461fd05ab09acfcab7f05974b27dcc999ce8f334ad9aaf30ec1e338800f752",
     "sample_netlist.json":
-        "9ceedf9632f611016959c5c3f3c232af6ecf3a991e67596f8f12a86155571373",
+        "6cd7b73c2aacbd1ba067c3a5e87151b41c5857f9d437bebb5b9ee95bf50f1ce4",
     "swapped_netlist.json":
-        "0de7492ad0b439c89cabc138980297bc770f2f03bde38b558f7237b3ff709064",
+        "9bd183ca8b48691384def1d051cae15226788e5a932ce9d6eb9a6a42753f85d6",
 }
 
 
@@ -56,6 +58,11 @@ def _cbit_instances(nl: dict) -> list[dict]:
 
 def _raw_etch_local(inst: dict) -> Polygon:
     row = next(r for r in inst["local_contours"] if r["row"] == "etch")
+    return Polygon(row["local_rings"][0]["exterior"])
+
+
+def _raw_pad_local(inst: dict) -> Polygon:
+    row = next(r for r in inst["local_contours"] if r["row"] == "pad")
     return Polygon(row["local_rings"][0]["exterior"])
 
 
@@ -76,8 +83,8 @@ def _primitive_polygon(prim: dict,
     if prim["type"] == "circle":
         return Point(prim["center"]).buffer(
             prim["r"], quad_segs=circle_quad_segs)
-    if prim["type"] == "rounded_rectangle":
-        ring = cpw.segments_to_ring(CR.rounded_rect_segments(prim),
+    if prim["type"] in ("rounded_rectangle", "corner_fillet"):
+        ring = cpw.segments_to_ring(CR.primitive_segments(prim),
                                     sagitta_um=arc_sagitta_um)
         return Polygon(ring)
     raise AssertionError(f"测试不处理图元类型 {prim['type']!r}")
@@ -85,7 +92,18 @@ def _primitive_polygon(prim: dict,
 
 def _recipe_polygon(prims: list[dict] | None = None) -> Polygon:
     prims = CR.etch_primitives() if prims is None else prims
-    return unary_union([_primitive_polygon(p) for p in prims])
+    union = unary_union([_primitive_polygon(p) for p in prims])
+    # 圆与补片各自离散，接缝处会留下 <1e-5 µm² 的碎洞；真实 AEDT 用
+    # 真圆弧，接缝严格重合。这里按 1e-3 µm 清理离散化残差，远小于 0.05 µm
+    # 验收线，不改变轮廓。
+    cleaned = union.buffer(1e-3, join_style=1).buffer(-1e-3, join_style=1)
+    if cleaned.geom_type == "MultiPolygon":
+        cleaned = max(cleaned.geoms, key=lambda g: g.area)
+    if cleaned.interiors:
+        holes = [Polygon(h).area for h in cleaned.interiors]
+        assert max(holes) < 1e-4, f"配方出现真实孔：{holes}"
+        cleaned = Polygon(cleaned.exterior)
+    return cleaned
 
 
 def _world_pts(pts, inst: dict):
@@ -96,6 +114,17 @@ def _world_pts(pts, inst: dict):
 
 def _world_polygon(poly: Polygon, inst: dict) -> Polygon:
     return Polygon(_world_pts(list(poly.exterior.coords), inst))
+
+
+def _world_to_local_pts(pts, inst: dict):
+    th = -math.radians(inst.get("orientation_deg", 0.0))
+    c, s = math.cos(th), math.sin(th)
+    ox, oy = inst.get("pos_x_um", 0.0), inst.get("pos_y_um", 0.0)
+    out = []
+    for x, y in pts:
+        dx, dy = x - ox, y - oy
+        out.append((dx * c - dy * s, dx * s + dy * c))
+    return out
 
 
 def _max_dist(coords, geom) -> float:
@@ -119,28 +148,38 @@ def _compare(a: Polygon, b: Polygon) -> dict:
     }
 
 
-def _max_radial_um(poly: Polygon, center, target_um: float,
-                   band_um: float = 5.0) -> float:
-    """外圆 r=target 上的最大径向偏差（只取半径落在 target±band 的点）。"""
+def _max_radial_um(points, target_um: float, band_um: float = 5.0,
+                   bar_half_um: float = 11.0, neck_half_um: float = 10.0,
+                   margin_um: float = 2.0) -> float:
+    """外圆 r=target 上的最大径向偏差。
+
+    bar 两侧的凹角补片和脖子接点会伸出/缩进外圆（半径 59–61）；它们不是
+    圆盘误差，按局部坐标排除后再算径向。
+    """
     values = []
-    for p in poly.exterior.coords:
-        dr = math.dist(p, center)
-        if abs(dr - target_um) <= band_um:
-            values.append(abs(dr - target_um))
+    for p in points:
+        dr = math.hypot(p[0], p[1])
+        if abs(dr - target_um) > band_um:
+            continue
+        if abs(p[1]) <= bar_half_um + margin_um:
+            continue
+        if p[1] < 0 and abs(p[0]) <= neck_half_um + margin_um:
+            continue
+        values.append(abs(dr - target_um))
     return max(values) if values else 0.0
 
 
 def _worst_metrics(nl: dict) -> dict:
-    """逐实例比较：配方 vs 原始 1,215 点环、配方 vs 合并 528 点面。"""
+    """逐实例比较：配方 vs 原始 188 点环、配方 vs 合并 184 点面。"""
     prims = CR.etch_primitives()
     recipe_local = _recipe_polygon(prims)
     instances = _cbit_instances(nl)
     surfaces = _merged_c_surfaces(nl)
     assert len(instances) == 10, f"Cbit 实例数 {len(instances)} != 10"
     assert len(surfaces) == 10, f"etch_C_chip 面数 {len(surfaces)} != 10"
-    # merged_surfaces 的点列含闭合点；528 是文档口径。
+    # merged_surfaces 的点列含闭合点；184 是文档口径。
     merged_group = _merged_c_group(nl)
-    assert all(len(s["exterior"]) == 528
+    assert all(len(s["exterior"]) == 184
                for s in merged_group["merged_surfaces"]), \
         [len(s["exterior"]) for s in merged_group["merged_surfaces"]]
 
@@ -152,12 +191,12 @@ def _worst_metrics(nl: dict) -> dict:
     for inst in instances:
         raw = _raw_etch_local(inst)
         raw_row = next(r for r in inst["local_contours"] if r["row"] == "etch")
-        # local_contours 的点列含闭合点；1215 是文档口径。
-        assert len(raw_row["local_rings"][0]["exterior"]) == 1215, (
+        # local_contours 的点列含闭合点；188 是文档口径。
+        assert len(raw_row["local_rings"][0]["exterior"]) == 188, (
             len(raw_row["local_rings"][0]["exterior"]))
         raw_metrics.append(_compare(recipe_local, raw))
-        raw_radial = max(raw_radial,
-                         _max_radial_um(raw, (0.0, 0.0), outer_r))
+        raw_radial = max(raw_radial, _max_radial_um(raw.exterior.coords,
+                                                    outer_r))
 
         recipe_world = _world_polygon(recipe_local, inst)
         nearest = min(surfaces, key=lambda s: s.centroid.distance(
@@ -168,8 +207,9 @@ def _worst_metrics(nl: dict) -> dict:
         merged_metrics.append(_compare(recipe_world, nearest))
         merged_radial = max(
             merged_radial,
-            _max_radial_um(nearest, (inst["pos_x_um"], inst["pos_y_um"]),
-                           outer_r))
+            _max_radial_um(
+                _world_to_local_pts(list(nearest.exterior.coords), inst),
+                outer_r))
 
     def worst(items):
         return max(items, key=lambda m: m["max_deviation_um"])
@@ -212,19 +252,44 @@ def _feature_delta(nl: dict) -> dict:
             "feature_to_recipe_boundary_um": boundary_to_feature}
 
 
+def _arc_sample_dev(poly: Polygon, center, radius: float,
+                    a0_deg: float, a1_deg: float, n: int = 40) -> float:
+    """检查 ``poly`` 边界上存在一段圆心/半径给定的短弧。"""
+    vals = []
+    for k in range(n + 1):
+        a = math.radians(a0_deg + (a1_deg - a0_deg) * k / n)
+        p = Point(center[0] + radius * math.cos(a),
+                  center[1] + radius * math.sin(a))
+        vals.append(poly.boundary.distance(p))
+    return max(vals)
+
+
+def _short_arc_angles(center, p0, p1):
+    a0 = math.degrees(math.atan2(p0[1] - center[1], p0[0] - center[0]))
+    a1 = math.degrees(math.atan2(p1[1] - center[1], p1[0] - center[0]))
+    sweep = a1 - a0
+    while sweep > 180:
+        sweep -= 360
+    while sweep < -180:
+        sweep += 360
+    return a0, a0 + sweep
+
+
 # ---------------------------------------------------------------- 图元
-def test_recipe_is_three_native_primitives_and_closes():
+def test_recipe_is_three_primitives_and_closes():
     prims = CR.etch_primitives()
     assert [p["type"] for p in prims] == [
         "circle", "rounded_rectangle", "rounded_rectangle"], prims
     disk, bar, neck = prims
     assert disk["r"] == 60.0 and disk["center"] == [0.0, 0.0], disk
-    assert bar["size"] == [260.0, 22.0] and bar["corner_radius"] == 6.5, bar
-    assert neck["size"] == [20.0, 30.0] and neck["corner_radius"] == 5.0, neck
+    # 横臂端部圆角 = 金属的 1.5，不是 6.5；四角圆心 = 金属角 + (±5, ±5)。
+    assert bar["size"] == [260.0, 22.0] and bar["corner_radius"] == 1.5, bar
+    # 脖子底部直角，不是 5 µm 圆角。
+    assert neck["size"] == [20.0, 30.0] and neck["corner_radius"] == 0.0, neck
     assert neck["center"] == [0.0, -65.0], neck
 
-    for prim in (bar, neck):
-        segs = CR.rounded_rect_segments(prim)
+    for prim in prims[1:]:
+        segs = CR.primitive_segments(prim)
         cpw.check_closed_segments(segs)
         ring = cpw.segments_to_ring(segs, sagitta_um=1e-6)
         poly = Polygon(ring)
@@ -234,23 +299,27 @@ def test_recipe_is_three_native_primitives_and_closes():
     assert recipe.geom_type == "Polygon", recipe.geom_type
     assert recipe.is_valid and recipe.area > 0
     assert not recipe.interiors, "配方不应产生孔"
-    # 圆 + 横臂 + 脖子必须真连成一张面，而不是三个分离块。
+    # 圆 + 横臂 + 脖子必须真连成一张面。
     assert all(recipe.contains(Point(*p["center"])) for p in prims)
 
 
 def test_recipe_segments_fit_renderer_arc_ring():
-    """圆角矩形段可直接走渲染端 ``_create_arc_ring`` 的 polyline 路径。"""
+    """图元段可直接走渲染端 ``_create_arc_ring`` 的 polyline 路径。"""
     from Qaotu.src.tests.arch_hooks import load_build_hfss
     bh = load_build_hfss()
     for prim in CR.etch_primitives()[1:]:
-        segs = CR.rounded_rect_segments(prim)
+        segs = CR.primitive_segments(prim)
         ordered = bh._ensure_line_ends(segs)
         assert ordered is not None, prim["name"]
         # _ensure_line_ends 把一条直线对半切，保证收口不发生在线段中间。
         kind = lambda sg: sg.get("kind") or sg.get("type")  # noqa: E731
         assert kind(ordered[0]) == "line" and kind(ordered[-1]) == "line"
         pts, kinds = bh._segments_pts(ordered, 0.0)
-        assert kinds.count("Arc") == 4, kinds
+        if prim["type"] == "corner_fillet":
+            assert kinds.count("Arc") == 2, kinds
+        else:
+            expected = 4 if prim["corner_radius"] > 0 else 0
+            assert kinds.count("Arc") == expected, kinds
         expect = 1 + sum(1 if k == "Line" else 2 for k in kinds)
         assert len(pts) == expect, (prim["name"], len(pts), expect)
         assert all(len(p) == 3 for p in pts)
@@ -270,13 +339,13 @@ def test_recipe_matches_current_etch_contour():
     print("Cbit 图元配方验收：")
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
-    # 原始未卫生环与合并后的 528 点面都要过同一条验收线；径向也算。
+    # 原始未卫生环与合并后的 184 点面都要过同一条验收线；径向也算。
     assert metrics["raw"]["max_deviation_um"] <= CR.MAX_DEVIATION_UM, (
         f"配方 vs 原始轮廓最大偏差 "
         f"{metrics['raw']['max_deviation_um']:.6g} µm 超过 "
         f"{CR.MAX_DEVIATION_UM} µm")
     assert metrics["merged"]["max_deviation_um"] <= CR.MAX_DEVIATION_UM, (
-        f"配方 vs 合并 528 点面最大偏差 "
+        f"配方 vs 合并 184 点面最大偏差 "
         f"{metrics['merged']['max_deviation_um']:.6g} µm 超过 "
         f"{CR.MAX_DEVIATION_UM} µm")
     assert metrics["radial_raw_um"] <= CR.MAX_DEVIATION_UM, (
@@ -306,21 +375,105 @@ def test_acceptance_falls_back_when_out_of_tolerance():
     assert not_finite["source"] == "contour", not_finite
 
 
-def test_sharp_rectangles_fail_and_fall_back():
-    """圆角不是可选项：直角横臂/脖子版本偏差 >2.6 µm，必须回退轮廓。"""
+def test_sharp_bar_corners_fail_and_fall_back():
+    """圆角不是可选项：直角横臂版本过不了验收线，必须回退轮廓。"""
     import copy
     nl = _netlist()
     inst = _cbit_instances(nl)[0]
     raw = _raw_etch_local(inst)
-    prims = copy.deepcopy(CR.etch_primitives())
-    prims[1]["corner_radius"] = 0.0
-    prims[2]["corner_radius"] = 0.0
-    metrics = _compare(_recipe_polygon(prims), raw)
+    sharp = copy.deepcopy(CR.etch_primitives())
+    sharp[1]["corner_radius"] = 0.0
+    metrics = _compare(_recipe_polygon(sharp), raw)
     decision = CR.select_source(metrics["max_deviation_um"], 0.0,
                                 metrics["area_delta_um2"])
-    print("直角矩形版本：", json.dumps(metrics, ensure_ascii=False))
+    print("直角横臂：", json.dumps(metrics, ensure_ascii=False))
     assert metrics["max_deviation_um"] > CR.MAX_DEVIATION_UM, metrics
     assert decision["source"] == "contour", decision
+
+
+def test_component_etch_keeps_bar_circle_sharp_and_neck_flat():
+    """组件 etch：bar/圆 4 个凹角保持尖角；脖子底部直角。
+
+    这 4 个角由导出端特征类 ``cbit_bar_circle_concave`` 在 unite 后交给
+    HFSS 倒角，不在组件几何里预倒。
+    """
+    nl = _netlist()
+    inst = _cbit_instances(nl)[0]
+    etch = _raw_etch_local(inst)
+    outer_r = CR.DEFAULTS["r_pad"] + CR.DEFAULTS["gap"]
+    edge = 0.5 * CR.DEFAULTS["bar_width"] + CR.DEFAULTS["gap"]
+    corner_x = math.sqrt(outer_r ** 2 - edge ** 2)
+    fillet = CR.DEFAULTS["fillet"]
+    for sx in (1, -1):
+        for sy in (1, -1):
+            p = (sx * corner_x, sy * edge)
+            assert etch.boundary.distance(Point(p)) < 1e-6, p
+            # 尖角：1.5 凹角弧的位置不在蚀刻边界上（不存在预倒的补片）。
+            ay = sy * (edge + fillet)
+            ax = sx * math.sqrt((outer_r + fillet) ** 2 - ay ** 2)
+            line_point = (ax, sy * edge)
+            circle_point = (outer_r / (outer_r + fillet) * ax,
+                            outer_r / (outer_r + fillet) * ay)
+            a0, a1 = _short_arc_angles((ax, ay), line_point, circle_point)
+            assert _arc_sample_dev(etch, (ax, ay), fillet, a0, a1) > 0.05, (
+                "bar/圆凹角被预倒了，应在 unite 后交给 HFSS")
+    # 脖子底部保持直角：两个顶点就在 (±(feed/2+gap), -(r+neck+gap))。
+    neck_half = 0.5 * CR.DEFAULTS["feed_width"] + CR.DEFAULTS["gap"]
+    bottom = -(CR.DEFAULTS["r_pad"] + CR.DEFAULTS["neck_length"]
+               + CR.DEFAULTS["gap"])
+    assert min(math.dist(p, (neck_half, bottom))
+               for p in etch.exterior.coords) < 1e-6
+    assert min(math.dist(p, (-neck_half, bottom))
+               for p in etch.exterior.coords) < 1e-6
+
+
+def test_bar_circle_features_are_exported():
+    """4 个 bar/圆凹角写成 cbit_bar_circle_concave（每颗 4 个，u10 共 40）。"""
+    nl = _netlist()
+    feats = [f for f in nl.get("features") or []
+             if f.get("class") == "cbit_bar_circle_concave"]
+    assert len(feats) == 40, len(feats)
+    expected = {(f"u{i}_cbit") for i in range(10)}
+    by_owner = {}
+    for f in feats:
+        by_owner.setdefault(str(f.get("owner")), []).append(f)
+    assert set(by_owner) == expected, sorted(by_owner)
+    outer_r = CR.DEFAULTS["r_pad"] + CR.DEFAULTS["gap"]
+    edge = 0.5 * CR.DEFAULTS["bar_width"] + CR.DEFAULTS["gap"]
+    corner_x = math.sqrt(outer_r ** 2 - edge ** 2)
+    for inst in _cbit_instances(nl):
+        got = by_owner[inst["name"]]
+        local = _world_to_local_pts([f["xy"] for f in got], inst)
+        want = {(sx * corner_x, sy * edge)
+                for sx in (-1, 1) for sy in (-1, 1)}
+        for p in local:
+            assert min(math.dist(p, w) for w in want) < 1e-6, (inst["name"], p)
+    # 总倒角特征数：原 82 + 4×10。
+    assert len(nl["features"]) == 122, len(nl["features"])
+
+
+def test_etch_polyline_circle_matches_component_corner():
+    """蚀刻图元的圆用 32 段折线，bar/圆交点与组件轮廓逐点一致。
+
+    raw CreateCircle 的 bar/圆交点在 (58.983, ±11)，离 AEDT 弧采样点太近，
+    unite 后一侧角会并成 180°；折线圆交点在 (58.969519, ±11)。
+    """
+    bh = load_build_hfss()
+    pts = bh._cbit_polyline_circle((0.0, 0.0), 60.0)
+    assert len(pts) == 128 and pts[0] == (60.0, 0.0)
+    crossings = []
+    for k in range(len(pts)):
+        a, b = pts[k], pts[(k + 1) % len(pts)]
+        if (a[1] - 11.0) * (b[1] - 11.0) <= 0 and abs(a[1] - b[1]) > 1e-12:
+            crossings.append(a[0] + (b[0] - a[0]) * (11.0 - a[1]) / (b[1] - a[1]))
+    assert len(crossings) == 2, crossings
+    assert abs(abs(crossings[0]) - 58.96951868768099) < 1e-9, crossings
+    # 与默认 184 点合并轮廓的角点同一坐标（容差 1e-6）。
+    inst = _cbit_instances(_netlist())[0]
+    etch = _raw_etch_local(inst)
+    corner = min(etch.exterior.coords,
+                 key=lambda p: abs(p[0] - abs(crossings[0])) + abs(p[1] - 11.0))
+    assert abs(abs(corner[0]) - abs(crossings[0])) < 1e-6, (corner, crossings)
 
 
 def test_default_delivery_untouched():
@@ -363,11 +516,11 @@ def test_default_render_path_ignores_recipe():
     assert summary["n_merged_etch"] == 20
     assert "cbit_etch_recipe" not in summary
 
-    # 默认网表仍是两条轮廓：1,215 点原始 etch / 528 点合并面。
+    # 默认网表仍是两条轮廓：188 点原始 etch / 184 点合并面。
     inst = _cbit_instances(nl)[0]
     raw_row = next(r for r in inst["local_contours"] if r["row"] == "etch")
-    assert len(raw_row["local_rings"][0]["exterior"]) == 1215
-    assert len(_merged_c_group(nl)["merged_surfaces"][0]["exterior"]) == 528
+    assert len(raw_row["local_rings"][0]["exterior"]) == 188
+    assert len(_merged_c_group(nl)["merged_surfaces"][0]["exterior"]) == 184
 
 
 def test_build_hfss_copy_parity_and_runtime_acceptance():
@@ -375,8 +528,8 @@ def test_build_hfss_copy_parity_and_runtime_acceptance():
     bh = load_build_hfss()
     assert bh._cbit_etch_primitives(**CR.DEFAULTS) == CR.etch_primitives()
     for prim in CR.etch_primitives()[1:]:
-        assert bh._cbit_rounded_rect_segments(prim) == \
-            CR.rounded_rect_segments(prim), prim["name"]
+        assert bh._cbit_primitive_segments(prim) == \
+            CR.primitive_segments(prim), prim["name"]
 
     nl = _netlist()
     plan = bh.cbit_etch_recipe_plan(nl, enabled=True)
@@ -389,11 +542,10 @@ def test_build_hfss_copy_parity_and_runtime_acceptance():
     assert plan["feature_delta_um"] <= CR.MAX_FEATURE_DELTA_UM
     assert abs(plan["feature_delta_um"]
                - features["feature_delta_um"]) < 1e-12
-    assert abs(metrics["area_delta_raw_um2"] - 3.4905813624827715) < 1e-9
+    assert abs(metrics["area_delta_raw_um2"] - 3.7662702132929553) < 1e-9
 
     sharp = copy.deepcopy(CR.etch_primitives())
     sharp[1]["corner_radius"] = 0.0
-    sharp[2]["corner_radius"] = 0.0
     got = bh._cbit_recipe_check(_cbit_instances(nl)[0], sharp, {})
     assert not got["pass"], got
     assert got["max_deviation_um"] > CR.MAX_DEVIATION_UM, got
@@ -423,6 +575,75 @@ def test_dry_run_plan_exposes_cbit_step_only_when_enabled():
     assert ops.index("cbit_etch_primitives") < ops.index("subtract_etches")
     assert plan["merged_etch"]["surfaces"] == 10
     assert plan["merged_etch"]["cbit_recipe_instances"] == 10
+
+
+# ---------------------------------------------------------------- 金属 pad
+def test_pad_recipe_is_nine_primitives_and_matches_contour():
+    prims = CR.pad_primitives()
+    assert [p["type"] for p in prims] == [
+        "circle", "rounded_rectangle", "rounded_rectangle",
+        "corner_fillet", "corner_fillet", "corner_fillet", "corner_fillet",
+        "corner_fillet", "corner_fillet"], prims
+    disk, bar, neck = prims[:3]
+    assert disk["r"] == 55.0 and disk["center"] == [0.0, 0.0], disk
+    assert bar["size"] == [250.0, 12.0] and bar["corner_radius"] == 1.5, bar
+    assert neck["size"][0] == 10.0 and neck["corner_radius"] == 0.0, neck
+    # 脖子顶部压进圆盘，高度略大于标称 20。
+    assert 20.0 < neck["size"][1] < 20.3, neck
+    # 4 个 bar/圆凹角（圆心 ±56, ±7.5）+ 2 个脖子 A/B 凹角（圆心 ±6.5）。
+    bar_patches = prims[3:7]
+    neck_patches = prims[7:]
+    assert all(abs(abs(p["arc_center"][0]) - 56.0) < 1e-9
+               and abs(abs(p["arc_center"][1]) - 7.5) < 1e-9
+               for p in bar_patches), bar_patches
+    assert all(abs(abs(p["arc_center"][0]) - 6.5) < 1e-9
+               and abs(p["arc_center"][1] + 56.124860801609124) < 1e-9
+               for p in neck_patches), neck_patches
+
+    bh = load_build_hfss()
+    params = {k: CR.DEFAULTS[k] for k in (
+        "r_pad", "bar_width", "bar_length", "feed_width", "neck_length",
+        "fillet", "neck_fillet")}
+    assert bh._cbit_pad_primitives(**params) == prims
+    for prim in prims[1:]:
+        segs = CR.primitive_segments(prim)
+        cpw.check_closed_segments(segs)
+        assert bh._cbit_primitive_segments(prim) == segs
+        assert Polygon(cpw.segments_to_ring(segs, sagitta_um=1e-5)).is_valid
+
+    recipe = _recipe_polygon(prims)
+    assert recipe.geom_type == "Polygon" and recipe.is_valid
+    assert not recipe.interiors
+    pad = _raw_pad_local(_cbit_instances(_netlist())[0])
+    metrics = _compare(recipe, pad)
+    print("金属 pad 配方验收：", json.dumps(metrics, ensure_ascii=False))
+    assert metrics["max_deviation_um"] <= CR.MAX_DEVIATION_UM, metrics
+
+    # 金属两个脖子底角是直角，不在配方里预倒。
+    for sx in (-1, 1):
+        # _recipe_polygon 的 1e-3 µm 离散清理会略微磨损直角；1.5 倒角会差 0.44。
+        assert recipe.boundary.distance(Point(sx * 5.0, -75.0)) < 5e-3
+
+
+def test_pad_plan_and_default_path():
+    bh = load_build_hfss()
+    nl = _netlist()
+    assert bh.cbit_pad_recipe_plan(nl)["use"] is False
+    plan = bh.render_plan(nl, cfg={"cbit_pad_primitives": True})
+    step = plan["cbit_pad"]
+    assert step["instances"] == 10 and step["primitives"] == 90
+    assert step["max_deviation_um"] <= CR.MAX_DEVIATION_UM
+    assert "cbit_pad" not in bh.render_plan(nl)
+
+    # 默认仍是 458 点 pad 轮廓，10 张 pad sheet。
+    sheets = bh.construct_sheets(nl)
+    pads = [s for s in sheets if s["name"].startswith("pad_")]
+    assert len(pads) == 10, len(pads)
+    assert all(s["member"].endswith(".pad") and not s["subtract"]
+               for s in pads)
+    assert len(_raw_pad_local(_cbit_instances(nl)[0]).exterior.coords) == 458
+    summary = bh.render_netlist(nl)
+    assert "cbit_pad_recipe" not in summary
 
 
 # ---------------------------------------------------------------- 假 AEDT
@@ -461,6 +682,7 @@ class _FakeModeler:
         self.unite_calls: list[list[str]] = []
         self.unite_fail_prefixes: tuple[str, ...] = ()
         self.fail_circle_prefixes: tuple[str, ...] = ()
+        self.fail_polyline_prefixes: tuple[str, ...] = ()
         self.subtract_tools: dict[str, list[str]] = {}
         self.oeditor = _FakeOeditor(self)
 
@@ -471,6 +693,8 @@ class _FakeModeler:
     def create_polyline(self, pts, **kwargs):
         name = kwargs.get("name")
         self.history.append(("polyline", name))
+        if name and any(name.startswith(p) for p in self.fail_polyline_prefixes):
+            raise RuntimeError("injected create_polyline failure")
         self.add(name)
         return name
 
@@ -545,8 +769,10 @@ def _renderable(data: dict) -> dict:
 
 def _live_render(modeler, cfg=None):
     bh = load_build_hfss()
+    opts = {"cbit_etch_primitives": True}
+    opts.update(cfg or {})
     summary = bh.render_netlist(
-        _renderable(_netlist()), cfg=dict(cfg or {}, cbit_etch_primitives=True),
+        _renderable(_netlist()), cfg=opts,
         hfss=_FakeHfss(modeler), with_ports=False, with_bridges=False,
         fillet=False)
     return summary
@@ -563,12 +789,12 @@ def test_fake_aedt_builds_one_primitive_group_per_cbit():
 
     for i in range(10):
         base = f"etch_u{i}_cbit"
-        circles = [n for kind, n in modeler.history
-                   if kind == "circle" and n == base]
+        base_polys = [n for kind, n in modeler.history
+                      if kind == "polyline" and n == base]
         rects = [n for kind, n in modeler.history
                  if kind == "polyline" and n.startswith(base + "__")]
         unites = [c for c in modeler.unite_calls if c and c[0] == base]
-        assert len(circles) == 1, (i, circles)
+        assert len(base_polys) == 1, (i, base_polys)
         assert len(rects) == 2, (i, rects)
         assert len(unites) == 1 and len(unites[0]) == 3, (i, unites)
 
@@ -581,9 +807,9 @@ def test_fake_aedt_builds_one_primitive_group_per_cbit():
     assert bh._cbit_etch_primitives() == CR.etch_primitives()
 
 
-def test_fake_aedt_falls_back_when_create_circle_fails():
+def test_fake_aedt_falls_back_when_etch_polyline_fails():
     modeler = _FakeModeler()
-    modeler.fail_circle_prefixes = ("etch_u0_cbit",)
+    modeler.fail_polyline_prefixes = ("etch_u0_cbit",)
     summary = _live_render(modeler)
     assert summary["failures"] == [], summary["failures"]
     assert summary["cbit_etch_recipe"] is False
@@ -606,6 +832,59 @@ def test_fake_aedt_falls_back_when_unite_fails():
                 if kind == "polyline" and n.startswith("etch_C_chip")]
     assert c_sheets, "unite 失败后没有建 C 组合并轮廓"
     assert not [n for n in modeler.objs if "__" in n and n.startswith("etch_u")]
+
+
+def test_fake_aedt_builds_metal_pad_primitives():
+    modeler = _FakeModeler()
+    summary = _live_render(
+        modeler, cfg={"cbit_etch_primitives": False,
+                      "cbit_pad_primitives": True})
+    assert summary["failures"] == [], summary["failures"]
+    assert summary["cbit_pad_recipe"] is True
+    assert summary["n_cbit_pad_recipe_instances"] == 10
+    assert summary["n_cbit_pad_recipe_primitives"] == 90
+    for i in range(10):
+        base = f"pad_u{i}_cbit"
+        circles = [n for kind, n in modeler.history
+                   if kind == "circle" and n == base]
+        polys = [n for kind, n in modeler.history
+                 if kind == "polyline" and n.startswith(base + "__")]
+        unites = [c for c in modeler.unite_calls if c and c[0] == base]
+        assert len(circles) == 1, (i, circles)
+        assert len(polys) == 8, (i, polys)
+        assert len(unites) == 1 and len(unites[0]) == 9, (i, unites)
+    # 金属 pad 进 metals（随后被 ground subtract 再按 cbit_pad_ground unite）。
+    tools = modeler.subtract_tools["ground_C_chip"]
+    assert sorted(t for t in tools if t.startswith("pad_u")) == \
+        sorted(f"pad_u{i}_cbit" for i in range(10))
+
+
+def test_fake_aedt_pad_falls_back_when_create_circle_fails():
+    modeler = _FakeModeler()
+    modeler.fail_circle_prefixes = ("pad_u0_cbit",)
+    summary = _live_render(
+        modeler, cfg={"cbit_etch_primitives": False,
+                      "cbit_pad_primitives": True})
+    assert summary["failures"] == [], summary["failures"]
+    assert summary["cbit_pad_recipe"] is False
+    assert summary["n_cbit_pad_recipe_instances"] == 0
+    # 回退路径把 10 张 pad 轮廓画回来，没有残留图元（history 含已删的临时对象）。
+    pads = [n for n in modeler.objs if n.startswith("pad_u") and "__" not in n]
+    assert len(pads) == 10, sorted(modeler.objs)
+    assert not [n for n in modeler.objs if n.startswith("pad_u") and "__" in n]
+
+
+def test_fake_aedt_pad_falls_back_when_unite_fails():
+    modeler = _FakeModeler()
+    modeler.unite_fail_prefixes = ("pad_u0_cbit",)
+    summary = _live_render(
+        modeler, cfg={"cbit_etch_primitives": False,
+                      "cbit_pad_primitives": True})
+    assert summary["failures"] == [], summary["failures"]
+    assert summary["cbit_pad_recipe"] is False
+    pads = [n for n in modeler.objs if n.startswith("pad_u") and "__" not in n]
+    assert len(pads) == 10, sorted(modeler.objs)
+    assert not [n for n in modeler.objs if n.startswith("pad_u") and "__" in n]
 
 
 def test_keep_etch_merges_cbit_tools_into_group_name():
