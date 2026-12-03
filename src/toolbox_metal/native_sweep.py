@@ -61,6 +61,10 @@ from .. import spec
 SCHEMA = spec.NATIVE_SWEEP_SCHEMA
 GRAMMAR = dict(spec.NATIVE_GRAMMAR)
 AFFINE_TOL_UM = spec.NATIVE_AFFINE_TOL_UM
+#: 多变量联合拟合的残差上限。二维样本里个别桥座会带 1e-5 µm 量级的
+#: 浮点/网格噪声；1e-3 µm（1 nm）仍远小于 1.5 µm 倒角，且比单轴 1e-6
+#: 更适合联合拟合。锚点本身由中心化求解保证严格落在网表值上。
+MULTI_AFFINE_TOL_UM = 1e-3
 
 AXIS_PARAM_RE = re.compile(r"^(arm|res_length)_(\d+)$")
 #: 实验性耦合长度轴。变量名刻意用 ``cl_0`` 而不是 ``L_c``：合同禁止
@@ -328,6 +332,123 @@ def _linear_expr(a: float, b: float, param: str) -> str | None:
     if b < 0:
         return f"{_fmt_num(a)} - {_fmt_num(-b)} * {param}"
     return f"{_fmt_num(a)} + {_fmt_num(b)} * {param}"
+
+
+def _linear_expr_multi(a: float, coeffs, params) -> str | None:
+    """把 ``a + Σ b_k·param_k`` 写成 arith1 字符串。
+
+    系数按 1e-12 取整后为 0 的项直接省略；全部系数为 0 时返回 None
+    （与单变量版一致，调用方写常数）。
+    """
+    a = round(float(a), 12)
+    terms = []
+    for b, param in zip(coeffs, params):
+        b = round(float(b), 12)
+        if b != 0:
+            terms.append((b, str(param)))
+    if not terms:
+        return None
+    parts: list[str] = []
+    if a != 0:
+        parts.append(_fmt_num(a))
+    for b, param in terms:
+        mag = abs(b)
+        body = param if mag == 1 else f"{_fmt_num(mag)} * {param}"
+        if not parts:
+            parts.append(body if b > 0 else f"-{body}")
+        else:
+            parts.append(("+ " if b > 0 else "- ") + body)
+    return " ".join(parts)
+
+
+def _gauss_solve(matrix: list[list[float]], rhs: list[float]) -> list[float]:
+    """小规模线性方程组（部分主元高斯消去）。奇异时抛 NativeError。"""
+    n = len(rhs)
+    a = [list(row) + [float(rhs[i])] for i, row in enumerate(matrix)]
+    for col in range(n):
+        pivot = max(range(col, n), key=lambda r: abs(a[r][col]))
+        if abs(a[pivot][col]) <= 1e-12:
+            raise NativeError("样本无法唯一确定仿射系数（样本退化）")
+        a[col], a[pivot] = a[pivot], a[col]
+        pv = a[col][col]
+        for j in range(col, n + 1):
+            a[col][j] /= pv
+        for r in range(n):
+            if r == col:
+                continue
+            f = a[r][col]
+            if f == 0:
+                continue
+            for j in range(col, n + 1):
+                a[r][j] -= f * a[col][j]
+    return [a[i][n] for i in range(n)]
+
+
+def multi_fit(points, params, anchor_values=None) -> dict:
+    """最小二乘拟合 ``y = a + Σ b_k·param_k``。
+
+    ``points`` 是 ``[(values_dict, y), ...]``；``params`` 是变量名列表。
+    给 ``anchor_values`` 时按锚点中心化求解，保证 ``cl=锚点、res=锚点``
+    处表达式严格等于锚点值（避免残差摊到锚点上，图元锚点校验仍用 1 nm）。
+
+    返回 ``{"a", "coeffs", "max_residual_um"}``；残差超过
+    ``MULTI_AFFINE_TOL_UM`` 时抛 :class:`NativeError`。样本必须让每个变量
+    都有独立跨度，否则矩阵奇异。
+    """
+    params = [str(p) for p in params]
+    if len(params) < 2:
+        raise NativeError("multi_fit 需要至少两个变量")
+    rows = []
+    ys = []
+    for values, y in points:
+        try:
+            row = [float(values[p]) for p in params]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise NativeError(f"样本缺变量值 {params}") from exc
+        rows.append(row)
+        ys.append(float(y))
+    if len(rows) < len(params) + 1:
+        raise NativeError(
+            f"二维仿射至少需要 {len(params) + 1} 个样本，收到 {len(rows)}")
+    if anchor_values is not None:
+        try:
+            xa = [float(anchor_values[p]) for p in params]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise NativeError(f"缺锚点变量值 {params}") from exc
+        dist = [sum((r[i] - xa[i]) ** 2 for i in range(len(params)))
+                for r in rows]
+        ia = min(range(len(rows)), key=lambda k: dist[k])
+        if dist[ia] > 1e-8:
+            raise NativeError("二维样本缺锚点（锚点取值必须有一个样本）")
+        ya = ys[ia]
+        design = [[r[i] - xa[i] for i in range(len(params))] for r in rows]
+        target = [y - ya for y in ys]
+        m = len(params)
+        ata = [[sum(design[k][i] * design[k][j] for k in range(len(rows)))
+                for j in range(m)] for i in range(m)]
+        aty = [sum(design[k][i] * target[k] for k in range(len(rows)))
+               for i in range(m)]
+        beta = _gauss_solve(ata, aty)
+        a = ya - sum(b * x for b, x in zip(beta, xa))
+    else:
+        design = [[1.0] + r for r in rows]
+        m = len(params) + 1
+        ata = [[sum(design[k][i] * design[k][j] for k in range(len(rows)))
+                for j in range(m)] for i in range(m)]
+        aty = [sum(design[k][i] * ys[k] for k in range(len(rows)))
+               for i in range(m)]
+        full = _gauss_solve(ata, aty)
+        a, beta = full[0], full[1:]
+        design = rows
+    resid = 0.0
+    for row, y in zip(rows, ys):
+        pred = a + sum(b * x for b, x in zip(beta, row))
+        resid = max(resid, abs(y - pred))
+    if resid > MULTI_AFFINE_TOL_UM:
+        raise NativeError(
+            f"二维仿射残差 {resid:.3g} µm > {MULTI_AFFINE_TOL_UM:g} µm")
+    return {"a": a, "coeffs": beta, "max_residual_um": resid}
+
 
 
 # ---------------------------------------------------------------- 实验 L_c
@@ -813,10 +934,188 @@ def _is_num(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
+def _axis_meta(axis: dict, param: str, kind: str, values: list[float],
+               anchor_inst: dict, errors: list[str]) -> dict | None:
+    """校验一条轴的包络/锚点并返回 ``{anchor, lo, hi}``。
+
+    ``values`` 是样本里该变量出现过的取值。锚点缺省：``arm`` 取网表臂长，
+    ``cl`` / ``res_length`` 必须显式给 ``anchor_um``。
+    """
+    anchor_value = axis.get("anchor_um")
+    if anchor_value is None:
+        if kind == "arm":
+            anchor_value = anchor_inst.get("arm_length_um")
+        else:
+            errors.append(f"轴 {param}: {kind} 轴必须给 anchor_um")
+            return None
+    try:
+        anchor_value = float(anchor_value)
+    except (TypeError, ValueError):
+        errors.append(f"轴 {param}: anchor_um 不是数值")
+        return None
+    if not values:
+        errors.append(f"轴 {param}: 没有样本")
+        return None
+    try:
+        lo = float(axis["lo_um"]) if axis.get("lo_um") is not None else min(values)
+        hi = float(axis["hi_um"]) if axis.get("hi_um") is not None else max(values)
+    except (TypeError, ValueError):
+        errors.append(f"轴 {param}: lo_um/hi_um 不是数值")
+        return None
+    if not lo < hi:
+        errors.append(f"轴 {param}: 需要 lo < hi，收到 [{lo},{hi}]")
+        return None
+    if not (lo <= anchor_value <= hi):
+        errors.append(f"轴 {param}: 锚点 {anchor_value} 不在 [{lo},{hi}]")
+        return None
+    tol = 1e-6
+    if min(values) > lo + tol or max(values) > hi + tol:
+        errors.append(f"轴 {param}: 样本未覆盖 [{lo},{hi}]")
+        return None
+    if not any(abs(v - anchor_value) <= tol for v in values):
+        errors.append(f"轴 {param}: 样本未包含锚点 {anchor_value}")
+        return None
+    if kind == "arm":
+        got = anchor_inst.get("arm_length_um")
+        if _is_num(got) and abs(float(got) - anchor_value) > 1e-6:
+            errors.append(
+                f"轴 {param}: 锚点 {anchor_value} 与网表 arm_length_um={got} 不符")
+            return None
+    elif kind == "cl":
+        got = anchor_inst.get("coupling_length_um")
+        if _is_num(got) and abs(float(got) - anchor_value) > 1e-6:
+            errors.append(
+                f"轴 {param}: 锚点 {anchor_value} 与网表 "
+                f"coupling_length_um={got} 不符")
+            return None
+    return {"anchor": anchor_value, "lo": lo, "hi": hi}
+
+
+def _fit_group(anchor: dict, unit: int, params: list[str],
+               sample_items: list[tuple[dict, dict]],
+               kinds: dict[str, str],
+               anchor_values: dict[str, float]):
+    """对一组变量共同拟合配方。
+
+    ``sample_items`` 是 ``[(values_dict, netlist), ...]``；单变量时沿用
+    ``affine_fit``（逐字节输出不变），多变量时用 ``multi_fit``。返回
+    ``(recipes, used, max_residual_um, errors)``。
+    """
+    errors: list[str] = []
+    try:
+        anchor_recipes = recipes_for(anchor, unit)
+    except NativeError as exc:
+        return [], set(), 0.0, [str(exc)]
+    cl_param = next((p for p in params if kinds.get(p) == "cl"), None)
+    cl_anchor = (float(anchor_values[cl_param])
+                 if cl_param is not None else None)
+    sample_recipes: list[tuple[dict, list[dict]]] = []
+    for values, net in sample_items:
+        try:
+            recs = recipes_for(net, unit)
+            if cl_param is not None:
+                recs = _anchor_frame_recipes(
+                    recs, float(values[cl_param]) - cl_anchor)
+            sample_recipes.append((values, recs))
+        except (NativeError, KeyError, TypeError, ValueError) as exc:
+            errors.append(f"样本 {values}: {exc}")
+            return [], set(), 0.0, errors
+
+    anchor_shape = [_structure(r) for r in anchor_recipes]
+    for values, recs in sample_recipes:
+        if [_structure(r) for r in recs] != anchor_shape:
+            errors.append(f"样本 {values}: 图元配方拓扑与锚点不同")
+            return [], set(), 0.0, errors
+
+    used: set[str] = set()
+    max_res = 0.0
+    recipes_out: list[dict] = []
+    for ai, rec in enumerate(anchor_recipes):
+        rec_out = {k: v for k, v in rec.items() if k != "primitives"}
+        prims_out: list[dict] = []
+        for pi, prim in enumerate(rec["primitives"]):
+            prim_out = {k: v for k, v in prim.items() if k not in ("anchor",)}
+            anchor_prim = copy.deepcopy(
+                {k: v for k, v in prim.items() if k not in ("anchor",)})
+            for path in _prim_paths(prim):
+                ys = [_get_path(sr[ai]["primitives"][pi], path)
+                      for _, sr in sample_recipes]
+                if any(not _is_num(y) for y in ys):
+                    errors.append(
+                        f"图元 {prim.get('name')} {path} 不是数值")
+                    return [], set(), 0.0, errors
+                try:
+                    if len(params) == 1:
+                        p = params[0]
+                        fit = affine_fit([(v[p], y)
+                                          for (v, _), y in
+                                          zip(sample_recipes, ys)])
+                        expr = _linear_expr(fit["a"], fit["b"], p)
+                        varying = abs(fit["b"]) > 1e-12
+                    else:
+                        fit = multi_fit([(v, y) for (v, _), y in
+                                         zip(sample_recipes, ys)], params,
+                                        anchor_values=anchor_values)
+                        expr = _linear_expr_multi(
+                            fit["a"], fit["coeffs"], params)
+                        varying = any(abs(float(b)) > 1e-12
+                                      for b in fit["coeffs"])
+                except (NativeError, KeyError, TypeError, ValueError) as exc:
+                    errors.append(
+                        f"图元 {prim.get('name')} {path} {exc}")
+                    return [], set(), 0.0, errors
+                max_res = max(max_res, fit["max_residual_um"])
+                if (prim.get("type") == "arc"
+                        and path[-1] in ("start_deg", "sweep_deg")
+                        and varying):
+                    errors.append(
+                        f"圆弧角度 {prim.get('name')} {path[-1]} 随轴变化")
+                    return [], set(), 0.0, errors
+                if expr is None:
+                    expr = _fmt_num(float(ys[0]))
+                elif len(params) == 1:
+                    used.add(params[0])
+                else:
+                    for p, b in zip(params, fit["coeffs"]):
+                        if abs(round(float(b), 12)) > 0:
+                            used.add(p)
+                _set_path(prim_out, path, expr)
+            prim_out["anchor"] = anchor_prim
+            prims_out.append(prim_out)
+        rec_out["primitives"] = prims_out
+        if cl_param is not None and rec_out.get("frame") == "local":
+            # 实验 L_c：局部配方按锚点 CS 表达，实例位置变化折进 x 表达式。
+            rec_out["frame_origin"] = "anchor"
+        recipes_out.append(rec_out)
+    return recipes_out, used, max_res, errors
+
+
+def _multi_sample_items(raw) -> list[tuple[dict, dict]]:
+    """规整二维样本：``[(values, netlist), ...]`` 或含 same 键的对象。"""
+    out: list[tuple[dict, dict]] = []
+    for item in raw or []:
+        if isinstance(item, dict):
+            values = item.get("values")
+            net = item.get("netlist")
+        elif isinstance(item, (tuple, list)) and len(item) == 2:
+            values, net = item
+        else:
+            raise NativeError("二维样本必须是 (values, netlist) 或含 values/netlist")
+        if not isinstance(values, dict) or not isinstance(net, dict):
+            raise NativeError("二维样本缺 values 或 netlist")
+        try:
+            vals = {str(k): float(v) for k, v in values.items()}
+        except (TypeError, ValueError) as exc:
+            raise NativeError("二维样本 values 必须是数值") from exc
+        out.append((vals, net))
+    return out
+
+
 def build_block(anchor: dict, samples: dict, axes: list[dict],
                 bridge_count: int | None = None,
                 bridge_edge_um: float | None = None,
-                allow_lc: bool = False) -> dict:
+                allow_lc: bool = False,
+                multi_samples: dict | None = None) -> dict:
     """由锚点网表和包络样本生成 ``variables`` / ``native_sweep`` 图元配方。
 
     返回::
@@ -827,8 +1126,17 @@ def build_block(anchor: dict, samples: dict, axes: list[dict],
     变化、不变量漂移或桥座数变化都会抛 :class:`NativeError`。
 
     ``allow_lc=False``（默认）拒绝 ``cl_i`` 实验轴，块里也不会出现
-    ``experimental`` 标记；只有显式实验才传 ``allow_lc=True``。第一版
-    只支持单单元 ``cl_0``，``unit`` 必须为 0，锚点网表 ``n_units`` 必须为 1。
+    ``experimental`` 标记；只有显式实验才传 ``allow_lc=True``。
+
+    ``multi_samples`` 用于同一单元的多变量联合拟合，形如::
+
+        {unit: {"params": ["cl_0", "res_length_0"],
+                "samples": [({"cl_0": 190.0, "res_length_0": 4147.9},
+                             netlist), ...]}}
+
+    每单元至少 ``变量数 + 1`` 个样本（本实验用四角 + 锚点 + 中心），配方
+    参数写成 ``a + b·cl_i + c·res_length_i``。单变量轴仍走
+    ``samples[param]`` 路径，输出与旧版逐字节一致。
     """
     if not axes:
         raise NativeError("axes 不能为空")
@@ -846,6 +1154,8 @@ def build_block(anchor: dict, samples: dict, axes: list[dict],
             else float(bridge_edge_um))
     unit_seats = 0
 
+    # 先解析所有轴；实验 cl 轴允许任意单元（网表里存在即可）。
+    parsed: list[dict] = []
     for axis in axes:
         param = str(axis.get("param") or "")
         m = AXIS_PARAM_RE.match(param)
@@ -871,174 +1181,181 @@ def build_block(anchor: dict, samples: dict, axes: list[dict],
         if axis.get("kind") not in (None, kind):
             errors.append(f"轴 {param}: kind={axis.get('kind')!r} 与名字不符")
             continue
-        if kind == "cl":
-            if unit != 0:
-                errors.append(f"轴 {param}: 第一版实验 L_c 只支持 u0")
-                continue
-            meta = anchor.get("meta") or {}
-            if int(meta.get("n_units") or meta.get("N") or 0) != 1:
-                errors.append(f"轴 {param}: 第一版实验 L_c 只支持单单元网表")
-                continue
-        pairs = _sample_pairs(samples.get(param))
-        if len(pairs) < 3:
-            errors.append(f"轴 {param}: 至少需要 3 个样本")
-            continue
-        values = [v for v, _ in pairs]
         try:
-            anchor_inst = _arm_instance(anchor, unit)
-        except NativeError as exc:
-            errors.append(str(exc))
-            continue
-        anchor_value = axis.get("anchor_um")
-        if anchor_value is None:
-            if kind == "arm":
-                anchor_value = anchor_inst.get("arm_length_um")
-            else:
-                errors.append(f"轴 {param}: {kind} 轴必须给 anchor_um")
-                continue
-        anchor_value = float(anchor_value)
-        lo = float(axis["lo_um"]) if axis.get("lo_um") is not None else min(values)
-        hi = float(axis["hi_um"]) if axis.get("hi_um") is not None else max(values)
-        if not lo < hi:
-            errors.append(f"轴 {param}: 需要 lo < hi，收到 [{lo},{hi}]")
-            continue
-        if not (lo <= anchor_value <= hi):
-            errors.append(f"轴 {param}: 锚点 {anchor_value} 不在 [{lo},{hi}]")
-            continue
-        tol = 1e-6
-        if min(values) > lo + tol or max(values) > hi + tol:
-            errors.append(f"轴 {param}: 样本未覆盖 [{lo},{hi}]")
-            continue
-        if not any(abs(v - anchor_value) <= tol for v in values):
-            errors.append(f"轴 {param}: 样本未包含锚点 {anchor_value}")
-            continue
-        if kind == "arm":
-            got = anchor_inst.get("arm_length_um")
-            if _is_num(got) and abs(float(got) - anchor_value) > 1e-6:
-                errors.append(
-                    f"轴 {param}: 锚点 {anchor_value} 与网表 arm_length_um={got} 不符")
-                continue
-        if kind == "cl":
-            got = anchor_inst.get("coupling_length_um")
-            if _is_num(got) and abs(float(got) - anchor_value) > 1e-6:
-                errors.append(
-                    f"轴 {param}: 锚点 {anchor_value} 与网表 "
-                    f"coupling_length_um={got} 不符")
-                continue
-
-        try:
-            anchor_recipes = recipes_for(anchor, unit)
+            _arm_instance(anchor, unit)
         except NativeError as exc:
             errors.append(f"轴 {param}: {exc}")
             continue
-        sample_recipes = []
-        for value, net in pairs:
+        parsed.append({"param": param, "kind": kind, "unit": unit,
+                       "axis": axis})
+
+    by_unit: dict[int, list[dict]] = {}
+    for item in parsed:
+        by_unit.setdefault(item["unit"], []).append(item)
+
+    # 二维样本：{unit: {"params": [...], "samples": [(values, netlist), ...]}}
+    groups: dict[int, dict] = {}
+    for raw_unit, grp in (multi_samples or {}).items():
+        unit = int(raw_unit)
+        items = by_unit.get(unit) or []
+        try:
+            params = [str(p) for p in (grp.get("params") or [])]
+            sample_items = _multi_sample_items(grp.get("samples"))
+        except (AttributeError, NativeError) as exc:
+            errors.append(f"u{unit} 二维样本非法: {exc}")
+            continue
+        have = [it["param"] for it in items]
+        if sorted(params) != sorted(have):
+            errors.append(f"u{unit} 二维样本参数 {params} 与轴 {have} 不一致")
+            continue
+        groups[unit] = {"params": params, "samples": sample_items}
+    for unit in groups:
+        if unit not in by_unit:
+            errors.append(f"u{unit} 有二维样本但没有对应轴")
+
+    for unit, items in by_unit.items():
+        anchor_inst = _arm_instance(anchor, unit)
+        if unit in groups:
+            grp = groups[unit]
+            params = grp["params"]
+            kinds = {it["param"]: it["kind"] for it in items}
             try:
-                recs = recipes_for(net, unit)
-                if kind == "cl":
-                    recs = _anchor_frame_recipes(recs, float(value) - anchor_value)
-                sample_recipes.append((value, recs))
-            except NativeError as exc:
-                errors.append(f"轴 {param} 样本 {value}: {exc}")
-                break
-        if len(sample_recipes) != len(pairs):
-            continue
-
-        anchor_shape = [_structure(r) for r in anchor_recipes]
-        topo_bad = None
-        for value, recs in sample_recipes:
-            if [_structure(r) for r in recs] != anchor_shape:
-                topo_bad = value
-                break
-        if topo_bad is not None:
-            errors.append(f"轴 {param} 样本 {topo_bad}: 图元配方拓扑与锚点不同")
-            continue
-
-        vars_by_param: set[str] = set()
-        max_res = 0.0
-        recipes_out: list[dict] = []
-        for ai, rec in enumerate(anchor_recipes):
-            rec_out = {k: v for k, v in rec.items() if k != "primitives"}
-            prims_out: list[dict] = []
-            for pi, prim in enumerate(rec["primitives"]):
-                prim_out = {k: v for k, v in prim.items() if k not in ("anchor",)}
-                anchor_prim = copy.deepcopy(
-                    {k: v for k, v in prim.items() if k not in ("anchor",)})
-                paths = _prim_paths(prim)
-                for path in paths:
-                    ys = [_get_path(recs[ai]["primitives"][pi], path)
-                          for _, recs in sample_recipes]
-                    if any(not _is_num(y) for y in ys):
-                        errors.append(f"轴 {param}: 图元 {prim.get('name')} {path} 不是数值")
-                        break
-                    try:
-                        fit = affine_fit(list(zip(values, [float(y) for y in ys])))
-                    except NativeError as exc:
-                        errors.append(f"轴 {param}: 图元 {prim.get('name')} {path} {exc}")
-                        break
-                    max_res = max(max_res, fit["max_residual_um"])
-                    if prim.get("type") == "arc" and path[-1] in ("start_deg", "sweep_deg") \
-                            and abs(fit["b"]) > 1e-12:
-                        errors.append(f"轴 {param}: 圆弧角度 {prim.get('name')} {path[-1]} 随轴变化")
-                        break
-                    expr = _linear_expr(fit["a"], fit["b"], param)
-                    if expr is None:
-                        expr = _fmt_num(float(ys[0]))
-                    else:
-                        vars_by_param.add(param)
-                    _set_path(prim_out, path, expr)
-                prim_out["anchor"] = anchor_prim
-                prims_out.append(prim_out)
-            if len(prims_out) != len(rec["primitives"]):
-                break
-            rec_out["primitives"] = prims_out
-            if kind == "cl" and rec_out.get("frame") == "local":
-                # 实验 L_c：局部配方按锚点 CS 表达，实例位置变化折进 x 表达式。
-                rec_out["frame_origin"] = "anchor"
-            if rec_out["name"] in seen_recipe_names:
-                errors.append(f"轴 {param}: 配方名重复 {rec_out['name']}")
-            seen_recipe_names.add(rec_out["name"])
-            recipes_out.append(rec_out)
-        if len(recipes_out) != len(anchor_recipes):
-            continue
-        if param not in vars_by_param:
-            errors.append(f"轴 {param}: 死变量（没有任何图元参数随它变化）")
-            continue
-        recipes.extend(recipes_out)
-        for rec in recipes_out:
-            dup = rec.get("duplicate") or {}
-            if rec.get("frame") == "global":
-                unit_seats += int(dup.get("count") or 0)
-
-        # 不变量：默认逐字节相同（N12）；实验 L_c 只放开目标单元的三个
-        # 移动块，并由 _lc_invariant_errors 逐项核对位移。
-        for value, net in pairs:
-            inv = _invariants(net)
-            if kind == "cl":
-                lc_errs = _lc_invariant_errors(anchor_inv, inv, unit,
-                                               float(value), anchor_value)
+                values_by_param = {
+                    p: [v[p] for v, _ in grp["samples"]] for p in params}
+            except KeyError as exc:
+                errors.append(f"u{unit} 样本缺变量 {exc}")
+                continue
+            metas = {}
+            for item in items:
+                meta = _axis_meta(item["axis"], item["param"], item["kind"],
+                                  values_by_param.get(item["param"]) or [],
+                                  anchor_inst, errors)
+                if meta is None:
+                    break
+                metas[item["param"]] = meta
+            if len(metas) != len(items):
+                continue
+            anchor_values = {p: m["anchor"] for p, m in metas.items()}
+            recs, used, max_res, ferrs = _fit_group(
+                anchor, unit, params, grp["samples"], kinds, anchor_values)
+            if ferrs:
+                errors.extend(f"u{unit}: {e}" for e in ferrs)
+                continue
+            for p in params:
+                if p not in used:
+                    errors.append(f"轴 {p}: 死变量（没有任何图元参数随它变化）")
+            if any(p not in used for p in params):
+                continue
+            for rec in recs:
+                if rec.get("name") in seen_recipe_names:
+                    errors.append(f"轴 {params[0]}: 配方名重复 {rec['name']}")
+                seen_recipe_names.add(rec.get("name"))
+            recipes.extend(recs)
+            for rec in recs:
+                dup = rec.get("duplicate") or {}
+                if rec.get("frame") == "global":
+                    unit_seats += int(dup.get("count") or 0)
+            for item in items:
+                p = item["param"]
+                meta = metas[p]
+                official[p] = {"value_um": round(meta["anchor"], 6),
+                               "unit": "um"}
+                values = sorted(set(values_by_param[p]))
+                block_axes.append({
+                    "param": p,
+                    "kind": item["kind"],
+                    "unit": unit,
+                    "lo_um": round(meta["lo"], 6),
+                    "hi_um": round(meta["hi"], 6),
+                    "anchor_um": round(meta["anchor"], 6),
+                    "samples": [round(v, 6) for v in values],
+                    "affine_ok": True,
+                    "affine_tol_um": MULTI_AFFINE_TOL_UM,
+                    "max_residual_um": round(max_res, 9),
+                })
+            # 不变量：只放开目标单元的短接端/耦合禁区；其余逐字节相同。
+            cl_param = next((p for p in params if kinds[p] == "cl"), None)
+            inv_param = cl_param or params[0]
+            for values, net in grp["samples"]:
+                lc_errs = _lc_invariant_errors(
+                    anchor_inv, _invariants(net), unit,
+                    float(values[inv_param]),
+                    anchor_values[inv_param])
                 if lc_errs:
-                    errors.extend(f"轴 {param} 样本 {value}: {e}"
+                    errors.extend(f"u{unit} 样本 {values}: {e}"
                                   for e in lc_errs)
                     break
-            elif _canonical(inv) != _canonical(anchor_inv):
-                diff = [k for k in INVARIANTS
-                        if _canonical(inv.get(k)) != _canonical(anchor_inv.get(k))]
-                errors.append(f"轴 {param} 样本 {value}: 不变量变化 {diff}")
-                break
+            continue
 
-        official[param] = {"value_um": round(anchor_value, 6), "unit": "um"}
-        block_axes.append({
-            "param": param,
-            "kind": kind,
-            "unit": unit,
-            "lo_um": round(lo, 6),
-            "hi_um": round(hi, 6),
-            "anchor_um": round(anchor_value, 6),
-            "samples": [round(v, 6) for v in sorted(set(values))],
-            "affine_ok": True,
-            "max_residual_um": round(max_res, 9),
-        })
+        # ---------------- 单轴路径（与 v1 输出逐字节一致）
+        for item in items:
+            param, kind = item["param"], item["kind"]
+            axis = item["axis"]
+            try:
+                pairs = _sample_pairs(samples.get(param))
+            except NativeError as exc:
+                errors.append(f"轴 {param}: {exc}")
+                continue
+            if len(pairs) < 3:
+                errors.append(f"轴 {param}: 至少需要 3 个样本")
+                continue
+            values = [v for v, _ in pairs]
+            meta = _axis_meta(axis, param, kind, values, anchor_inst, errors)
+            if meta is None:
+                continue
+            anchor_value = meta["anchor"]
+            sample_items = [({param: v}, net) for v, net in pairs]
+            recs, used, max_res, ferrs = _fit_group(
+                anchor, unit, [param], sample_items,
+                {param: kind}, {param: anchor_value})
+            if ferrs:
+                errors.extend(f"轴 {param}: {e}" for e in ferrs)
+                continue
+            if param not in used:
+                errors.append(f"轴 {param}: 死变量（没有任何图元参数随它变化）")
+                continue
+            for rec in recs:
+                if rec.get("name") in seen_recipe_names:
+                    errors.append(f"轴 {param}: 配方名重复 {rec['name']}")
+                seen_recipe_names.add(rec.get("name"))
+            recipes.extend(recs)
+            for rec in recs:
+                dup = rec.get("duplicate") or {}
+                if rec.get("frame") == "global":
+                    unit_seats += int(dup.get("count") or 0)
+
+            # 不变量：默认逐字节相同（N12）；实验 L_c 只放开目标单元的三个
+            # 移动块，并由 _lc_invariant_errors 逐项核对位移。
+            for value, net in pairs:
+                inv = _invariants(net)
+                if kind == "cl":
+                    lc_errs = _lc_invariant_errors(
+                        anchor_inv, inv, unit, float(value), anchor_value)
+                    if lc_errs:
+                        errors.extend(f"轴 {param} 样本 {value}: {e}"
+                                      for e in lc_errs)
+                        break
+                elif _canonical(inv) != _canonical(anchor_inv):
+                    diff = [k for k in INVARIANTS
+                            if _canonical(inv.get(k))
+                            != _canonical(anchor_inv.get(k))]
+                    errors.append(f"轴 {param} 样本 {value}: 不变量变化 {diff}")
+                    break
+
+            official[param] = {"value_um": round(anchor_value, 6),
+                               "unit": "um"}
+            block_axes.append({
+                "param": param,
+                "kind": kind,
+                "unit": unit,
+                "lo_um": round(meta["lo"], 6),
+                "hi_um": round(meta["hi"], 6),
+                "anchor_um": round(anchor_value, 6),
+                "samples": [round(v, 6) for v in sorted(set(values))],
+                "affine_ok": True,
+                "affine_tol_um": AFFINE_TOL_UM,
+                "max_residual_um": round(max_res, 9),
+            })
 
     if errors:
         raise NativeError("；".join(errors[:8]))
@@ -1199,10 +1516,38 @@ def _find_metal_rect(recipes: list[dict], owner: str, run_edge) -> dict | None:
                  if p.get("name") == name), None)
 
 
+def _eval_points(values: dict, axis_ranges: dict,
+                 groups: dict | None = None) -> list[tuple[str, dict]]:
+    """桥 footprint 的检查点：单轴两端 + 同单元多轴的二维四角。"""
+    points: list[tuple[str, dict]] = []
+    for param, rng in axis_ranges.items():
+        for value in (rng["lo_um"], rng["hi_um"]):
+            vals = dict(values)
+            vals[param] = value
+            points.append((f"{param}={value:g}", vals))
+    for unit, params in (groups or {}).items():
+        params = [p for p in params if p in axis_ranges]
+        if len(params) < 2:
+            continue
+        combos = [({}, [])]
+        for p in params:
+            rng = axis_ranges[p]
+            combos = [(dict(c), lab + [(p, v)])
+                      for c, lab in combos
+                      for v in (rng["lo_um"], rng["hi_um"])]
+        for combo, lab in combos:
+            vals = dict(values)
+            vals.update(combo)
+            tag = ",".join(f"{p}={v:g}" for p, v in lab)
+            points.append((f"u{unit}:{tag}", vals))
+    return points
+
+
 def _check_bridge_footprint(rec: dict, values: dict, netlist: dict,
                             recipes: list[dict], axis_ranges: dict,
-                            edge: float, errors: list):
-    """包络两端：座数不变，桥板仍在宿主直段内，y 在中心线上。"""
+                            edge: float, errors: list,
+                            groups: dict | None = None):
+    """包络两端 / 二维四角：座数不变，桥板仍在宿主直段内，y 在中心线上。"""
     dup = rec.get("duplicate") or {}
     n = int(dup.get("count") or 0)
     vec = dup.get("vector") or []
@@ -1232,36 +1577,33 @@ def _check_bridge_footprint(rec: dict, values: dict, netlist: dict,
         return
     ox0 = float(inst.get("pos_x_um") or 0.0)
     oy0 = float(inst.get("pos_y_um") or 0.0)
-    for param, rng in axis_ranges.items():
-        for value in (rng["lo_um"], rng["hi_um"]):
-            vals = dict(values)
-            vals[param] = value
-            try:
-                ox = ox0 + eval(rect["origin"][0], vals)
-                ow = eval(rect["size"][0], vals)
-                oy = oy0 + eval(rect["origin"][1], vals)
-                oh = eval(rect["size"][1], vals)
-                px = eval(plate["origin"][0], vals)
-                py = eval(plate["origin"][1], vals)
-                pitch = eval(vec[0], vals) if isinstance(vec[0], str) else float(vec[0])
-            except NativeError as exc:
-                errors.append(f"桥 {rec.get('name')} @{value}: {exc}")
-                continue
-            left, right = ox, ox + ow
-            run_y = oy + 0.5 * oh
-            for k in range(n):
-                x = px + 0.5 * a + k * pitch
-                if x - 0.5 * a < left + edge - 1e-3:
-                    errors.append(
-                        f"桥 {rec.get('name')} @{value}: 座 {x:.2f} 左净距 < {edge:g}")
-                    break
-                if x + 0.5 * a > right - edge + 1e-3:
-                    errors.append(
-                        f"桥 {rec.get('name')} @{value}: 座 {x:.2f} 右净距 < {edge:g}")
-                    break
-            if abs(py + 0.5 * b - run_y) > 1e-6:
+    for label, vals in _eval_points(values, axis_ranges, groups):
+        try:
+            ox = ox0 + eval(rect["origin"][0], vals)
+            ow = eval(rect["size"][0], vals)
+            oy = oy0 + eval(rect["origin"][1], vals)
+            oh = eval(rect["size"][1], vals)
+            px = eval(plate["origin"][0], vals)
+            py = eval(plate["origin"][1], vals)
+            pitch = eval(vec[0], vals) if isinstance(vec[0], str) else float(vec[0])
+        except NativeError as exc:
+            errors.append(f"桥 {rec.get('name')} @{label}: {exc}")
+            continue
+        left, right = ox, ox + ow
+        run_y = oy + 0.5 * oh
+        for k in range(n):
+            x = px + 0.5 * a + k * pitch
+            if x - 0.5 * a < left + edge - 1e-3:
                 errors.append(
-                    f"桥 {rec.get('name')} @{value}: y 不在宿主中心线 {run_y:.3f}")
+                    f"桥 {rec.get('name')} @{label}: 座 {x:.2f} 左净距 < {edge:g}")
+                break
+            if x + 0.5 * a > right - edge + 1e-3:
+                errors.append(
+                    f"桥 {rec.get('name')} @{label}: 座 {x:.2f} 右净距 < {edge:g}")
+                break
+        if abs(py + 0.5 * b - run_y) > 1e-6:
+            errors.append(
+                f"桥 {rec.get('name')} @{label}: y 不在宿主中心线 {run_y:.3f}")
 
 
 def validate(block: dict, netlist: dict, allow_lc: bool = False) -> list[str]:
@@ -1321,6 +1663,7 @@ def validate(block: dict, netlist: dict, allow_lc: bool = False) -> list[str]:
     seen: set[str] = set()
     axis_params: set[str] = set()
     axis_ranges: dict[str, dict] = {}
+    axis_groups: dict[int, list[str]] = {}
     for ax in axes:
         if not isinstance(ax, dict):
             errs.append("axis 不是对象")
@@ -1346,8 +1689,6 @@ def validate(block: dict, netlist: dict, allow_lc: bool = False) -> list[str]:
             errs.append(f"轴 {param}: kind 须为 {kind!r}")
         if int(ax.get("unit", -1)) != unit:
             errs.append(f"轴 {param}: unit 与名字不符")
-        if kind == "cl" and unit != 0:
-            errs.append(f"轴 {param}: 第一版实验 L_c 只支持 u0")
         if param not in official:
             errs.append(f"轴 {param}: 未出现在 variables.official")
         try:
@@ -1367,7 +1708,10 @@ def validate(block: dict, netlist: dict, allow_lc: bool = False) -> list[str]:
             errs.append(f"轴 {param}: 样本不含锚点")
         if ax.get("affine_ok") is not True:
             errs.append(f"轴 {param}: affine_ok 必须为 true")
-        if float(ax.get("max_residual_um", 1e9)) > AFFINE_TOL_UM:
+        tol = float(ax.get("affine_tol_um", AFFINE_TOL_UM))
+        if tol > MULTI_AFFINE_TOL_UM + 1e-12:
+            errs.append(f"轴 {param}: affine_tol_um={tol:g} 超过 {MULTI_AFFINE_TOL_UM:g}")
+        if float(ax.get("max_residual_um", 1e9)) > tol + 1e-12:
             errs.append(f"轴 {param}: 拟合残差超限")
         if kind == "cl":
             try:
@@ -1376,14 +1720,16 @@ def validate(block: dict, netlist: dict, allow_lc: bool = False) -> list[str]:
                 if _is_num(got) and abs(float(got) - anchor) > 1e-6:
                     errs.append(f"轴 {param}: 锚点与网表 coupling_length_um 不符")
                 meta = netlist.get("meta") or {}
-                if int(meta.get("n_units") or meta.get("N") or 0) != 1:
-                    errs.append(f"轴 {param}: 第一版实验 L_c 只支持单单元网表")
+                n_units = int(meta.get("n_units") or meta.get("N") or 0)
+                if n_units and unit >= n_units:
+                    errs.append(f"轴 {param}: 单元 {unit} 越界（n_units={n_units}）")
             except NativeError as exc:
                 errs.append(str(exc))
         if kind != "cl" and COUPLING_NAME_RE.search(param) \
                 and not spec.NATIVE_L_C_ALLOWED:
             errs.append(f"轴 {param}: L_c 原生默认禁止")
         axis_ranges[param] = {"lo_um": lo, "hi_um": hi}
+        axis_groups.setdefault(unit, []).append(param)
 
     # 端口/特征仍是数值（N15/N16）。
     for p in netlist.get("ports") or []:
@@ -1472,7 +1818,7 @@ def validate(block: dict, netlist: dict, allow_lc: bool = False) -> list[str]:
         edge = float(block.get("bridge_edge_um")
                      or spec.BRIDGE_EDGE_CLEAR_UM)
         _check_bridge_footprint(rec, values, netlist, recipes, axis_ranges,
-                                edge, errs)
+                                edge, errs, axis_groups)
 
     total_seats = sum(int(sd.get("n") or 0) for sd in seeds if isinstance(sd, dict))
     seat_block = block.get("seats") or {}

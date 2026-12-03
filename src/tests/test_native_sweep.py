@@ -825,6 +825,317 @@ def test_lc_default_rejection_and_cli_switch():
         assert "原生配方 6 个 / 图元 44 / 桥板 17" in r.stdout
 
 
+# ---------------------------------------------------------------- 实验 10 单元 cl + res
+_LC2D_ANCHOR = None
+
+
+def _lc2d_anchor():
+    """10 单元锚点网表（紧凑版：只留块校验必需的字段）。"""
+    global _LC2D_ANCHOR
+    if _LC2D_ANCHOR is not None:
+        return _LC2D_ANCHOR
+    full = json.loads((OUT / "u10_netlist.json").read_text(encoding="utf-8"))
+    _LC2D_ANCHOR = _u10_compact(full, range(10))
+    return _LC2D_ANCHOR
+
+
+def _lc2d_axes(anchor):
+    axes = []
+    for u in range(10):
+        comp = _u10_inst(anchor)[f"u{u}_res"]
+        cl = float(comp["coupling_length_um"])
+        arm = float(comp["arm_length_um"])
+        res = spec._to_mm(spec.RES_LENGTHS[u]) * 1e3
+        axes.append({"param": f"cl_{u}", "kind": "cl", "unit": u,
+                     "lo_um": 190.0, "hi_um": 240.0, "anchor_um": cl})
+        axes.append({"param": f"res_length_{u}", "kind": "res_length",
+                     "unit": u, "lo_um": res - 100.0, "hi_um": res + 100.0,
+                     "anchor_um": res})
+    return axes
+
+
+def _lc2d_grid(anchor, unit):
+    """四角 + 锚点 + 中心；锚点取该单元当前 cl/腔长。"""
+    cl = float(_u10_inst(anchor)[f"u{unit}_res"]["coupling_length_um"])
+    res = spec._to_mm(spec.RES_LENGTHS[unit]) * 1e3
+    center = 0.5 * (190.0 + 240.0)
+    return [(190.0, res - 100.0), (190.0, res + 100.0),
+            (240.0, res - 100.0), (240.0, res + 100.0),
+            (cl, res), (center, res)]
+
+
+def _lc2d_synthetic(full, unit, cl, res):
+    """按实测仿射关系平移样本：实例 −Δcl/2、臂长 −Δcl/4+Δres/4、
+    短接端/禁区 x0 −Δcl、臂桥 s0 +Δcl/8−Δres/8。"""
+    base = next(i for i in full["instances"]
+                if i["name"] == f"u{unit}_res")
+    inst = copy.deepcopy({k: v for k, v in base.items() if k != "sheets"})
+    acl = float(base["coupling_length_um"])
+    ares = spec._to_mm(spec.RES_LENGTHS[unit]) * 1e3
+    dcl, dres = cl - acl, res - ares
+    FR._move_lc(inst, cl, acl)
+    new_arm = float(inst["arm_length_um"]) + dres / 4.0
+    FR._move_arm(inst, new_arm)
+    inst["arm_length_um"] = new_arm
+    sample = {k: copy.deepcopy(full[k]) for k in _U10_TOP if k in full}
+    sample["instances"] = [inst]
+    sample["bridges"] = copy.deepcopy(full["bridges"])
+    for sd in sample["bridges"].get("seeds") or []:
+        if sd.get("unit") == unit and sd.get("seed"):
+            sd["seed"] = dict(sd["seed"])
+            sd["seed"]["s0_um"] = (float(sd["seed"]["s0_um"])
+                                   + dcl / 8.0 - dres / 8.0)
+    for holder in (sample["bridges"], sample.get("splice") or {}):
+        for ko in holder.get("keepouts") or []:
+            if ko.get("kind") == "coupling" and int(ko.get("unit", -1)) == unit:
+                ko["x0_um"] = float(ko["x0_um"]) - dcl
+                xr = ko.get("x_range_expanded")
+                if isinstance(xr, list) and len(xr) == 2:
+                    xr[0] = float(xr[0]) - dcl
+    for feat in sample.get("features") or []:
+        if (feat.get("class") == "res_shorted_end_ground"
+                and feat.get("owner") == f"u{unit}_res"):
+            feat["xy"] = [float(feat["xy"][0]) - dcl, float(feat["xy"][1])]
+    return sample
+
+
+def _lc2d_synthetic_fixture():
+    anchor = copy.deepcopy(_lc2d_anchor())
+    axes = _lc2d_axes(anchor)
+    multi = {}
+    for u in range(10):
+        pairs = []
+        for cl, res in _lc2d_grid(anchor, u):
+            pairs.append(({f"cl_{u}": cl, f"res_length_{u}": res},
+                          _lc2d_synthetic(anchor, u, cl, res)))
+        multi[str(u)] = {"params": [f"cl_{u}", f"res_length_{u}"],
+                         "samples": pairs}
+    built = NS.build_block(anchor, {}, axes, allow_lc=True,
+                           multi_samples=multi)
+    NS.attach(anchor, built)
+    anchor["native_sweep"]["lc_fillet"] = FR.lc_fillet_summaries(
+        anchor, [f"cl_{u}" for u in range(10)])
+    anchor["native_sweep"]["fingerprint"] = NS.fingerprint(
+        anchor["native_sweep"])
+    return anchor, built
+
+
+def test_lc_all_units_2d_block_structure():
+    """20 条轴（cl_i + res_length_i）、每单元配方只引用本单元两个变量。"""
+    anchor, built = _lc2d_synthetic_fixture()
+    block = built["native_sweep"]
+    assert block["experimental"] == "lc"
+    assert block["lc_units"] == list(range(10))
+    params = [a["param"] for a in block["axes"]]
+    assert params == [p for u in range(10)
+                      for p in (f"cl_{u}", f"res_length_{u}")]
+    for u in range(10):
+        assert block["axes"][2 * u]["lo_um"] == 190.0
+        assert block["axes"][2 * u]["hi_um"] == 240.0
+        assert abs((block["axes"][2 * u + 1]["hi_um"]
+                    - block["axes"][2 * u + 1]["lo_um"]) - 200.0) < 1e-6
+    assert set(built["variables"]["official"]) == set(params)
+    assert block["seats"] == {"unit": 170, "total": 571}
+
+    names = [r["name"] for r in block["recipes"]]
+    assert len(names) == 60
+    prim_total = 0
+    for u in range(10):
+        recs = [r for r in block["recipes"] if r.get("owner") == f"u{u}_res"]
+        assert [r["name"] for r in recs[:2]] == [f"trace_u{u}_res",
+                                                 f"cut_u{u}_res"]
+        used = set()
+        both = 0
+        prims_here = 0
+        for rec in recs:
+            prims_here += len(rec["primitives"])
+            for prim in rec["primitives"]:
+                for path in NS._prim_paths(prim):
+                    value = NS._get_path(prim, path)
+                    if isinstance(value, str):
+                        used |= NS.expr_variables(value)
+                        if (f"cl_{u}" in value
+                                and f"res_length_{u}" in value):
+                            both += 1
+        assert used == {f"cl_{u}", f"res_length_{u}"}, (u, used)
+        assert both > 0, f"u{u} 没有同时引用 cl/res 的图元参数"
+        assert prims_here == 44, (u, prims_here)
+        prim_total += prims_here
+        for rec in recs:
+            if rec.get("frame") == "local":
+                assert rec.get("frame_origin") == "anchor"
+    assert prim_total == 440
+    assert block["expr_count"] < block["param_count"]
+
+    assert NS.validate(block, anchor, allow_lc=True) == []
+    # 默认拒绝。
+    assert NS.validate(block, anchor)
+    bh = load_build_hfss()
+    assert bh.check_native(anchor, allow_lc=True) == []
+    assert bh.check_native(anchor)
+    covered = bh.native_covered_sheet_names(anchor)
+    assert covered == {f"{kind}_u{u}_res"
+                       for u in range(10) for kind in ("trace", "cut")}
+    assert set(bh.native_local_recipe_map(anchor)) == {
+        f"u{u}_res" for u in range(10)}
+    assert bh.native_bridge_plate_count(anchor) == 170
+
+
+def test_lc_2d_real_samples_affine_at_anchor_unit():
+    """真实 10 单元样本：u9（阵列锚点）二维拟合残差、系数与静态块。"""
+    units = 10
+
+    def build(cls):
+        return build_array(
+            units, spec.PITCH, res_lengths=list(spec.RES_LENGTHS),
+            coupling_lengths=[f"{c:g}um" for c in cls],
+            bus_width=spec.BUS_WIDTH, bus_gap=spec.BUS_GAP,
+            pf_opts=dict(spec.PF_OPTS),
+            res_length_shorten=spec.RES_LENGTH_SHORTEN,
+            res_end_extension=spec.RES_END_EXTENSION)
+
+    anchor_design = build([200.0] * units)
+    comp = anchor_design.components["u9_res"]
+    anchor_arm = float(anchor_design.parse_value(comp.options["arm_length"])) * 1e3
+    anchor_cl = float(anchor_design.parse_value(
+        comp.options["coupling_length"])) * 1e3
+    anchor_res = spec._to_mm(spec.RES_LENGTHS[9]) * 1e3
+    n_arms = int(comp.options.get("n_arms") or 4)
+    anchor = export_ir.export_netlist(anchor_design, use_cache=False)
+
+    def sample(cl, res):
+        cls = [200.0] * units
+        cls[9] = cl
+        d = build(cls)
+        c = d.components["u9_res"]
+        arm = anchor_arm - (cl - anchor_cl) / n_arms \
+            + (res - anchor_res) / n_arms
+        c.options["arm_length"] = f"{arm / 1000.0:.12f}mm"
+        c.rebuild()
+        return export_ir.export_netlist(d, use_cache=False)
+
+    grid = [(190.0, anchor_res - 100.0), (190.0, anchor_res + 100.0),
+            (240.0, anchor_res - 100.0), (240.0, anchor_res + 100.0),
+            (anchor_cl, anchor_res), (215.0, anchor_res),
+            (anchor_cl, anchor_res - 100.0)]
+    pairs = []
+    nets = {}
+    for cl, res in grid:
+        net = (anchor if abs(cl - anchor_cl) < 1e-9
+               and abs(res - anchor_res) < 1e-9 else sample(cl, res))
+        nets[(cl, res)] = net
+        pairs.append(({"cl_9": cl, "res_length_9": res}, net))
+    axes = [
+        {"param": "cl_9", "kind": "cl", "unit": 9,
+         "lo_um": 190.0, "hi_um": 240.0, "anchor_um": anchor_cl},
+        {"param": "res_length_9", "kind": "res_length", "unit": 9,
+         "lo_um": anchor_res - 100.0, "hi_um": anchor_res + 100.0,
+         "anchor_um": anchor_res},
+    ]
+    built = NS.build_block(anchor, {}, axes, allow_lc=True,
+                           multi_samples={9: {
+                               "params": ["cl_9", "res_length_9"],
+                               "samples": pairs}})
+    NS.attach(anchor, built)
+    block = built["native_sweep"]
+    assert NS.validate(block, anchor, allow_lc=True) == []
+    assert FR.feature_drift_errors(anchor) == []
+    assert FR.check_native_features(anchor, allow_lc=True) == []
+    for ax in block["axes"]:
+        assert ax["max_residual_um"] <= ax["affine_tol_um"]
+        assert ax["affine_tol_um"] == NS.MULTI_AFFINE_TOL_UM
+
+    def lin(expr, var):
+        vals = {"cl_9": 0.0, "res_length_9": 0.0}
+        a = NS.eval(expr, vals)
+        vals[var] = 1.0
+        return NS.eval(expr, vals) - a
+
+    recs = {r["name"]: r for r in block["recipes"]
+            if r.get("owner") == "u9_res"}
+    # trace/cut：本单元两变量都有 −/+1/4 量级系数（臂远端）。
+    for name in ("trace_u9_res", "cut_u9_res"):
+        b_cl, b_res = set(), set()
+        for prim in recs[name]["primitives"]:
+            for path in NS._prim_paths(prim):
+                expr = NS._get_path(prim, path)
+                if not isinstance(expr, str):
+                    continue
+                if "cl_9" in expr:
+                    b_cl.add(round(lin(expr, "cl_9"), 9))
+                if "res_length_9" in expr:
+                    b_res.add(round(lin(expr, "res_length_9"), 9))
+        assert {-0.25, 0.25} <= b_cl, b_cl
+        assert {-0.25, 0.25} <= b_res, b_res
+    plate = recs["AB_res_run0_u9"]["primitives"][0]
+    assert abs(lin(plate["origin"][0], "cl_9") - 0.125) <= 1e-9
+    assert abs(lin(plate["origin"][0], "res_length_9") + 0.125) <= 1e-9
+
+    # 短接端只随 cl 动：190 角 +10、240 角 −40；res 角不动。
+    def short_x(net):
+        return next(f["xy"][0] for f in net["features"]
+                    if f["class"] == "res_shorted_end_ground"
+                    and f["owner"] == "u9_res")
+
+    base_x = short_x(anchor)
+    assert abs(short_x(nets[(190.0, anchor_res - 100.0)]) - (base_x + 10.0)) < 1e-6
+    assert abs(short_x(nets[(240.0, anchor_res + 100.0)]) - (base_x - 40.0)) < 1e-6
+    assert abs(short_x(nets[(anchor_cl, anchor_res - 100.0)]) - base_x) < 1e-6
+
+    # Cbit/Flip/Moat 与 merged_etches 逐字节静态（非目标实例）。
+    def canon(obj):
+        return json.dumps(obj, sort_keys=True, ensure_ascii=False,
+                          separators=(",", ":"))
+
+    ai = {i["name"]: i for i in anchor["instances"]}
+    for net in nets.values():
+        si = {i["name"]: i for i in net["instances"]}
+        for name in ai:
+            if name == "u9_res":
+                continue
+            assert canon(ai[name]) == canon(si[name]), name
+        assert canon(net["merged_etches"]) == canon(anchor["merged_etches"])
+    bh = load_build_hfss()
+    assert bh.check_native(anchor, allow_lc=True) == []
+    assert bh.check_native(anchor)
+
+
+def test_cli_lc_all_units_2d_reject_and_accept():
+    """CLI：无 --native-experimental-lc 拒绝；有则导出 cl_i + res_length_i。"""
+    base = ["--units", "2", "--lengths", "4.247899,4.221098",
+            "--coupling-lengths", "200um,200um",
+            "--native-sweep", "--native-axis", "cl",
+            "--native-unit", "all", "--no-cache"]
+    with tempfile.TemporaryDirectory(prefix="qaotu-lc2d-cli-") as td:
+        out = Path(td) / "u2_lc_res.json"
+        assert export_ir.main(base + ["--out", str(out)]) == 2
+        assert not out.exists()
+        rc = export_ir.main(base + ["--native-experimental-lc",
+                                    "--out", str(out)])
+        assert rc == 0, rc
+        data = json.loads(out.read_text(encoding="utf-8"))
+        axes = data["native_sweep"]["axes"]
+        assert [a["param"] for a in axes] == [
+            "cl_0", "res_length_0", "cl_1", "res_length_1"]
+        for u in range(2):
+            assert axes[2 * u]["lo_um"] == 190.0
+            assert axes[2 * u]["hi_um"] == 240.0
+            assert abs((axes[2 * u + 1]["hi_um"]
+                        - axes[2 * u + 1]["lo_um"]) - 200.0) < 1e-6
+        assert NS.validate(data["native_sweep"], data, allow_lc=True) == []
+        assert NL.check_netlist_contract(data, allow_lc=True) == []
+        assert NS.validate(data["native_sweep"], data)
+        lc = data["native_sweep"]["lc_fillet"]
+        assert lc["class"] == "res_shorted_end_ground"
+        assert [u["unit"] for u in lc["units"]] == [0, 1]
+
+        r = _run_build(out, "--check-native")
+        assert r.returncode != 0, r.stdout + r.stderr
+        r = _run_build(out, "--check-native", "--native-experimental-lc")
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "轴 4" in r.stdout or "变量" in r.stdout
+
+
 # ---------------------------------------------------------------- 渲染端
 def test_render_check_native_accepts_good_block():
     netlist, _, _ = _fixture()

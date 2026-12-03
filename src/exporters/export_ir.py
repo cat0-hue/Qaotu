@@ -271,10 +271,15 @@ def main(argv=None) -> int:
     ap.add_argument("--native-axis", choices=("arm", "res_length", "cl"),
                     default="arm",
                     help="原生轴：arm=臂长 arm_i；res_length=腔长 res_length_i；"
-                         "cl=实验耦合长度 cl_0（单单元，需 --native-experimental-lc）")
+                         "cl=实验耦合长度 cl_i + res_length_i（需 "
+                         "--native-experimental-lc）")
     ap.add_argument("--native-experimental-lc", dest="native_experimental_lc",
                     action="store_true",
-                    help="显式允许实验 cl_0 轴（仅单单元 u0；默认仍拒绝）")
+                    help="显式允许实验 cl 轴（默认仍拒绝）")
+    ap.add_argument("--native-res-span", dest="native_res_span", type=float,
+                    default=100.0,
+                    help="实验 cl 轴同时生成的 res_length_i 半宽（µm），默认 100；"
+                         "仅 --native-axis cl 使用")
     ap.add_argument("--native-unit", default="0",
                     help="原生轴对应的单元号，默认 0；all=全部单元各一条轴")
     ap.add_argument("--native-lo", type=float, default=None,
@@ -382,6 +387,7 @@ def main(argv=None) -> int:
 
     native_axes = None
     native_samples = None
+    multi_samples = None
     is_lc = args.native_axis == "cl"
     if args.native_sweep:
         if res_lengths is None or freqs is not None:
@@ -408,115 +414,188 @@ def main(argv=None) -> int:
                 print(f"[参数] --native-unit {_u} 越界（units={args.units}）")
                 return 2
             targets = [_u]
-        if is_lc and (args.units != 1 or targets != [0]):
-            print("[参数] 实验 cl 轴第一版只支持单单元 --units 1 --native-unit 0")
-            return 2
         if args.native_anchor is not None and len(targets) > 1:
             print("[参数] --native-anchor 只用于单单元；all 模式请用 --native-span")
             return 2
-        if args.native_span is not None:
-            if args.native_lo is not None or args.native_hi is not None:
-                print("[参数] --native-span 与 --native-lo/--native-hi 互斥")
+
+        def _export(d):
+            return export_netlist(d, bridges=True, bridge_mode=args.bridge_mode,
+                                  use_cache=not args.no_cache,
+                                  contract_v2=args.contract_v2)
+
+        multi_samples = None
+        if is_lc:
+            # 实验 10 单元 L_c：每单元 cl_i（190–240，锚点当前值）与
+            # res_length_i（当前腔长 ±100 µm）两条轴，配方按二维仿射联合拟合。
+            if args.native_anchor is not None:
+                print("[参数] 实验 cl 轴锚点固定为当前设计值，不支持 --native-anchor")
                 return 2
-            if not float(args.native_span) > 0:
+            if args.native_lo is not None or args.native_hi is not None:
+                if args.native_span is not None:
+                    print("[参数] --native-span 与 --native-lo/--native-hi 互斥")
+                    return 2
+                if args.native_lo is None or args.native_hi is None:
+                    print("[参数] --native-lo 和 --native-hi 必须同时给")
+                    return 2
+                cl_lo_arg, cl_hi_arg = float(args.native_lo), float(args.native_hi)
+                if not cl_lo_arg < cl_hi_arg:
+                    print(f"[参数] --native-lo 必须小于 --native-hi，"
+                          f"收到 [{cl_lo_arg},{cl_hi_arg}]")
+                    return 2
+            else:
+                cl_lo_arg = cl_hi_arg = None
+            if args.native_span is not None and not float(args.native_span) > 0:
                 print(f"[参数] --native-span 必须为正，收到 {args.native_span}")
                 return 2
-        elif args.native_lo is None or args.native_hi is None:
-            print("[参数] --native-sweep 需要 --native-lo 和 --native-hi，"
-                  "或用 --native-span 给每个单元各自的包络")
-            return 2
-
-        def _rebuild_array():
-            return build_array(args.units, unit_pitch=args.pitch, freqs=None,
-                               coupling_lengths=cls, res_lengths=res_lengths,
-                               bus_width=spec.BUS_WIDTH, bus_gap=spec.BUS_GAP,
-                               pf_opts=pf_opts,
-                               res_length_shorten=spec.RES_LENGTH_SHORTEN,
-                               res_end_extension=spec.RES_END_EXTENSION,
-                               **_anchor_kw)
-
-        def _rebuild_array_cl(cl_um: float):
-            return build_array(args.units, unit_pitch=args.pitch, freqs=None,
-                               coupling_lengths=[f"{cl_um:g}um"],
-                               res_lengths=res_lengths,
-                               bus_width=spec.BUS_WIDTH, bus_gap=spec.BUS_GAP,
-                               pf_opts=pf_opts,
-                               res_length_shorten=spec.RES_LENGTH_SHORTEN,
-                               res_end_extension=spec.RES_END_EXTENSION,
-                               **_anchor_kw)
-
-        native_axes = []
-        native_samples = {}
-        for u in targets:
-            comp = design.components[f"u{u}_res"]
-            anchor_arm = float(design.parse_value(comp.options["arm_length"])) * 1e3
-            anchor_res = spec._to_mm(res_lengths[u]) * 1e3
-            anchor_cl = float(design.parse_value(
-                comp.options["coupling_length"])) * 1e3
-            n_arms = int(comp.options.get("n_arms") or 4)
-            if args.native_axis == "res_length":
-                anchor = (float(args.native_anchor)
-                          if args.native_anchor is not None else anchor_res)
-                step = 4e-4      # Δarm = Δres/4；让臂端落在同一 1e-4 µm 量化格
-            elif is_lc:
-                anchor = (float(args.native_anchor)
-                          if args.native_anchor is not None else anchor_cl)
-                step = None      # cl 轴直接取值，不做臂长量化
-            else:
-                anchor = (float(args.native_anchor)
-                          if args.native_anchor is not None else anchor_arm)
-                step = 1e-4
-            if args.native_span is not None:
-                lo_in = anchor - float(args.native_span)
-                hi_in = anchor + float(args.native_span)
-            else:
-                lo_in, hi_in = float(args.native_lo), float(args.native_hi)
-            if not lo_in < anchor < hi_in:
-                print(f"[参数] u{u} 原生轴需要 lo < anchor < hi，收到 "
-                      f"[{lo_in},{anchor},{hi_in}]")
+            res_span = float(args.native_res_span)
+            if not res_span > 0:
+                print(f"[参数] --native-res-span 必须为正，收到 {res_span}")
                 return 2
 
-            def _snap(value):
-                if step is None:
-                    return round(float(value), 9)
-                return anchor + round((float(value) - anchor) / step) * step
-
-            lo, hi = _snap(lo_in), _snap(hi_in)
-            if not lo < anchor < hi:
-                print(f"[参数] u{u} 原生轴包络太窄：lo={lo}, anchor={anchor}, hi={hi}")
-                return 2
-            if args.native_steps == 3:
-                values = sorted({round(v, 9) for v in (lo, anchor, hi)})
-            else:
-                values = sorted({round(v, 9) for v in
-                                 (lo, _snap((lo + anchor) / 2.0), anchor,
-                                  _snap((anchor + hi) / 2.0), hi)})
-            param = f"{args.native_axis}_{u}"
-            samples = []
-            for value in values:
-                # 直接改臂长选项：右端固定、左端移动，几何严格仿射；
-                # 不走“腔长→臂长”求解，避免求解器 1 nm 容差污染样本。
-                if is_lc:
-                    target_arm = anchor_arm + (anchor - float(value)) / n_arms
-                    d = _rebuild_array_cl(float(value))
+            anchor_net = _export(design)
+            native_axes = []
+            multi_samples = {}
+            for u in targets:
+                comp = design.components[f"u{u}_res"]
+                anchor_arm = float(design.parse_value(
+                    comp.options["arm_length"])) * 1e3
+                anchor_res = spec._to_mm(res_lengths[u]) * 1e3
+                anchor_cl = float(design.parse_value(
+                    comp.options["coupling_length"])) * 1e3
+                n_arms = int(comp.options.get("n_arms") or 4)
+                if cl_lo_arg is not None:
+                    cl_lo, cl_hi = cl_lo_arg, cl_hi_arg
+                elif args.native_span is not None:
+                    cl_lo = anchor_cl - float(args.native_span)
+                    cl_hi = anchor_cl + float(args.native_span)
                 else:
+                    cl_lo, cl_hi = anchor_cl - 10.0, anchor_cl + 40.0
+                if not cl_lo < anchor_cl < cl_hi:
+                    print(f"[参数] u{u} cl 轴需要 lo < anchor < hi，收到 "
+                          f"[{cl_lo},{anchor_cl},{cl_hi}]")
+                    return 2
+                res_lo, res_hi = anchor_res - res_span, anchor_res + res_span
+                center_cl = 0.5 * (cl_lo + cl_hi)
+                grid = [(cl_lo, res_lo), (cl_lo, res_hi),
+                        (cl_hi, res_lo), (cl_hi, res_hi),
+                        (anchor_cl, anchor_res), (center_cl, anchor_res)]
+                pairs = []
+                for cl, res in grid:
+                    if (abs(cl - anchor_cl) <= 1e-12
+                            and abs(res - anchor_res) <= 1e-12):
+                        net = anchor_net
+                    else:
+                        cls2 = list(cls)
+                        cls2[u] = f"{cl:g}um"
+                        d = build_array(
+                            args.units, unit_pitch=args.pitch, freqs=None,
+                            coupling_lengths=cls2, res_lengths=res_lengths,
+                            bus_width=spec.BUS_WIDTH, bus_gap=spec.BUS_GAP,
+                            pf_opts=pf_opts,
+                            res_length_shorten=spec.RES_LENGTH_SHORTEN,
+                            res_end_extension=spec.RES_END_EXTENSION,
+                            **_anchor_kw)
+                        c = d.components[f"u{u}_res"]
+                        target_arm = (anchor_arm
+                                      - (cl - anchor_cl) / n_arms
+                                      + (res - anchor_res) / n_arms)
+                        c.options["arm_length"] = f"{target_arm / 1000.0:.12f}mm"
+                        c.rebuild()
+                        net = _export(d)
+                    pairs.append(({f"cl_{u}": round(float(cl), 9),
+                                   f"res_length_{u}": round(float(res), 9)},
+                                  net))
+                native_axes.append({
+                    "param": f"cl_{u}", "kind": "cl", "unit": u,
+                    "lo_um": round(cl_lo, 9), "hi_um": round(cl_hi, 9),
+                    "anchor_um": anchor_cl})
+                native_axes.append({
+                    "param": f"res_length_{u}", "kind": "res_length", "unit": u,
+                    "lo_um": round(res_lo, 9), "hi_um": round(res_hi, 9),
+                    "anchor_um": anchor_res})
+                multi_samples[str(u)] = {
+                    "params": [f"cl_{u}", f"res_length_{u}"],
+                    "samples": pairs}
+            native_samples = {}
+        else:
+            if args.native_span is not None:
+                if args.native_lo is not None or args.native_hi is not None:
+                    print("[参数] --native-span 与 --native-lo/--native-hi 互斥")
+                    return 2
+                if not float(args.native_span) > 0:
+                    print(f"[参数] --native-span 必须为正，收到 {args.native_span}")
+                    return 2
+            elif args.native_lo is None or args.native_hi is None:
+                print("[参数] --native-sweep 需要 --native-lo 和 --native-hi，"
+                      "或用 --native-span 给每个单元各自的包络")
+                return 2
+
+            def _rebuild_array():
+                return build_array(args.units, unit_pitch=args.pitch, freqs=None,
+                                   coupling_lengths=cls, res_lengths=res_lengths,
+                                   bus_width=spec.BUS_WIDTH, bus_gap=spec.BUS_GAP,
+                                   pf_opts=pf_opts,
+                                   res_length_shorten=spec.RES_LENGTH_SHORTEN,
+                                   res_end_extension=spec.RES_END_EXTENSION,
+                                   **_anchor_kw)
+
+            native_axes = []
+            native_samples = {}
+            for u in targets:
+                comp = design.components[f"u{u}_res"]
+                anchor_arm = float(design.parse_value(
+                    comp.options["arm_length"])) * 1e3
+                anchor_res = spec._to_mm(res_lengths[u]) * 1e3
+                n_arms = int(comp.options.get("n_arms") or 4)
+                if args.native_axis == "res_length":
+                    anchor = (float(args.native_anchor)
+                              if args.native_anchor is not None else anchor_res)
+                    step = 4e-4      # Δarm = Δres/4；让臂端落在同一 1e-4 µm 量化格
+                else:
+                    anchor = (float(args.native_anchor)
+                              if args.native_anchor is not None else anchor_arm)
+                    step = 1e-4
+                if args.native_span is not None:
+                    lo_in = anchor - float(args.native_span)
+                    hi_in = anchor + float(args.native_span)
+                else:
+                    lo_in, hi_in = float(args.native_lo), float(args.native_hi)
+                if not lo_in < anchor < hi_in:
+                    print(f"[参数] u{u} 原生轴需要 lo < anchor < hi，收到 "
+                          f"[{lo_in},{anchor},{hi_in}]")
+                    return 2
+
+                def _snap(value):
+                    return anchor + round((float(value) - anchor) / step) * step
+
+                lo, hi = _snap(lo_in), _snap(hi_in)
+                if not lo < anchor < hi:
+                    print(f"[参数] u{u} 原生轴包络太窄：lo={lo}, anchor={anchor}, hi={hi}")
+                    return 2
+                if args.native_steps == 3:
+                    values = sorted({round(v, 9) for v in (lo, anchor, hi)})
+                else:
+                    values = sorted({round(v, 9) for v in
+                                     (lo, _snap((lo + anchor) / 2.0), anchor,
+                                      _snap((anchor + hi) / 2.0), hi)})
+                param = f"{args.native_axis}_{u}"
+                samples = []
+                for value in values:
+                    # 直接改臂长选项：右端固定、左端移动，几何严格仿射；
+                    # 不走“腔长→臂长”求解，避免求解器 1 nm 容差污染样本。
                     target_arm = (float(value) if args.native_axis == "arm"
                                   else anchor_arm
                                   + (float(value) - anchor_res) / n_arms)
                     d = _rebuild_array()
-                c = d.components[f"u{u}_res"]
-                c.options["arm_length"] = f"{target_arm / 1000.0:.12f}mm"
-                c.rebuild()
-                sample = export_netlist(d, bridges=True,
-                                        bridge_mode=args.bridge_mode,
-                                        use_cache=not args.no_cache,
-                                        contract_v2=args.contract_v2)
-                samples.append((float(value), sample))
-            native_axes.append({"param": param,
-                                "kind": "cl" if is_lc else args.native_axis,
-                                "unit": u, "lo_um": values[0],
-                                "hi_um": values[-1], "anchor_um": anchor})
-            native_samples[param] = samples
+                    c = d.components[f"u{u}_res"]
+                    c.options["arm_length"] = f"{target_arm / 1000.0:.12f}mm"
+                    c.rebuild()
+                    samples.append((float(value), _export(d)))
+                native_axes.append({"param": param,
+                                    "kind": args.native_axis,
+                                    "unit": u, "lo_um": values[0],
+                                    "hi_um": values[-1], "anchor_um": anchor})
+                native_samples[param] = samples
 
     data = export_netlist(design, bridges=True, bridge_mode=args.bridge_mode,
                           use_cache=not args.no_cache,
@@ -526,6 +605,7 @@ def main(argv=None) -> int:
                           contract_v2=args.contract_v2,
                           native_axes=native_axes,
                           native_samples=native_samples,
+                          multi_samples=multi_samples,
                           allow_lc=bool(is_lc and args.native_sweep))
     if native_axes:
         blk = data.get("native_sweep") or {}
@@ -549,13 +629,25 @@ def main(argv=None) -> int:
                       f"[{ax['lo_um']:g},{ax['hi_um']:g}] 锚 {ax['anchor_um']:g} µm")
         lc = blk.get("lc_fillet")
         if lc:
-            print(f"[native] 实验 L_c fillet {lc.get('class')} "
-                  f"目标 {lc.get('anchor_xy')} 表达式 {lc.get('expression')}")
+            units = lc.get("units") or []
+            if units:
+                print(f"[native] 实验 L_c fillet {lc.get('class')} "
+                      f"{len(units)} 个单元；u0 目标 "
+                      f"{units[0].get('anchor_xy')} 表达式 "
+                      f"{units[0].get('expression')}")
+            else:
+                print(f"[native] 实验 L_c fillet {lc.get('class')} "
+                      f"目标 {lc.get('anchor_xy')} 表达式 {lc.get('expression')}")
     if plan_from is not None:
         merge_plan_bundle(data, plan_from)
         fp = (data["bridges"].get("plan") or {}).get("fingerprint", "")
         print(f"[plan] 复用锚点 {args.plan_from} 指纹 {fp}")
-    out = Path(args.out) if args.out else OUT / f"u{args.units}_netlist.json"
+    if args.out:
+        out = Path(args.out)
+    elif is_lc and args.native_sweep:
+        out = OUT / f"u{args.units}_lc_res.json"
+    else:
+        out = OUT / f"u{args.units}_netlist.json"
     _write_json(data, out)
     n_bridges = sum(int(s.get("n") or 0) for s in data["bridges"].get("seeds") or [])
     print(f"网表 {out}  {out.stat().st_size / 1024:.0f} KB  "

@@ -405,6 +405,24 @@ def check_native_features(netlist: dict, *, tol: float = TOL_UM,
     return errs
 
 
+def lc_fillet_summaries(netlist: dict, params) -> dict:
+    """多个 ``cl_i`` 轴的短接端重算摘要。
+
+    单轴时返回与 :func:`lc_fillet_summary` 相同的结构（兼容旧块）；多轴
+    时返回 ``{"class": ..., "units": [每单元摘要, ...]}``，每单元自己按
+    ``cl_i`` 重算，不共用 u0 的目标。
+    """
+    params = [str(p) for p in (params or [])]
+    if len(params) == 1:
+        return lc_fillet_summary(netlist, params[0])
+    return {
+        "class": LC_FILLET_CLASS,
+        "units": [lc_fillet_summary(netlist, p) for p in params],
+        "note": ("离线重算：每单元短接端 x 随本单元 −Δcl_i；AEDT fillet 在"
+                 "变量更新后仍需按新目标重选顶点，内网验证"),
+    }
+
+
 def lc_fillet_summary(netlist: dict, param: str = "cl_0") -> dict:
     """实验 ``cl_i`` 轴下 ``res_shorted_end_ground`` 的仿射目标。
 

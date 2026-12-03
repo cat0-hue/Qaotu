@@ -583,6 +583,8 @@ NATIVE_GRAMMAR = {
     "max_depth": 8,
 }
 NATIVE_AFFINE_TOL_UM = 1e-6
+#: Multi-variable joint fit residual bound (1 nm); single-axis stays 1e-6.
+NATIVE_MULTI_AFFINE_TOL_UM = 1e-3
 NATIVE_AXIS_RE = re.compile(r"^(arm|res_length|cl)_(\d+)$")
 NATIVE_LC_RE = re.compile(r"^cl_(\d+)$")
 NATIVE_COUPLING_RE = re.compile(
@@ -977,8 +979,34 @@ def _native_find_metal_rect(recipes, owner, run_edge):
                  if p.get("name") == name), None)
 
 
+def _native_eval_points(values, axis_ranges, groups=None):
+    """Bridge footprint check points: single-axis ends plus 2D corners."""
+    points = []
+    for param, rng in axis_ranges.items():
+        for value in (rng["lo_um"], rng["hi_um"]):
+            vals = dict(values)
+            vals[param] = value
+            points.append((f"{param}={value:g}", vals))
+    for unit, params in (groups or {}).items():
+        params = [p for p in params if p in axis_ranges]
+        if len(params) < 2:
+            continue
+        combos = [({}, [])]
+        for p in params:
+            rng = axis_ranges[p]
+            combos = [(dict(c), lab + [(p, v)])
+                      for c, lab in combos
+                      for v in (rng["lo_um"], rng["hi_um"])]
+        for combo, lab in combos:
+            vals = dict(values)
+            vals.update(combo)
+            tag = ",".join(f"{p}={v:g}" for p, v in lab)
+            points.append((f"u{unit}:{tag}", vals))
+    return points
+
+
 def _native_check_bridge_footprint(rec, values, netlist, recipes,
-                                   axis_ranges, edge, errors):
+                                   axis_ranges, edge, errors, groups=None):
     dup = rec.get("duplicate") or {}
     n = int(dup.get("count") or 0)
     vec = dup.get("vector") or []
@@ -1008,37 +1036,34 @@ def _native_check_bridge_footprint(rec, values, netlist, recipes,
     ox0 = float(inst.get("pos_x_um") or 0.0)
     oy0 = float(inst.get("pos_y_um") or 0.0)
     plate = rec["primitives"][0]
-    for param, rng in axis_ranges.items():
-        for value in (rng["lo_um"], rng["hi_um"]):
-            vals = dict(values)
-            vals[param] = value
-            try:
-                ox = ox0 + native_eval(rect["origin"][0], vals)
-                ow = native_eval(rect["size"][0], vals)
-                oy = oy0 + native_eval(rect["origin"][1], vals)
-                oh = native_eval(rect["size"][1], vals)
-                px = native_eval(plate["origin"][0], vals)
-                py = native_eval(plate["origin"][1], vals)
-                pitch = (native_eval(vec[0], vals)
-                         if isinstance(vec[0], str) else float(vec[0]))
-            except NativeError as exc:
-                errors.append(f"bridge {rec.get('name')} @{value}: {exc}")
-                continue
-            left, right = ox, ox + ow
-            run_y = oy + 0.5 * oh
-            for k in range(n):
-                x = px + 0.5 * a + k * pitch
-                if x - 0.5 * a < left + edge - 1e-3:
-                    errors.append(
-                        f"bridge {rec.get('name')} @{value}: seat {x:.2f} left < {edge:g}")
-                    break
-                if x + 0.5 * a > right - edge + 1e-3:
-                    errors.append(
-                        f"bridge {rec.get('name')} @{value}: seat {x:.2f} right < {edge:g}")
-                    break
-            if abs(py + 0.5 * b - run_y) > 1e-6:
+    for label, vals in _native_eval_points(values, axis_ranges, groups):
+        try:
+            ox = ox0 + native_eval(rect["origin"][0], vals)
+            ow = native_eval(rect["size"][0], vals)
+            oy = oy0 + native_eval(rect["origin"][1], vals)
+            oh = native_eval(rect["size"][1], vals)
+            px = native_eval(plate["origin"][0], vals)
+            py = native_eval(plate["origin"][1], vals)
+            pitch = (native_eval(vec[0], vals)
+                     if isinstance(vec[0], str) else float(vec[0]))
+        except NativeError as exc:
+            errors.append(f"bridge {rec.get('name')} @{label}: {exc}")
+            continue
+        left, right = ox, ox + ow
+        run_y = oy + 0.5 * oh
+        for k in range(n):
+            x = px + 0.5 * a + k * pitch
+            if x - 0.5 * a < left + edge - 1e-3:
                 errors.append(
-                    f"bridge {rec.get('name')} @{value}: y off run centerline {run_y:.3f}")
+                    f"bridge {rec.get('name')} @{label}: seat {x:.2f} left < {edge:g}")
+                break
+            if x + 0.5 * a > right - edge + 1e-3:
+                errors.append(
+                    f"bridge {rec.get('name')} @{label}: seat {x:.2f} right < {edge:g}")
+                break
+        if abs(py + 0.5 * b - run_y) > 1e-6:
+            errors.append(
+                f"bridge {rec.get('name')} @{label}: y off run centerline {run_y:.3f}")
 
 
 def _native_unit_arm(netlist: dict, unit: int) -> dict | None:
@@ -1107,6 +1132,7 @@ def check_native(netlist: dict, allow_lc: bool = False) -> list:
 
     axis_params = set()
     axis_ranges = {}
+    axis_groups = {}
     for ax in axes:
         if not isinstance(ax, dict):
             errs.append("axis is not an object")
@@ -1128,15 +1154,16 @@ def check_native(netlist: dict, allow_lc: bool = False) -> list:
             if not allow_lc:
                 errs.append(f"{param}: experimental cl axis forbidden by default")
                 continue
-            if unit != 0:
-                errs.append(f"{param}: experimental L_c v1 supports u0 only")
-            meta = netlist.get("meta") or {}
-            if int(meta.get("n_units") or meta.get("N") or 0) != 1:
-                errs.append(f"{param}: experimental L_c v1 supports single unit only")
             inst = _native_unit_arm(netlist, unit)
+            if inst is None:
+                errs.append(f"{param}: unit u{unit} not found in netlist")
             got = (inst or {}).get("coupling_length_um")
             if _native_is_num(got) and abs(float(got) - float(ax.get("anchor_um", 1e99))) > 1e-6:
                 errs.append(f"{param}: anchor != netlist coupling_length_um")
+            meta = netlist.get("meta") or {}
+            n_units = int(meta.get("n_units") or meta.get("N") or 0)
+            if n_units and unit >= n_units:
+                errs.append(f"{param}: unit {unit} out of range (n_units={n_units})")
         if param not in official:
             errs.append(f"{param}: missing from variables.official")
         try:
@@ -1156,11 +1183,15 @@ def check_native(netlist: dict, allow_lc: bool = False) -> list:
             errs.append(f"{param}: samples miss anchor")
         if ax.get("affine_ok") is not True:
             errs.append(f"{param}: affine_ok must be true")
-        if float(ax.get("max_residual_um", 1e9)) > NATIVE_AFFINE_TOL_UM:
+        tol = float(ax.get("affine_tol_um", NATIVE_AFFINE_TOL_UM))
+        if tol > NATIVE_MULTI_AFFINE_TOL_UM + 1e-12:
+            errs.append(f"{param}: affine_tol_um too large")
+        if float(ax.get("max_residual_um", 1e9)) > tol + 1e-12:
             errs.append(f"{param}: residual too large")
         if kind != "cl" and NATIVE_COUPLING_RE.search(param):
             errs.append(f"{param}: L_c axis is forbidden")
         axis_ranges[param] = {"lo_um": lo, "hi_um": hi}
+        axis_groups.setdefault(unit, []).append(param)
 
     for p in netlist.get("ports") or []:
         f = (p or {}).get("formula") or {}
@@ -1264,7 +1295,7 @@ def check_native(netlist: dict, allow_lc: bool = False) -> list:
             errs.append(f"bridge {rec.get('name')}: anchor position eval failed {exc}")
         edge = float(block.get("bridge_edge_um") or 12.0)
         _native_check_bridge_footprint(
-            rec, values, netlist, recipes, axis_ranges, edge, errs)
+            rec, values, netlist, recipes, axis_ranges, edge, errs, axis_groups)
 
     total_seats = sum(int(sd.get("n") or 0) for sd in seeds if isinstance(sd, dict))
     seat_block = block.get("seats") or {}
@@ -1361,9 +1392,19 @@ def native_summary(netlist: dict) -> list:
             f"{k}={v:g}um" for k, v in sorted(values.items())))
     lc_fillet = block.get("lc_fillet") or {}
     if lc_fillet:
-        out.append("[native] 实验 L_c 倒角 "
-                   f"{lc_fillet.get('class')} 目标 {lc_fillet.get('anchor_xy')} "
-                   f"表达式 {lc_fillet.get('expression')}（离线重算）")
+        units = lc_fillet.get("units") or []
+        if units:
+            u0 = units[0] or {}
+            out.append(f"[native] 实验 L_c 倒角 {lc_fillet.get('class')} "
+                       f"{len(units)} 个单元；u0 目标 {u0.get('anchor_xy')} "
+                       f"表达式 {u0.get('expression')}"
+                       "（离线目标，不驱动 fillet；改变量后需重选顶点）")
+        else:
+            out.append("[native] 实验 L_c 倒角 "
+                       f"{lc_fillet.get('class')} "
+                       f"目标 {lc_fillet.get('anchor_xy')} "
+                       f"表达式 {lc_fillet.get('expression')}"
+                       "（离线目标，不驱动 fillet）")
     out.append(f"[native] 桥配方份数 {native_bridge_plate_count(netlist)}")
     return out
 
@@ -4812,7 +4853,7 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
     实例的位置就地建（不排到全部静态单元/replica 之后），global 桥配方在
     bridges 步建。默认路径不变。
 
-    ``allow_lc=True`` 只放行实验 ``cl_0`` 块（``--native-experimental-lc``）；
+    ``allow_lc=True`` 只放行实验 ``cl_i`` 块（``--native-experimental-lc``）；
     局部配方仍建在锚点实例 CS 里，x 表达式已吸收实例平移。
 
     返回 dict：failures, unite_ok, fillet_ok, bridges_ok, 以及各类计数。
@@ -5421,7 +5462,7 @@ def main(argv=None) -> int:
                     help="opt-in：按 native_sweep 图元配方实时建动特征（需网表带 native_sweep）")
     ap.add_argument("--native-experimental-lc", dest="native_experimental_lc",
                     action="store_true",
-                    help="显式允许实验 cl_0 块（仅单单元）；默认仍拒绝 L_c/耦合轴")
+                    help="显式允许实验 cl_i + res_length_i 块；默认仍拒绝 L_c/耦合轴")
     ap.add_argument("--require-plan", dest="require_plan", action="store_true",
                     help="要求网表带 bridges.plan，否则报错退出")
     ap.add_argument("--check-api", action="store_true",

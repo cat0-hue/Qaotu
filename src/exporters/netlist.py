@@ -1730,6 +1730,7 @@ def export_netlist(design=None, *, bridges: bool = True,
                    plan_edge_um=None, contract_v2: bool = False,
                    native_axes=None, native_samples=None,
                    native_edge_um=None, allow_lc: bool = False,
+                   multi_samples=None,
                    **kwargs) -> dict:
     """从已摆好的设计序列化干净网表。不执行建模操作。
 
@@ -1744,7 +1745,9 @@ def export_netlist(design=None, *, bridges: bool = True,
     生成图元配方（rectangle/box/arc）。默认 ``variables: {}``、无
     ``native_sweep``，输出逐字节不变。
 
-    ``allow_lc=True`` 只用于显式实验：允许 ``cl_0``（单单元）轴并写
+    ``multi_samples`` 是同一单元多变量联合拟合的样本，形如
+    ``{unit: {"params": [...], "samples": [({param: value}, netlist), ...]}}``；
+    ``allow_lc=True`` 只用于显式实验：允许 ``cl_i`` 轴并写
     ``native_sweep.experimental='lc'``；默认路径仍拒绝该轴。
     """
     if design is None:
@@ -1886,15 +1889,17 @@ def export_netlist(design=None, *, bridges: bool = True,
         from ..toolbox_metal import native_sweep as NS
         built = NS.build_block(data, native_samples or {}, native_axes,
                                bridge_edge_um=native_edge_um,
-                               allow_lc=allow_lc)
+                               allow_lc=allow_lc,
+                               multi_samples=multi_samples)
         NS.attach(data, built)
         lc_axes = [a for a in native_axes
                    if str(a.get("kind")) == "cl" or
                    NS.LC_AXIS_RE.match(str(a.get("param") or ""))]
         if lc_axes:
             from . import feature_recompute as FR
-            data["native_sweep"]["lc_fillet"] = FR.lc_fillet_summary(
-                data, str(lc_axes[0].get("param")))
+            params = [str(a.get("param")) for a in lc_axes]
+            data["native_sweep"]["lc_fillet"] = FR.lc_fillet_summaries(
+                data, params)
             data["native_sweep"]["fingerprint"] = NS.fingerprint(
                 data["native_sweep"])
             ferrs = FR.check_native_features(data, allow_lc=True)

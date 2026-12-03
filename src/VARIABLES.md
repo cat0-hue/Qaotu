@@ -109,9 +109,11 @@
 |:--|:--|
 | `--native-unit all` | 为 u0..u9 各生成一条轴；`N` 仍是单单元 |
 | `--native-axis arm` | 轴名 `arm_i`；`res_length` 对应 `res_length_i` |
-| `--native-span <µm>` | 每个单元各自的包络半宽，即 `anchor±span`；与 `--native-lo/--native-hi` 互斥 |
-| `--native-steps 3\|5` | 每轴样本数，默认 5；3 = 两端 + 锚点 |
-| `--native-anchor <µm>` | 仅单单元使用；all 模式按各单元自己的臂长/腔长 |
+| `--native-axis cl` | 实验：每单元 `cl_i` + `res_length_i` 两条轴，需 `--native-experimental-lc`；见 §3.2 |
+| `--native-span <µm>` | 每个单元各自的包络半宽，即 `anchor±span`；与 `--native-lo/--native-hi` 互斥（cl 轴指 cl 半宽） |
+| `--native-res-span <µm>` | 仅 cl 实验：`res_length_i` 半宽，默认 100 |
+| `--native-steps 3\|5` | 每轴样本数，默认 5；3 = 两端 + 锚点（cl 实验固定四角+锚点+中心，忽略本项） |
+| `--native-anchor <µm>` | 仅单单元使用；all 模式按各单元自己的臂长/腔长（cl 实验锚点固定为当前值） |
 
 导出（10 个 arm 轴，不连 AEDT）：
 
@@ -126,13 +128,60 @@
   （u0..u9 各 17 座，共 170）。
 - 渲染端 `build --native-build` 按实例顺序建全部 `u*_res`，跳过配方
   覆盖的 trace/cut sheets 与 40 颗臂桥种子；失败即停。
-- `L_c` 轴仍拒绝；G3 未开放。
+- 单纯 `L_c` 轴仍拒绝；G3 未开放。
+
+### 3.2 实验：10 单元 cl_i + res_length_i（默认拒绝）
+
+只用于内网看谐振器几何，不开放交付、不声称 G3。必须显式加
+`--native-experimental-lc`；不加时导出端、`--check-native`、
+`--native-build` 一律拒绝。
+
+```bat
+rem 10 单元锚点模型：20 条轴（cl_i 190–240，res_length_i 当前腔长 ±100 µm）
+.venv\Scripts\python.exe -m Qaotu.src.cli.run export --units 10 ^
+    --native-sweep --native-axis cl --native-unit all ^
+    --native-experimental-lc --no-cache ^
+    --out projects\Qaotu\src\out\_verify\scratch\lc-all-units\u10_lc_res.json
+
+rem 只给一个单元做实验（例如 u3）
+.venv\Scripts\python.exe -m Qaotu.src.cli.run export --units 10 ^
+    --native-sweep --native-axis cl --native-unit 3 ^
+    --native-experimental-lc --out ...\u3_lc_res.json
+```
+
+内网建模机（`build_hfss.py` 单文件）：
+
+```bat
+python build_hfss.py --netlist u10_lc_res.json --check-native --native-experimental-lc
+python build_hfss.py --netlist u10_lc_res.json --fresh --keep-etch --substrate ^
+    --airbox --ports --bridges --native-build --native-experimental-lc
+```
+
+预期（改单个 `cl_i`，其它单元不动）：
+
+| 项 | 变化 |
+|:--|:--|
+| 实例 `u{i}_res` | `pos_x − Δcl/2` |
+| 臂长 `arm_length` | `− Δcl/4 + Δres/4` |
+| 短接端 `res_shorted_end_ground` | `x − Δcl`（y 不动） |
+| 耦合禁区左沿 | `x0 − Δcl`（右沿不动） |
+| 本单元 4 组臂桥 `s0` | `+ Δcl/8 − Δres/8`（座数不变） |
+| 同单元 `res_length_i` 轴 | 只动臂长与臂桥；短接端/禁区不动 |
+
+已知限制：
+
+- 桥只覆盖各单元的 17 座臂桥。总线/支节桥按锚点静态；**全 10 单元同时
+  改到 240 时总线座位会变**，这份网表不能当桥合同或 G3 证据。
+- AEDT 的 1.5 µm fillet 是建模时按顶点选一次；变量更新后短接端能否自动
+  跟随需内网实测。`native_sweep.lc_fillet` 只给出离线目标表达式。
+- 二维联合拟合残差上限 1e-3 µm；实际值写在每条轴的
+  `max_residual_um`。单轴仍是 1e-6 µm。
 
 ## 4. 建模脚本
 
 | 文件 | 大小 (B) | SHA256 |
 |:--|--:|:--|
-| `build_hfss.py` | 253,678 | `58f4c6b9acc08bd9961e86631f9c2dd8a2adb45a1bc9f4077460ba7ef5b5d90e` |
+| `build_hfss.py` | 255,441 | `346f0a75480e33d45dc289d1e415df82ae3d0ed5f2069561195f5018d2b79c20` |
 | `check_model.py` | 8,427 | `C296319E32A95C24A691F7ACA8578FD3F3B6F017B63A4B6BEEECBD571449C3B9` |
 
 正式建模参数：

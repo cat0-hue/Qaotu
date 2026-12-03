@@ -1,5 +1,23 @@
 # 变更说明
 
+## 2026-12-03 原生扫参：10 单元实验 cl_i + res_length_i（默认拒绝）
+
+- `--native-axis cl --native-unit all --native-experimental-lc` 现在为每个单元
+  生成两条轴：`cl_i`（190–240，锚点当前耦合长度）和 `res_length_i`（当前腔长
+  ±100 µm），共 20 条。图元参数按二维仿射联合拟合写成
+  `a + b·cl_i + c·res_length_i`，样本取四角 + 锚点 + 中心。
+- `cl_0` 等实验轴不再限制 u0 / 单单元；`build_block`/`validate`/`check_native`
+  只要求网表里存在该单元。默认路径仍拒绝，只有 `--native-experimental-lc`
+  放行；默认导出与交付不变。
+- 每个单元的 trace/cut/臂桥配方只引用本单元两个变量；实例 `−Δcl/2`、臂长
+  `−Δcl/4 + Δres/4`、短接端 `−Δcl`、臂桥 `+Δcl/8 − Δres/8`。Cbit/Flip/Moat、
+  `merged_etches`、`tip_23deg`、端口保持静态。
+- 桥座仍只覆盖各单元自己的 17 座臂桥；总线/支节桥静态。全 10 单元同时改到
+  240 时总线座位会变，不能当桥合同或 G3 证据。AEDT 里改 `cl_i` 后短接端
+  fillet 是否跟随仍未实机验证。
+- 新增 `MULTI_AFFINE_TOL_UM = 1e-3 µm` 只用于二维联合拟合；单轴仍 1e-6 µm，
+  锚点由中心化最小二乘保证严格落在网表值上。
+
 ## 2026-12-03 原生扫参：实验性 cl_0 轴（默认拒绝）
 
 - 新增单单元实验轴 `cl_0`（190–240），只在 `--native-experimental-lc` 下放行；
