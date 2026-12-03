@@ -71,6 +71,11 @@ python check_model.py
 - `out/*netlist*.json` are generated deliverables; never hand-edit them. Static files in `out/`: `build_hfss.py`, `check_model.py`, `panel.py`, `建模助手.bat`.
 - `TURN_FILLET=25 µm` is the waveguide bend radius, not the 1.5 µm fillet.
 - Fillet policy: fillet is declared as feature classes in the netlist `splice.fillet`; the renderer applies it after unite. PF A/B and Cbit A/B stay geometry-side.
+- 桥离线检查：`out/build_hfss.py` 的 `check_plan` / `check_native` 必须按整座桥
+  footprint 复查（x/y、板宽 `b`、桥墩 `c/d`），不能只看 x。区间网表还要从
+  `bridges.seeds` 重算座数与指纹、交叉核对 `splice.seed_cs`；`--plan-from`
+  的锚点与当前设计拓扑不一致（4 支节/2 支节、单元数不同）会被
+  `design_fingerprint` 拒绝。默认导出仍是 `version: 1`、三份哈希、571 座。
 - Cbit 蚀刻图元配方原型在 `toolbox_metal/cbit_pad_recipe.py`：圆 + 两个圆角矩形，**opt-in**，未接入导出/渲染；离线验收见 `tests/test_cbit_pad_recipe.py`（最大偏差 ≤0.05 µm、`cbit_gap_CD` 特征点差 ≤0.01 µm，不过回退现有 528 点轮廓）。
 - `build_hfss.py` fillet order is fixed: construct → hygiene → subtract → unite → fillet → PEC → ports → bridges.
 - AOCI does not cover `qiskit-metal-main`; use `ARCHITECTURE.md` and the source, not `aoci.code.txt`, for Qaotu state.

@@ -291,5 +291,88 @@ def test_check_plan_endpoints_and_mutation():
     assert bh.check_plan(plain) == [], "无 plan 的旧网表应返回空表"
 
 
+# ---------------------------------------------------------------- 负向：重算与交叉核对
+def test_check_plan_rejects_bad_seat_ledger():
+    """空 seeds、座数、指纹、seed_cs 任一不一致都必须红。"""
+    from Qaotu.src.tests import arch_hooks
+    bh = arch_hooks.load_build_hfss()
+    base = _exports()[200.0]
+
+    empty = copy.deepcopy(base)
+    empty["bridges"]["seeds"] = []
+    assert bh.check_plan(empty), "空 bridges.seeds 应被拒绝"
+
+    seats = copy.deepcopy(base)
+    seats["bridges"]["plan"]["seats"]["total"] += 1
+    assert any("seats.total" in e for e in bh.check_plan(seats)), \
+        "plan.seats.total 与 seeds 不符应红"
+
+    fingerprint = copy.deepcopy(base)
+    fingerprint["bridges"]["plan"]["fingerprint"] = "sha256:deadbeef"
+    assert any("fingerprint" in e for e in bh.check_plan(fingerprint)), \
+        "plan.fingerprint 与 seeds 不符应红"
+
+    seed_cs = copy.deepcopy(base)
+    seed_cs["splice"]["seed_cs"][0]["n"] += 1
+    assert any("seed_cs" in e for e in bh.check_plan(seed_cs)), \
+        "splice.seed_cs 与 bridges.seeds 不符应红"
+
+
+def test_check_plan_full_footprint_negative():
+    """y / b / c / d 任一越界都必须红；fingerprint 不变以隔离 footprint 检查。"""
+    from Qaotu.src.tests import arch_hooks
+    bh = arch_hooks.load_build_hfss()
+    base = _exports()[200.0]
+
+    def bad_y(d):
+        sd = next(s for s in d["bridges"]["seeds"]
+                  if s.get("unit") == 0 and s.get("seed"))
+        sd["seed"]["y_um"] += 5000.0
+
+    def bad_b(d):
+        d["bridges"]["sizes"]["24"]["b"] = 10.0
+
+    def bad_c(d):
+        d["bridges"]["sizes"]["24"]["c"] = 100.0
+
+    def bad_d(d):
+        d["bridges"]["sizes"]["24"]["d"] = 100.0
+
+    for name, fn in (("y 移到 5 mm 外", bad_y), ("板宽 b 过小", bad_b),
+                     ("桥墩 c 过大", bad_c), ("桥墩 d 过大", bad_d)):
+        bad = copy.deepcopy(base)
+        fn(bad)
+        errs = bh.check_plan(bad)
+        assert errs, f"{name} 应被 check_plan 拒绝"
+
+
+def test_template_plan_rejected_when_units_missing():
+    """template 只含 u0 臂桥：其余单元有运行段但 plan 无种子，必须红。"""
+    from Qaotu.src.exporters import export_ir
+    from Qaotu.src.tests import arch_hooks
+    bh = arch_hooks.load_build_hfss()
+    _CACHE.mkdir(parents=True, exist_ok=True)
+    data = export_ir.export_netlist(
+        _design_for(200.0), bridge_mode="template",
+        plan_range=(190.0, 240.0), plan_edge_um=12, plan_anchor=200.0,
+        use_cache=True, cache_dir=str(_CACHE))
+    errs = bh.check_plan(data)
+    assert any("plan 没有臂桥种子" in e for e in errs), \
+        f"template 计划缺单元应红：{errs[:4]}"
+
+
+def test_merge_plan_rejects_different_design():
+    """--plan-from 锚点与当前设计拓扑不一致必须拒绝（4 支节 → 2 支节）。"""
+    from Qaotu.src.exporters import export_ir
+    anchor = _exports()[200.0]
+    other = export_ir.export_swapped_netlist(write=False, use_cache=False)
+    try:
+        export_ir.merge_plan_bundle(copy.deepcopy(other), anchor)
+    except ValueError as exc:
+        assert "设计指纹" in str(exc), exc
+    else:
+        raise AssertionError("不同设计的 plan-from 应被拒绝")
+
+
 if __name__ == "__main__":
     run_as_script(globals())

@@ -672,6 +672,67 @@ def test_render_check_native_rejects_bad_blocks():
     assert bh._apply_native_variables(static)["native"] is False
 
 
+def test_check_native_rejects_empty_seeds_and_fingerprint():
+    """空 bridges.seeds 与 native_sweep 指纹不符都必须红（O-B2）。"""
+    netlist, _, _ = _fixture()
+    bh = load_build_hfss()
+
+    def empty_seeds(d):
+        d["bridges"]["seeds"] = []
+
+    def bad_fp(d):
+        d["native_sweep"]["fingerprint"] = "sha256:deadbeef"
+
+    for name, fn in (("空 seeds", empty_seeds), ("指纹不符", bad_fp)):
+        errs = bh.check_native(_mutate(netlist, fn))
+        assert errs, f"{name} 应被 check_native 拒绝"
+    assert any("seeds" in e for e in bh.check_native(_mutate(netlist, empty_seeds)))
+    assert any("fingerprint" in e for e in bh.check_native(_mutate(netlist, bad_fp)))
+
+
+def test_check_native_full_footprint_negative():
+    """y / b / c / d 与桥墩位置任一越界都必须红（O-B1）。"""
+    netlist, _, _ = _fixture()
+    bh = load_build_hfss()
+    key = next(str(s["size_key"]) for s in netlist["bridges"]["seeds"]
+               if s.get("unit") is not None and int(s.get("n") or 0) > 0)
+
+    def bad_y(d):
+        sd = next(s for s in d["bridges"]["seeds"]
+                  if s.get("unit") is not None and s.get("seed"))
+        sd["seed"]["y_um"] += 5000.0
+
+    def bad_b(d):
+        d["bridges"]["sizes"][key]["b"] = 10.0
+
+    def bad_c(d):
+        d["bridges"]["sizes"][key]["c"] = 100.0
+
+    def bad_d(d):
+        d["bridges"]["sizes"][key]["d"] = 100.0
+
+    def bad_post(d):
+        rec = next(r for r in d["native_sweep"]["recipes"]
+                   if r.get("frame") == "global" and r.get("duplicate"))
+        plate = rec["primitives"][0]
+        box = next(p for p in rec["primitives"] if p.get("type") == "box")
+        # 把下桥墩抬进顶板中心线，直段落 footprint。
+        box["origin"][1] = (f"({plate['origin'][1]}) + "
+                            f"{0.5 * float(plate['size'][1]):g}")
+
+    expect = {
+        "y 移到 5 mm 外": (bad_y, ("y off run centerline", "anchor y")),
+        "板宽 b 过小": (bad_b, ("plate size", "装不下")),
+        "桥墩 c 过大": (bad_c, ("post size", "装不下")),
+        "桥墩 d 过大": (bad_d, ("post size", "超过顶板")),
+        "桥墩进入走线": (bad_post, ("post outside plate", "post overlaps trace")),
+    }
+    for name, (fn, needles) in expect.items():
+        errs = bh.check_native(_mutate(netlist, fn))
+        assert errs, f"{name} 应被 check_native 拒绝"
+        assert any(any(n in e for n in needles) for e in errs), (name, errs[:4])
+
+
 # ---------------------------------------------------------------- parity
 def test_export_render_parity():
     bh = load_build_hfss()

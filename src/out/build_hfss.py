@@ -437,7 +437,7 @@ def check_netlist(data: dict) -> list[str]:
 
 
 def _current_arm_runs(netlist: dict) -> dict:
-    """当前设计各单元的运行段：(unit, run_k) -> (x_lo, x_hi)。
+    """当前设计各单元的运行段：(unit, run_k) -> (x_lo, x_hi, y_c, w, gap)。
 
     v2 从声明读 ``unit``；旧网表回退名字解析。不 import Qaotu。
     """
@@ -449,6 +449,7 @@ def _current_arm_runs(netlist: dict) -> dict:
         if unit is None:
             continue
         ox = float(inst.get("pos_x_um") or 0.0)
+        oy = float(inst.get("pos_y_um") or 0.0)
         for seg in inst.get("segments") or []:
             if not isinstance(seg, dict) or seg.get("role") != "arm":
                 continue
@@ -461,75 +462,334 @@ def _current_arm_runs(netlist: dict) -> dict:
                 continue
             a = ox + float(seg["x0_local_um"])
             b = ox + float(seg["x1_local_um"])
-            runs.setdefault(unit, {})[k] = (min(a, b), max(a, b))
+            yc = oy + float(seg.get("y_local_um") or 0.0)
+            runs.setdefault(unit, {})[k] = (
+                min(a, b), max(a, b), yc,
+                float(seg.get("width_um") or 0.0),
+                float(seg.get("gap_um") or 0.0))
     return runs
 
 
+def _current_bridge_hosts(netlist: dict) -> tuple[dict, dict]:
+    """当前总线 / 支节水平段的几何：(x_lo, x_hi, y_c, w, gap)。"""
+    insts = {str(i.get("name")): i for i in netlist.get("instances") or []
+             if isinstance(i, dict)}
+    buses, stubs = {}, {}
+    for seg in netlist.get("segments") or []:
+        if not isinstance(seg, dict):
+            continue
+        inst = insts.get(str(seg.get("instance") or "")) or {}
+        py = float(inst.get("pos_y_um") or 0.0)
+        sid = str(seg.get("id") or "")
+        if not sid:
+            continue
+        if seg.get("role") == "bus" and "x0_um" in seg and "x1_um" in seg:
+            buses[sid] = (min(float(seg["x0_um"]), float(seg["x1_um"])),
+                          max(float(seg["x0_um"]), float(seg["x1_um"])),
+                          py + float(seg.get("y_um") or 0.0),
+                          float(seg.get("width_um") or 0.0),
+                          float(seg.get("gap_um") or 0.0))
+        elif seg.get("role") == "stub":
+            try:
+                d, R = float(seg["d_um"]), float(seg["R_um"])
+                length = float(seg["length_um"])
+                xj, side = float(seg["xj_um"]), int(seg["side"])
+                sy = float(seg.get("sy") or 0.0)
+            except (KeyError, TypeError, ValueError):
+                continue
+            s_ctr = length - (d - min(R, d)) - 0.5 * math.pi * min(R, d)
+            x0 = xj + side * min(R, d)
+            x1 = xj + side * (min(R, d) + s_ctr)
+            stubs[sid] = (min(x0, x1), max(x0, x1), py + sy * d,
+                          float(seg.get("width_um") or 0.0),
+                          float(seg.get("gap_um") or 0.0))
+    return buses, stubs
+
+
+# ---------------------------------------------------------------- 桥 footprint
+#: 桥尺寸自洽 / 位置复查的浮点容差（µm）。
+BRIDGE_TOL_UM = 1e-6
+#: 种子位置经过 6 位取整；贴边座允许的几何容差。
+BRIDGE_POS_TOL_UM = 1e-3
+
+
+def _bridge_size_errors(key, size) -> list[str]:
+    """桥尺寸自洽：桥墩 d 在顶板 a 内、桥墩 s/2+c 在顶板 b 内。"""
+    try:
+        a = float(size["a"])
+        b = float(size["b"])
+        c = float(size["c"])
+        d = float(size["d"])
+        s = float(size["s"])
+    except (KeyError, TypeError, ValueError):
+        return [f"bridges.sizes 缺 {key} 的 a/b/c/d/s"]
+    errs = []
+    if min(a, b, c, d, s) <= 0:
+        errs.append(f"桥型 {key}: a/b/c/d/s 必须为正（{a:g}/{b:g}/{c:g}/{d:g}/{s:g}）")
+    if a + BRIDGE_TOL_UM < d:
+        errs.append(f"桥型 {key}: 桥墩 d={d:g} 超过顶板 a={a:g}")
+    if b + BRIDGE_TOL_UM < s + 2.0 * c:
+        errs.append(f"桥型 {key}: 顶板 b={b:g} 装不下桥墩 s={s:g}+2c={2.0 * c:g}")
+    return errs
+
+
+def _bridge_footprint(size, xc: float, yc: float):
+    """一颗桥座的顶板与两个桥墩矩形 (x0, y0, x1, y1)。"""
+    a = float(size["a"])
+    b = float(size["b"])
+    c = float(size["c"])
+    d = float(size["d"])
+    s = float(size["s"])
+    plate = (xc - 0.5 * a, yc - 0.5 * b, xc + 0.5 * a, yc + 0.5 * b)
+    lo = yc - 0.5 * s
+    hi = yc + 0.5 * s
+    posts = [(xc - 0.5 * d, lo - c, xc + 0.5 * d, lo),
+             (xc - 0.5 * d, hi, xc + 0.5 * d, hi + c)]
+    return plate, posts
+
+
+def _rect_clear_of(rect, keep, edge: float) -> bool:
+    """矩形与禁区保持 ``edge`` 净距（任一轴分离即可）。"""
+    tol = BRIDGE_POS_TOL_UM
+    return (rect[0] >= keep[2] + edge - tol
+            or rect[2] <= keep[0] - edge + tol
+            or rect[1] >= keep[3] + edge - tol
+            or rect[3] <= keep[1] - edge + tol)
+
+
+def _plan_fingerprint(seeds, axes, edge_um) -> str:
+    """与 ``bridge_plan.fingerprint`` 相同的规范 sha256（含 ``sha256:``）。"""
+    def canon(obj):
+        if isinstance(obj, dict):
+            return {k: canon(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [canon(v) for v in obj]
+        if isinstance(obj, float):
+            return round(obj, 6)
+        return obj
+
+    payload = {"seeds": canon(seeds), "axes": canon(axes),
+               "edge_um": round(float(edge_um), 6)}
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False)
+    return "sha256:" + hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _seed_cs_errors(netlist: dict) -> list[str]:
+    """``bridges.seeds`` 与 ``splice.seed_cs`` 必须指向同一批种子。"""
+    br = netlist.get("bridges") or {}
+    seeds = br.get("seeds") or []
+    splice = netlist.get("splice") or {}
+    if "seed_cs" not in splice:
+        return ["splice.seed_cs 缺失，无法与 bridges.seeds 交叉核对"]
+    sc = splice.get("seed_cs")
+    if not isinstance(sc, list):
+        return ["splice.seed_cs 必须是数组"]
+    errs = []
+    if len(sc) != len(seeds):
+        errs.append(f"splice.seed_cs 有 {len(sc)} 条，bridges.seeds 有 {len(seeds)} 条")
+    for i, (sd, cs) in enumerate(zip(seeds, sc)):
+        if not isinstance(sd, dict) or not isinstance(cs, dict):
+            errs.append(f"seed[{i}] 或 seed_cs[{i}] 不是对象")
+            continue
+        seg = sd.get("segment") or sd.get("group")
+        if str(cs.get("segment")) != str(seg):
+            errs.append(f"seed_cs[{i}] segment={cs.get('segment')!r} != {seg!r}")
+            continue
+        for key, want in (("n", int(sd.get("n") or 0)),
+                          ("pitch", sd.get("pitch"))):
+            got = cs.get(key)
+            if key == "pitch":
+                if abs(float(got or 0.0) - float(want or 0.0)) > BRIDGE_TOL_UM:
+                    errs.append(f"seed_cs[{i}] pitch={got} != {want}")
+            elif int(got if got is not None else -1) != want:
+                errs.append(f"seed_cs[{i}] n={got} != {want}")
+        a = sd.get("seed") or {}
+        b = cs.get("seed") or {}
+        for key in ("s0_um", "y_um"):
+            av, bv = a.get(key), b.get(key)
+            if av is None and bv is None:
+                continue
+            if av is None or bv is None or abs(float(av) - float(bv)) > BRIDGE_TOL_UM:
+                errs.append(f"seed_cs[{i}] {key}={bv} != {av}")
+    return errs
+
+
 def check_plan(netlist: dict) -> list[str]:
-    """按当前值复查区间桥计划。没有 ``bridges.plan`` 的旧网表返回空表。"""
+    """按当前值复查区间桥计划。没有 ``bridges.plan`` 的旧网表返回空表。
+
+    覆盖：区间包络、``seeds`` 重算的座数与指纹、``splice.seed_cs`` 交叉核对、
+    当前设计单元覆盖，以及每座桥的完整 footprint（x/y、板宽 ``b``、桥墩
+    ``c/d``）是否仍在当前窗口/运行段外。
+    """
     br = netlist.get("bridges") or {}
     plan = br.get("plan")
     if not plan:
         return []
     errs = []
-    axis = next((a for a in plan.get("axes") or []
+    seeds = br.get("seeds") or []
+    if not seeds:
+        errs.append("bridges.seeds 为空，无法证明桥座覆盖")
+    errs.extend(_seed_cs_errors(netlist))
+
+    axes = plan.get("axes") or []
+    axis = next((a for a in axes
                  if isinstance(a, dict) and a.get("param") == "L_c"), None)
     if axis is None:
-        return ["plan 缺 L_c 轴"]
-    lo, hi = float(axis["lo_um"]), float(axis["hi_um"])
+        return errs + ["plan 缺 L_c 轴"]
+    try:
+        lo, hi = float(axis["lo_um"]), float(axis["hi_um"])
+    except (KeyError, TypeError, ValueError):
+        return errs + ["plan 的 L_c 轴缺 lo_um/hi_um"]
+
+    edge = float(plan.get("edge_um") or 0.0)
+
+    # 指纹：从 seeds + axes + edge 重算，不信任 plan 里的值。
+    fp = plan.get("fingerprint")
+    if not fp:
+        errs.append("plan 缺 fingerprint，无法核对种子集")
+    else:
+        got_fp = _plan_fingerprint(seeds, axes, edge)
+        if got_fp != fp:
+            errs.append(f"plan.fingerprint={fp} 与 seeds 重算 {got_fp} 不一致")
+
+    # 座数：从 seeds 重算 bus/stub/arm/total。
+    bus_seeds = [s for s in seeds if s.get("grid") == "segment_fixed_pitch"]
+    arm_seeds = [s for s in seeds if s.get("unit") is not None]
+    stub_seeds = [s for s in seeds
+                  if s.get("unit") is None
+                  and s.get("grid") != "segment_fixed_pitch"]
+    counts = {
+        "bus": sum(int(s.get("n") or 0) for s in bus_seeds),
+        "stub": sum(int(s.get("n") or 0) for s in stub_seeds),
+        "arm": sum(int(s.get("n") or 0) for s in arm_seeds),
+    }
+    total = counts["bus"] + counts["stub"] + counts["arm"]
+    seats = plan.get("seats") or {}
+    for key in ("bus", "stub", "arm"):
+        if int(seats.get(key, -1)) != counts[key]:
+            errs.append(
+                f"plan.seats.{key}={seats.get(key)} != seeds 重算 {counts[key]}")
+    if int(seats.get("total", -1)) != total:
+        errs.append(f"plan.seats.total={seats.get('total')} != seeds 重算 {total}")
+    if seats.get("dropped") is None or int(seats["dropped"]) < 0:
+        errs.append("plan.seats.dropped 缺失或为负")
+
+    runs = _current_arm_runs(netlist)
+    plan_units = {int(s["unit"]) for s in arm_seeds
+                  if s.get("unit") is not None and int(s.get("n") or 0) > 0}
+    for u in sorted(runs):
+        if u not in plan_units:
+            errs.append(f"单元 u{u} 有运行段但 plan 没有臂桥种子"
+                        "（template/plan-from 设计不一致）")
 
     cur_vals = [float(inst["coupling_length_um"])
                 for inst in netlist.get("instances") or []
                 if isinstance(inst, dict)
                 and inst.get("coupling_length_um") is not None]
     if not cur_vals:
-        return ["网表实例缺 coupling_length_um，无法核对 L_c"]
+        errs.append("网表实例缺 coupling_length_um，无法核对 L_c")
     tol = 1e-3                       # µm；桥座本来就贴边界，容纳浮点与 6 位取整
     for cur in cur_vals:
         if not (lo - tol <= cur <= hi + tol):
             errs.append(f"当前 L_c={cur:g} 不在区间 [{lo:g},{hi:g}]，需重导")
 
-    edge = float(plan.get("edge_um") or 0.0)
     sizes = br.get("sizes") or {}
-    seeds = br.get("seeds") or []
-    bus_seeds = [s for s in seeds if s.get("grid") == "segment_fixed_pitch"]
-    arm_seeds = [s for s in seeds if s.get("unit") is not None]
-    bus_key = bus_seeds[0]["size_key"] if bus_seeds else None
-    a_bus = (0.5 * float(sizes[bus_key]["a"])
-             if bus_key in sizes else None)
+    buses, stubs = _current_bridge_hosts(netlist)
 
-    keep = []
-    if a_bus is not None:
-        for ko in br.get("keepouts") or []:
-            if ko.get("kind") != "coupling":
-                continue
-            x0, x1 = sorted((float(ko["x0_um"]), float(ko["x1_um"])))
-            keep.append((x0 - a_bus - edge, x1 + a_bus + edge))
-        for seg in netlist.get("segments") or []:
-            if seg.get("role") != "stub":
-                continue
-            xj, r = float(seg["xj_um"]), float(seg["R_um"])
-            half = r + a_bus + edge
-            keep.append((xj - half, xj + half))
-
-    for sd in bus_seeds:
-        key = str(sd["size_key"])
-        if key not in sizes:
-            errs.append(f"bridges.sizes 缺 {key}")
+    keep_rects = []
+    for ko in br.get("keepouts") or []:
+        if ko.get("kind") != "coupling":
             continue
-        s0 = float(sd["seed"]["s0_um"])
-        p = float(sd.get("pitch") or 0.0)
-        n = int(sd.get("n") or 0)
+        x0, x1 = sorted((float(ko["x0_um"]), float(ko["x1_um"])))
+        if "y0_um" in ko and "y1_um" in ko:
+            y0, y1 = sorted((float(ko["y0_um"]), float(ko["y1_um"])))
+        else:
+            y0, y1 = -math.inf, math.inf
+        keep_rects.append((x0, y0, x1, y1))
+    nodes = [(float(seg["xj_um"]), float(seg["R_um"]))
+             for seg in netlist.get("segments") or []
+             if isinstance(seg, dict) and seg.get("role") == "stub"
+             and "xj_um" in seg and "R_um" in seg]
+
+    size_seen: set = set()
+
+    def _check_seed(sd, run, tag):
+        key = str(sd.get("size_key") or "")
+        z = sizes.get(key)
+        if z is None:
+            errs.append(f"bridges.sizes 缺 {key}（{sd.get('segment')}）")
+            return
+        if key not in size_seen:
+            size_seen.add(key)
+            errs.extend(_bridge_size_errors(key, z))
+        seed = sd.get("seed") or {}
+        try:
+            n = int(sd.get("n") or 0)
+            s0 = float(seed["s0_um"])
+            y = float(seed["y_um"])
+            p = float(sd.get("pitch") or 0.0)
+        except (KeyError, TypeError, ValueError):
+            if int(sd.get("n") or 0) > 0:
+                errs.append(f"{tag}种子 {sd.get('segment')} 缺 s0_um/y_um")
+            return
+        if n <= 0:
+            return
+        if run is not None:
+            xlo, xhi, yc, w, g = run
+            if abs(y - yc) > BRIDGE_POS_TOL_UM:
+                errs.append(f"{tag}桥座 y={y:.3f} 不在宿主中心线 {yc:.3f}")
+            slot = w + 2.0 * g
+            if float(z["b"]) + BRIDGE_TOL_UM < slot:
+                errs.append(f"{tag}桥型 {key} 板宽 b={float(z['b']):g} "
+                            f"盖不住宿主槽宽 {slot:g}")
+            s2 = 0.5 * float(z["s"])
+            if y - s2 > yc - 0.5 * w + BRIDGE_POS_TOL_UM:
+                errs.append(f"{tag}桥墩内沿 y={y - s2:.3f} 落进走线")
+            if y + s2 < yc + 0.5 * w - BRIDGE_POS_TOL_UM:
+                errs.append(f"{tag}桥墩内沿 y={y + s2:.3f} 落进走线")
         for k in range(n):
             x = s0 + k * p
-            for a, b in keep:
-                if a + tol < x < b - tol:
+            plate, posts = _bridge_footprint(z, x, y)
+            if run is not None:
+                xlo, xhi = run[0], run[1]
+                if plate[0] < xlo + edge - BRIDGE_POS_TOL_UM:
+                    errs.append(f"{tag}桥座 {x:.2f} 左端净距 < {edge:g}"
+                                f"（{sd.get('segment')}）")
+                if plate[2] > xhi - edge + BRIDGE_POS_TOL_UM:
+                    errs.append(f"{tag}桥座 {x:.2f} 右端净距 < {edge:g}"
+                                f"（{sd.get('segment')}）")
+                for pr in posts:
+                    if pr[0] < xlo + edge - BRIDGE_POS_TOL_UM:
+                        errs.append(f"{tag}桥墩 {x:.2f} 左端净距 < {edge:g}")
+                    if pr[2] > xhi - edge + BRIDGE_POS_TOL_UM:
+                        errs.append(f"{tag}桥墩 {x:.2f} 右端净距 < {edge:g}")
+            for keep in keep_rects:
+                if any(not _rect_clear_of(r, keep, edge) for r in (plate, *posts)):
                     errs.append(
-                        f"总线桥座 {x:.2f} 落在禁区 [{a:.2f},{b:.2f}]"
+                        f"{tag}桥座 {x:.2f} footprint 进入禁区 "
+                        f"[{keep[0]:.2f},{keep[2]:.2f}]"
                         f"（{sd.get('segment')}）")
-                    break
+            if tag == "总线":
+                for xj, r in nodes:
+                    node = (xj - r, -math.inf, xj + r, math.inf)
+                    if any(not _rect_clear_of(r0, node, edge)
+                           for r0 in (plate, *posts)):
+                        errs.append(f"{tag}桥座 {x:.2f} footprint 落在 T 结禁区"
+                                    f"（{sd.get('segment')}）")
 
-    runs = _current_arm_runs(netlist)
+    for sd in bus_seeds:
+        run = buses.get(str(sd.get("segment")))
+        if run is None:
+            errs.append(f"总线种子 {sd.get('segment')} 找不到当前总线段")
+            continue
+        _check_seed(sd, run, "总线")
+    for sd in stub_seeds:
+        run = stubs.get(str(sd.get("segment")))
+        if run is None:
+            errs.append(f"支节种子 {sd.get('segment')} 找不到当前支节水平段")
+            continue
+        _check_seed(sd, run, "支节")
     for sd in arm_seeds:
         seg = str(sd.get("segment") or "")
         if "_run" not in seg:
@@ -542,22 +802,7 @@ def check_plan(netlist: dict) -> list[str]:
         if iv is None:
             errs.append(f"臂桥种子 {seg} 找不到当前运行段")
             continue
-        key = str(sd["size_key"])
-        if key not in sizes:
-            errs.append(f"bridges.sizes 缺 {key}")
-            continue
-        a = 0.5 * float(sizes[key]["a"])
-        s0 = float(sd["seed"]["s0_um"])
-        p = float(sd.get("pitch") or 0.0)
-        n = int(sd.get("n") or 0)
-        for kk in range(n):
-            x = s0 + kk * p
-            left = (x - a) - iv[0]
-            right = iv[1] - (x + a)
-            if left < edge - tol:
-                errs.append(f"臂桥座 {x:.2f} 左端净距 {left:.2f} < {edge:g}（{seg}）")
-            if right < edge - tol:
-                errs.append(f"臂桥座 {x:.2f} 右端净距 {right:.2f} < {edge:g}（{seg}）")
+        _check_seed(sd, iv, "臂桥")
     return errs
 
 
@@ -976,6 +1221,7 @@ def _native_find_metal_rect(recipes, owner, run_edge):
 
 def _native_check_bridge_footprint(rec, values, netlist, recipes,
                                    axis_ranges, edge, errors):
+    """包络两端复查整座桥的 footprint：x/y、板宽 b、桥墩 c/d。"""
     dup = rec.get("duplicate") or {}
     n = int(dup.get("count") or 0)
     vec = dup.get("vector") or []
@@ -986,13 +1232,16 @@ def _native_check_bridge_footprint(rec, values, netlist, recipes,
     if rect is None:
         errors.append(f"bridge {rec.get('name')}: host straight rectangle not found")
         return
-    sizes = ((netlist.get("bridges") or {}).get("sizes") or {}).get(
-        str(rec.get("size_key")))
+    size_key = str(rec.get("size_key"))
+    sizes = ((netlist.get("bridges") or {}).get("sizes") or {}).get(size_key)
     if sizes is None:
-        errors.append(f"bridge {rec.get('name')}: bridges.sizes missing {rec.get('size_key')}")
+        errors.append(f"bridge {rec.get('name')}: bridges.sizes missing {size_key}")
         return
+    errors.extend(_bridge_size_errors(size_key, sizes))
     a = float(sizes.get("a") or 0.0)
     b = float(sizes.get("b") or 0.0)
+    c = float(sizes.get("c") or 0.0)
+    d = float(sizes.get("d") or 0.0)
     owner = rec.get("owner") or ""
     inst = next((i for i in netlist.get("instances") or []
                  if isinstance(i, dict) and i.get("name") == owner), None)
@@ -1005,6 +1254,12 @@ def _native_check_bridge_footprint(rec, values, netlist, recipes,
     ox0 = float(inst.get("pos_x_um") or 0.0)
     oy0 = float(inst.get("pos_y_um") or 0.0)
     plate = rec["primitives"][0]
+    boxes = [p for p in (rec.get("primitives") or [])
+             if isinstance(p, dict) and p.get("type") == "box"]
+    if len(boxes) != 2:
+        errors.append(f"bridge {rec.get('name')}: footprint needs 2 post boxes, "
+                      f"got {len(boxes)}")
+        return
     for param, rng in axis_ranges.items():
         for value in (rng["lo_um"], rng["hi_um"]):
             vals = dict(values)
@@ -1016,26 +1271,65 @@ def _native_check_bridge_footprint(rec, values, netlist, recipes,
                 oh = native_eval(rect["size"][1], vals)
                 px = native_eval(plate["origin"][0], vals)
                 py = native_eval(plate["origin"][1], vals)
+                pw = native_eval(plate["size"][0], vals)
+                ph = native_eval(plate["size"][1], vals)
                 pitch = (native_eval(vec[0], vals)
                          if isinstance(vec[0], str) else float(vec[0]))
+                post = []
+                for box in boxes:
+                    post.append((native_eval(box["origin"][0], vals),
+                                 native_eval(box["origin"][1], vals),
+                                 native_eval(box["size"][0], vals),
+                                 native_eval(box["size"][1], vals)))
             except NativeError as exc:
                 errors.append(f"bridge {rec.get('name')} @{value}: {exc}")
                 continue
+            # 配方的板/墩尺寸必须与 bridges.sizes 一致；否则 footprint 检查在骗自己。
+            if abs(pw - a) > 1e-6 or abs(ph - b) > 1e-6:
+                errors.append(f"bridge {rec.get('name')} @{value}: plate size "
+                              f"{pw:g}x{ph:g} != sizes a/b {a:g}x{b:g}")
+            for bx, by, bw, bh in post:
+                if abs(bw - d) > 1e-6 or abs(bh - c) > 1e-6:
+                    errors.append(f"bridge {rec.get('name')} @{value}: post size "
+                                  f"{bw:g}x{bh:g} != sizes d/c {d:g}x{c:g}")
             left, right = ox, ox + ow
             run_y = oy + 0.5 * oh
-            for k in range(n):
-                x = px + 0.5 * a + k * pitch
-                if x - 0.5 * a < left + edge - 1e-3:
-                    errors.append(
-                        f"bridge {rec.get('name')} @{value}: seat {x:.2f} left < {edge:g}")
-                    break
-                if x + 0.5 * a > right - edge + 1e-3:
-                    errors.append(
-                        f"bridge {rec.get('name')} @{value}: seat {x:.2f} right < {edge:g}")
-                    break
-            if abs(py + 0.5 * b - run_y) > 1e-6:
+            plate_y0, plate_y1 = py, py + ph
+            yc = py + 0.5 * ph
+            if abs(yc - run_y) > 1e-6:
                 errors.append(
                     f"bridge {rec.get('name')} @{value}: y off run centerline {run_y:.3f}")
+            for bx, by, bw, bh in post:
+                if by < plate_y0 - 1e-6 or by + bh > plate_y1 + 1e-6:
+                    errors.append(
+                        f"bridge {rec.get('name')} @{value}: post outside plate b")
+                    break
+            lower = min(post, key=lambda q: q[1])
+            upper = max(post, key=lambda q: q[1])
+            if lower[1] + lower[3] > run_y - 0.5 * oh + 1e-6:
+                errors.append(
+                    f"bridge {rec.get('name')} @{value}: lower post overlaps trace")
+            if upper[1] < run_y + 0.5 * oh - 1e-6:
+                errors.append(
+                    f"bridge {rec.get('name')} @{value}: upper post overlaps trace")
+            for k in range(n):
+                x0 = px + k * pitch
+                x1 = x0 + pw
+                if x0 < left + edge - 1e-3:
+                    errors.append(
+                        f"bridge {rec.get('name')} @{value}: seat {x0:.2f} left < {edge:g}")
+                    break
+                if x1 > right - edge + 1e-3:
+                    errors.append(
+                        f"bridge {rec.get('name')} @{value}: seat {x1:.2f} right < {edge:g}")
+                    break
+                for bx, _by, bw, _bh in post:
+                    bx0 = bx + k * pitch
+                    if bx0 < left + edge - 1e-3 or bx0 + bw > right - edge + 1e-3:
+                        errors.append(
+                            f"bridge {rec.get('name')} @{value}: post {bx0:.2f} "
+                            f"outside run")
+                        break
 
 
 def check_native(netlist: dict) -> list:
@@ -1067,6 +1361,12 @@ def check_native(netlist: dict) -> list:
     declared = set(values)
     if block.get("variables_digest") != _native_digest(netlist.get("variables") or {}):
         errs.append("variables_digest mismatch")
+    want_fp = block.get("fingerprint")
+    if want_fp is not None:
+        got_fp = _native_digest({k: v for k, v in block.items()
+                                 if k != "fingerprint"})
+        if got_fp != want_fp:
+            errs.append(f"native_sweep.fingerprint mismatch: {want_fp} != {got_fp}")
 
     axis_params = set()
     axis_ranges = {}
@@ -1180,6 +1480,8 @@ def check_native(netlist: dict) -> list:
     seeds = (netlist.get("bridges") or {}).get("seeds") or []
     seats = 0
     bridge_recipes = [r for r in recipes if r.get("frame") == "global"]
+    if bridge_recipes and not seeds:
+        errs.append("bridges.seeds 为空，无法证明臂桥座覆盖")
     for rec in bridge_recipes:
         dup = rec.get("duplicate") or {}
         n = int(dup.get("count") or 0)

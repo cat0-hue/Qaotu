@@ -128,11 +128,23 @@
   覆盖的 trace/cut sheets 与 40 颗臂桥种子；失败即停。
 - `L_c` 轴仍拒绝；G3 未开放。
 
+## 3.2 桥离线检查（区间 / 原生）
+
+- `build_hfss.py --check-plan` 从 `bridges.seeds` 重算 bus/stub/arm/total
+  座数与 `plan.fingerprint`，空 seeds 拒绝；`bridges.seeds` 与
+  `splice.seed_cs` 必须逐条一致。
+- `--check-native` 重算 `native_sweep.fingerprint`，空 `bridges.seeds`
+  拒绝；桥配方必须有 2 个桥墩 box。
+- 两条检查都按整座桥 footprint 复查窗口/运行段：x/y、板宽 `b`、桥墩
+  `c/d`；`b` 覆盖宿主槽宽、桥墩内沿不进入走线。
+- 默认导出不变：`version: 1`、`variables: {}`、57 颗种子 / 571 座、
+  三份交付网表 sha256 与上表一致。
+
 ## 4. 建模脚本
 
 | 文件 | 大小 (B) | SHA256 |
 |:--|--:|:--|
-| `build_hfss.py` | 249,499 | `d2b0f372d10159c0bd90a87656b6d99f5fa6703de5e914400e18ed1bb23d5126` |
+| `build_hfss.py` | 263,906 | `b2fe4a5a435528806da48799aceb435c2914f4a5dc5e318fd597141d6073a4fe` |
 | `check_model.py` | 8,427 | `C296319E32A95C24A691F7ACA8578FD3F3B6F017B63A4B6BEEECBD571449C3B9` |
 
 正式建模参数：

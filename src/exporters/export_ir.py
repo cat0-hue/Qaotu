@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -114,19 +115,64 @@ def load_plan_netlist(path) -> dict:
     return data
 
 
+def design_fingerprint(data: dict) -> str:
+    """设计拓扑指纹：只含实例/段/支节/芯片与单元数，不含长度或位置。
+
+    用于 ``--plan-from``：同一设计的不同 ``L_c`` 取值指纹相同；4 支节与
+    2 支节、10 单元与单腔等拓扑不同的网表指纹不同。
+    """
+    insts = sorted(
+        (str(i.get("name")), str(i.get("kind") or i.get("label") or ""))
+        for i in data.get("instances") or [] if isinstance(i, dict))
+    segs = sorted(
+        (str(s.get("id") or ""), str(s.get("role") or ""))
+        for s in data.get("segments") or [] if isinstance(s, dict))
+    stubs = sorted(str(s.get("id")) for s in data.get("segments") or []
+                   if isinstance(s, dict) and s.get("role") == "stub")
+    payload = {
+        "n_units": (data.get("meta") or {}).get("n_units"),
+        "instances": insts,
+        "segments": segs,
+        "stubs": stubs,
+        "chips": sorted(str(k) for k in (data.get("chips") or {})),
+    }
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False)
+    return "sha256:" + hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
 def merge_plan_bundle(data: dict, anchor: dict) -> dict:
     """plan bundle v2：把锚点的 ``seeds`` / ``sizes`` / ``plan`` 复用到当前网表。
 
     固定腔长 sweep 改 ``L_c`` 会同时改臂长，按当前几何重排臂座会得到不同
     指纹。这里只换桥座本身；``bridges.keepouts`` 与 ``splice.keepouts``
     保留当前取值，构建端仍按当前几何复查禁区。
+
+    锚点与当前设计必须拓扑一致（``design_fingerprint``）；4 支节锚点套到
+    2 支节设计、template 只含 u0 的锚点套到 10 单元设计都会被拒绝。
+    ``splice.seed_cs`` 随新 seeds 一起重写，避免同一网表里两套种子视图。
     """
     ab = anchor.get("bridges") or {}
     if not ab.get("plan"):
         raise ValueError("--plan-from 锚点网表没有 bridges.plan")
+    afp = design_fingerprint(anchor)
+    dfp = design_fingerprint(data)
+    if afp != dfp:
+        raise ValueError(
+            f"--plan-from 锚点设计指纹 {afp[:19]} 与当前设计 {dfp[:19]} 不一致")
     bb = data.setdefault("bridges", {})
     for key in ("seeds", "sizes", "plan"):
         bb[key] = copy.deepcopy(ab.get(key))
+    splice = data.setdefault("splice", {})
+    splice["seed_cs"] = [
+        {
+            "segment": s.get("segment") or s.get("group"),
+            "seed": copy.deepcopy(s.get("seed")),
+            "n": s.get("n"),
+            "pitch": s.get("pitch"),
+        }
+        for s in bb.get("seeds") or []
+    ]
     return data
 
 
@@ -510,7 +556,11 @@ def main(argv=None) -> int:
                 print(f"[native]   {ax['param']} "
                       f"[{ax['lo_um']:g},{ax['hi_um']:g}] 锚 {ax['anchor_um']:g} µm")
     if plan_from is not None:
-        merge_plan_bundle(data, plan_from)
+        try:
+            merge_plan_bundle(data, plan_from)
+        except ValueError as exc:
+            print(f"[参数] {exc}")
+            return 2
         fp = (data["bridges"].get("plan") or {}).get("fingerprint", "")
         print(f"[plan] 复用锚点 {args.plan_from} 指纹 {fp}")
     out = Path(args.out) if args.out else OUT / f"u{args.units}_netlist.json"
