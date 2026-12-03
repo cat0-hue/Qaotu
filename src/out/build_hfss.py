@@ -4466,6 +4466,10 @@ CBIT_RECIPE_MAX_DEVIATION_UM = 0.05
 #: 不用 raw CreateCircle：真圆与 bar 直边的交点离 AEDT 圆弧采样点太近，
 #: unite 后一侧 bar/圆凹角会并成 180° 相切，post-unite fillet 选不到角。
 CBIT_ETCH_CIRCLE_QUAD_SEGS = 32
+#: 在每个 bar/圆交点两侧各留 2.2° 的弦，交点落在弦中段（不落在折线顶点上）。
+#: 弦高 r(1-cos 2.2°)≈0.044 µm < 0.05；交点邻边 r·sin 2.2°≈2.30 µm >
+#: 1.5/tan(99.8/2)=1.26 µm。顶点不压在 bar 直边上，unite 不会因 T 接失败。
+CBIT_ETCH_CHORD_GAP_DEG = 2.2
 CBIT_RECIPE_MAX_FEATURE_DELTA_UM = 0.01
 
 #: 与 qlibrary/cbit.py 的默认几何一致（单位 µm）。网表只带 r_pad/gap/
@@ -5037,28 +5041,34 @@ def _cbit_delete_created(modeler, names) -> None:
 
 
 def _cbit_polyline_circle(center, radius, quad_segs: int = CBIT_ETCH_CIRCLE_QUAD_SEGS,
-                          snap_points=None):
-    """与 ``Point.buffer(resolution=quad_segs)`` 同起点的闭合折线圆。
+                          avoid_points=None,
+                          gap_deg: float = CBIT_ETCH_CHORD_GAP_DEG):
+    """闭合折线圆；在每个 ``avoid_points`` 方向两侧各留 ±gap_deg 的弦。
 
-    ``snap_points``：把离每个点最近的折线顶点替换成该点（不增点）。用于把
-    bar/圆交点钉成折线顶点：若交点落在两个折线顶点之间，靠近交点的短弦
-    (≈0.7 µm) 会让 1.5 µm fillet 的切点长度 1.26 µm 超出邻边，HFSS 报
-    ``cant_blend_vertex``。钉成顶点后，邻边是整段 ~2.9 µm 的弦。
+    交点是 bar 直边与圆的交点。若把交点直接做成折线顶点（压在 bar 边上），
+    AEDT unite 会因 T 接失败；若交点在两个相邻折线顶点之间且离某个顶点太近，
+    邻弦只有约 0.7 µm，1.5 µm fillet 的切点长度 1.26 µm 超出邻边。这里把
+    ``avoid_points`` 方向 ±gap_deg 内的顶点删掉并补两侧端点，让交点落在
+    弦中段：邻弦 ≈2.30 µm，弦高 ≈0.044 µm。
     """
     n = 4 * int(quad_segs)
     cx, cy = float(center[0]), float(center[1])
     r = float(radius)
-    pts = [[cx + r * math.cos(2.0 * math.pi * k / n),
-            cy + r * math.sin(2.0 * math.pi * k / n)] for k in range(n)]
-    for sx, sy in snap_points or ():
-        px, py = float(sx) + cx, float(sy) + cy
-        idx = min(range(n), key=lambda k: math.hypot(pts[k][0] - px,
-                                                     pts[k][1] - py))
-        pts[idx] = [px, py]
-    return [(float(x), float(y)) for x, y in pts]
+    step = 360.0 / n
+    angles = [k * step for k in range(n)]
+    for px, py in avoid_points or ():
+        th = math.degrees(math.atan2(float(py) - cy, float(px) - cx)) % 360.0
+        def _dist(a):
+            d = abs(a - th) % 360.0
+            return min(d, 360.0 - d)
+        angles = [a for a in angles if _dist(a) > gap_deg]
+        angles += [(th - gap_deg) % 360.0, (th + gap_deg) % 360.0]
+    angles = sorted({round(a, 12) for a in angles})
+    return [(cx + r * math.cos(math.radians(a)),
+             cy + r * math.sin(math.radians(a))) for a in angles]
 
 
-def _cbit_bar_circle_snaps(disk: dict, bar: dict, outer_r: float):
+def _cbit_bar_circle_intersections(disk: dict, bar: dict, outer_r: float):
     """bar 边与蚀刻圆的 4 个交点（实例局部坐标）。"""
     edge = 0.5 * float(bar["size"][1])
     if edge >= outer_r:
@@ -5079,9 +5089,9 @@ def _build_cbit_etch_recipe(hfss, inst: dict, prims: list[dict]) -> str:
     created: list[str] = []
     try:
         disk = prims[0]
-        snaps = _cbit_bar_circle_snaps(disk, prims[1], float(disk["r"]))
+        avoid = _cbit_bar_circle_intersections(disk, prims[1], float(disk["r"]))
         pts = _cbit_polyline_circle(disk["center"], disk["r"],
-                                    snap_points=snaps)
+                                    avoid_points=avoid)
         ring = [_cbit_line(pts[k], pts[(k + 1) % len(pts)])
                 for k in range(len(pts))]
         made = _create_arc_ring(modeler, base, ring, 0.0)

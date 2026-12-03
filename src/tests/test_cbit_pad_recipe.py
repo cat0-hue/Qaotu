@@ -452,32 +452,38 @@ def test_bar_circle_features_are_exported():
     assert len(nl["features"]) == 122, len(nl["features"])
 
 
-def test_etch_polyline_circle_snaps_bar_corners():
-    """蚀刻图元的折线圆把 bar/圆交点钉成顶点，邻边足够 1.5 µm fillet 的切点。
+def test_etch_polyline_circle_keeps_bar_corners_blendable():
+    """蚀刻图元的折线圆在 bar/圆交点两侧留 2.2° 弦，邻边够 1.5 µm fillet。
 
-    raw CreateCircle 交点在 (58.983, ±11)，离 AEDT 弧采样点太近；直接用 32 段
-    折线又会让交点落在两顶点之间，邻弦仅 ≈0.72 µm < t=1.26 µm，HFSS 报
-    cant_blend_vertex。钉成顶点后邻边是整段 ≈2.9 µm。
+    - 交点落在折线顶点上（压在 bar 直边上）会让 AEDT unite 的 T 接失败；
+    - 交点离某顶点太近（r2 的 0.7 µm 邻弦）会让 fillet 报
+      cant_blend_vertex（1.5/tan(99.8/2)=1.26 µm）。
+    这里交点落在弦中段：邻边 ≈2.3 µm，弦高 ≈0.044 µm。
     """
     bh = load_build_hfss()
     prims = CR.etch_primitives()
     disk, bar = prims[0], prims[1]
-    snaps = bh._cbit_bar_circle_snaps(disk, bar, float(disk["r"]))
-    pts = bh._cbit_polyline_circle((0.0, 0.0), 60.0, snap_points=snaps)
-    assert len(pts) == 128 and pts[0] == (60.0, 0.0)
-    for sx, sy in snaps:
-        idx = min(range(len(pts)),
-                  key=lambda k: math.dist(pts[k], (sx, sy)))
-        assert math.dist(pts[idx], (sx, sy)) < 1e-12, (pts[idx], (sx, sy))
-        prev_len = math.dist(pts[idx - 1], pts[idx])
-        next_len = math.dist(pts[idx], pts[(idx + 1) % len(pts)])
-        # 1.5/tan(99.8/2) ≈ 1.26 µm；两条邻边都要有余量。
-        assert prev_len > 2.0 and next_len > 2.0, (sx, sy, prev_len, next_len)
-    # 与默认 180 点合并轮廓的角点同源（差一个圆周弦高，≤0.05 µm）。
-    inst = _cbit_instances(_netlist())[0]
-    etch = _raw_etch_local(inst)
-    corner = min(etch.exterior.coords, key=lambda p: math.dist(p, (snaps[0][0], 11.0)))
-    assert math.dist(corner, (snaps[0][0], 11.0)) <= CR.MAX_DEVIATION_UM, corner
+    cross_pts = bh._cbit_bar_circle_intersections(disk, bar, float(disk["r"]))
+    pts = bh._cbit_polyline_circle((0.0, 0.0), 60.0, avoid_points=cross_pts)
+    assert len(pts) > 120
+    # 没有顶点正好落在 bar 边 y=11 上（留出弦，避免 T 接）。
+    assert all(abs(p[1] - 11.0) > 0.5 for p in pts)
+    # 每条与 y=11 相交的弦：交点到两端都 > 1.26；交点离真圆 <0.05。
+    checked = 0
+    for k in range(len(pts)):
+        a, b = pts[k], pts[(k + 1) % len(pts)]
+        if (a[1] - 11.0) * (b[1] - 11.0) <= 0 and abs(a[1] - b[1]) > 1e-12:
+            t = (11.0 - a[1]) / (b[1] - a[1])
+            x = a[0] + (b[0] - a[0]) * t
+            crossing = (x, 11.0)
+            assert math.dist(crossing, a) > 1.26, (a, b)
+            assert math.dist(crossing, b) > 1.26, (a, b)
+            assert abs(math.hypot(*crossing) - 60.0) <= 0.05, crossing
+            checked += 1
+    assert checked == 2, checked
+    # 与组件/feature 目标 (±58.983, ±11) 差 ≤0.05。
+    assert min(math.dist(cross_pts[0], (sx * 58.98304841223451, sy * 11.0))
+               for sx in (1, -1) for sy in (1, -1)) < 1e-9
 
 
 def test_default_delivery_untouched():
