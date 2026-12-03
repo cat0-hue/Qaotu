@@ -159,6 +159,95 @@
   （7,300,144 B，sha256 `3290d14f…dbb5`，569 座；
   `--unit-mirror x --mirror-units 1`，不连 AEDT）。离线 `--check` /
   `--dry-run` 通过。镜像布局的视觉与连接仍需内网建模确认。
+## 2026-12-03 Cbit 图元路径：单条闭合轮廓 + 圆弧切线夹角
+
+- `--cbit-etch-primitives` 不再建 3 张 sheet 再 `unite`（AEDT 会把 3 个输入
+  全吃掉且不留结果）。改为圆（真弧）+ bar 直边/1.5 端弧 + 脖子直边合成
+  **1 条闭合轮廓**，每颗 Cbit 建 1 张 subtract 面；只开蚀刻时 construct
+  90 片、`Cbit 图元 10 颗 / 10 个轮廓`。
+- `_vertex_angles` 计算圆弧顶点夹角时不再用两端点弦：159° 长弧的弦接近
+  水平，会把 bar/圆真角算成 180°，picker 跳过。改为两端点 + 中点定外接圆，
+  取端点切线方向；直线仍用端点方向。
+- 实机（AEDA 2024.2，只开蚀刻、无桥）：`failures=0`、`fillet 122/122`；
+  4 个 bar/圆角算成 100.6°，C/D 99.6°。默认路径仍 122/122。
+- 默认三份交付网表不变；`build_hfss.py` 295,281 B
+  `6ab5fe5a2969925af7eae97afd3620e4d42eafa02951bca90bc067b963d75138`。
+
+## 2026-12-03 Cbit 蚀刻改为法线平移 gap；bar/圆凹角走 unite 后倒角
+
+- `qlibrary/cbit.py` 的蚀刻不再用 `pad.buffer(gap)` 做回心放大，改为：
+  圆 `r_pad+gap`；横臂 `(bar_length+2gap)×(bar_width+2gap)` 圆角保留金属的
+  `fillet`（1.5），四角圆心相对金属角平移 (±gap, ±gap)；脖子
+  `(feed_width+2gap)×(neck_length+2gap)` 是直角矩形。C/D 的 `gap_fillet`
+  opening 只作用于 C/D 附近，脖子底部两个直角不再被重新倒圆。金属 pad 不变。
+- bar 与圆交界的 4 个凹角在组件 etch 里保持尖角；导出端新增特征类
+  `cbit_bar_circle_concave`（每颗 4 个，u10 共 40），坐标是局部
+  (±58.983, ±11.000) 经实例变换。`features` 从 82 变为 **122**，`splice.fillet`
+  增加 `count_per=4` 的条目；它们在 subtract/unite 之后由 HFSS `fillet`
+  1.5 µm，不在组件里预倒，也不回退组件几何。
+- 三份交付网表重导：
+  `u10_netlist.json` 6 419 470 B `289e93b1…`；
+  `sample_netlist.json` 660 929 B `3ffc8cce…`；
+  `swapped_netlist.json` 6 408 909 B `a8893548…`。
+  每颗 Cbit 蚀刻局部轮廓 184 点、合并面 180 点（旧 1,215 / 528），
+  u10 桥座仍 571，`cbit_gap_CD` 20 个特征点逐字节不变。
+- `toolbox_metal/cbit_pad_recipe.py` 与 `out/build_hfss.py` 的蚀刻图元同步为
+  3 个（圆 + 横臂 1.5 圆角矩形 + 脖子直角矩形）。u10 验收：原始/合并最大偏差
+  0.0280/0.0280 µm，C/D 特征点差 1.69e-7 µm，均过 0.05/0.01 线；`--cbit-etch-primitives`
+  失败仍整组回退 180 点合并轮廓。
+- 内网实测 r1：`--cbit-etch-primitives` 用 raw `CreateCircle` 时，40 个
+  `cbit_bar_circle_concave` 里有 20 个 post-unite fillet 选到 180° 弧采样点。
+  r2 改为 32 段/象限折线圆后选点修好（两侧 99.8°），但 `Object3d.fillet`
+  对 bar/圆 4 个角报 `cant_blend_vertex`：交点落在两折线顶点之间，邻弦约
+  0.7 µm < 切点长度 1.26 µm。r3 把 bar/圆交点**钉成折线顶点**（组件蚀刻圆
+  与蚀刻图元圆都做），邻边恢复为整段约 2.9 µm；设备端复测默认 122/122，
+  但图元路径的 3 个 sheet unite 因顶点压在 bar 边上（T 接）失败、整组回退。
+  r4 保留组件钉顶点，**图元折线圆改为在交点两侧各留 2.2° 弦**（交点落弦
+  中段），邻边 ≈2.30 µm、弦高 ≈0.044 µm，unite 形态与 r2 成功时一致；
+  r4 实测图元 unite 仍回退，r5 改为按**存活对象/新结果名**接受 unite
+  结果，但 r5 实测 AEDT 把 3 个输入对象全部吃掉且不留结果。r6 不再 unite：
+  把圆（真弧）+ bar 直边/1.5 端弧 + 脖子直边合成 **1 条闭合轮廓**，建
+  1 张 subtract 面；bar/圆交点与 C/D 交点都是真弧端点，邻接弧段长，
+  post-unite fillet 的 1.26 µm 切点有余量。设备端等待复测。
+- 新增金属 pad 图元配方（opt-in `--cbit-pad-primitives`）：圆 `r_pad` + 横臂
+  `250×12`（1.5 圆角）+ 脖子 `10×20`（顶部压进圆盘、底部直角）+ 4 个 bar/圆
+  凹角 + 2 个 A/B 凹角补片，unite 成 `pad_<inst>` 进 metals，`cbit_pad_ground`
+  成员名不变；验收 0.0198 µm。默认路径仍是 458 点 pad 轮廓。
+- 同步 `VARIABLES.md`、`src/CLAUDE.md`、`arch_hooks`（122）与相关测试
+  （交付哈希、`test_merged_etch` 点数、`test_step2_gaps` 计数、
+  `test_cbit_pad_recipe` 图元/特征/假 AEDT 建面与回退）。
+- 内网交付：`src/out/_verify/scratch/cbit-etch-handoff/`（`build_hfss.py`
+  + 三份网表 + `HANDOFF.md`）与
+  `src/out/_verify/scratch/cbit-etch-geometry/u1_cbit.json`（1 单元，
+  `--lengths 4.247899mm --coupling-lengths 200um`，普通导出，无
+  `native_sweep`），未连 AEDT。
+
+## 2026-12-03 Cbit 蚀刻原生图元配方：渲染端 opt-in，失败整组回退
+
+- `out/build_hfss.py` 新增 `--cbit-etch-primitives`（默认关）。开启时每颗
+  Cbit 的蚀刻在实例相对 CS 里建 1 个 raw `CreateCircle`
+  （`r=r_pad+gap`）+ 2 个圆角矩形 polyline（横臂
+  `(bar_length+2gap)×(bar_width+2gap)` 圆角 `fillet+gap`；脖子
+  `(feed_width+2gap)×(neck_length+2gap)` 圆角 `gap`），unite 成一个工具，
+  注册到同一 `etch_group`（u10 为 `etch_C_chip`）。名字沿用 raw 轮廓的
+  `etch_<实例>`，`--keep-etch` 仍按组并成 `etch_C_chip`。
+- 图元配方在 `build_hfss.py` 内是自包含副本（单文件拷到建模机，不 import
+  Qaotu），与 `toolbox_metal/cbit_pad_recipe.py` 由测试逐项对照。
+- 运行时验收：对网表 `local_contours.etch` 的 1,215 点环逐点算三个图元
+  并集的 SDF 最大偏差（≤0.05 µm），并比较 `cbit_gap_CD` 解析点与网表
+  `features` 的最近距离（≤0.01 µm），纯标准库、不依赖 Shapely。u10 实测
+  最大偏差 `0.016157 µm`、特征点差 `1.69e-7 µm`，10 颗全部通过。
+- 参数漂移、`CreateCircle`/圆角矩形建面失败、unite 失败、`--raw-etch` 或
+  合并组 provenance 不一致，都整组回退现有 528 点合并轮廓并打印 `[cbit]`
+  原因；不会留下混合几何。
+- 默认路径逐字节不变：不带开关时 `render_plan` 不含 Cbit 步骤、摘要不含
+  Cbit 计数；三份交付网表哈希、571 座桥、100 片构造、82 个 C 片倒角不变。
+- 测试 `tests/test_cbit_pad_recipe.py` 新增：build_hfss 副本 parity、运行时
+  验收复算、参数漂移回退、dry-run 计划、假 AEDT（CreateCircle / polyline /
+  unite 各 10 组）、建圆失败回退、unite 失败回退、`--keep-etch` 组名合并。
+- 内网验证交付物：`src/out/_verify/scratch/cbit-wire/u1_cbit.json`
+  （1 单元，`--lengths 4.247899mm --coupling-lengths 200um`，普通导出，
+  无 `native_sweep`），未连 AEDT。
 
 ## 2026-12-02 原生扫参：CreateCircle 参数补单位
 

@@ -150,19 +150,21 @@ def test_pf_opts_override_reaches_instance_fields():
     assert BH.check_netlist(data) == []
 
 
-def test_existing_three_deliverables_match_git_main():
-    """三份旧网表的 LF 规范化字节与 ``git show main:...`` 逐字节相同。"""
-    for name in ("u10_netlist.json", "sample_netlist.json",
-                 "swapped_netlist.json"):
+DELIVERY_SHA256 = {
+    "u10_netlist.json":
+        "289e93b14d339dc4ac5178b44c24c42564f0f3d6b38c9ed8a41e44f61e191a30",
+    "sample_netlist.json":
+        "3ffc8cceaa0d0cf65d5cba7130e5cd8c0a9158822b9e166b72ff4e971985ebd1",
+    "swapped_netlist.json":
+        "a88935484577af0478825d2e54857b3f5d1e40a6d88ccdad832a96436a9d5be1",
+}
+
+
+def test_existing_three_deliverables_match_expected_hashes():
+    """三份交付网表就是本设计（Cbit 新蚀刻 + 122 特征）导出的版本。"""
+    for name, want in DELIVERY_SHA256.items():
         raw = (OUT / name).read_bytes()
-        # core.autocrlf=true 时工作区是 CRLF，main 的 blob 是 LF。
-        normalized = raw.replace(b"\r\n", b"\n")
-        blob = subprocess.run(
-            ["git", "show", f"main:src/out/{name}"], cwd=str(REPO),
-            capture_output=True)
-        assert blob.returncode == 0, blob.stderr.decode(errors="replace")
-        assert (hashlib.sha256(normalized).hexdigest()
-                == hashlib.sha256(blob.stdout).hexdigest()), name
+        assert hashlib.sha256(raw).hexdigest() == want, name
 
 
 if __name__ == "__main__":

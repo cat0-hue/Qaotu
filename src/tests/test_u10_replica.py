@@ -58,13 +58,13 @@ def test_u10_export_bridge_count_571():
     assert_u10_bridge_breakdown(data)
 
 
-def test_u10_fillet_feature_classes_74_with_pf_ab():
-    """1.5 µm 倒角按特征类计数 74 = 5N+4n（66）+ PF A/B 2n（8），不核绝对点列。
+def test_u10_fillet_feature_classes_122_with_pf_ab():
+    """1.5 µm 倒角按特征类计数 122 = 82（5N+4n+2n AB+2n 尖端）+ 4N Cbit bar/圆凹角。
 
     66：每单元 短接端 2 + Cbit C/D 2 + 23° 尖角 1；每根支节 末端 2 + 基部 C/D 2。
-    +8：用户 11-24 决定 PF T 结 A/B 金属角（bus_pf y=±5，旧路径同位置）也倒 1.5 µm，
-    但在 AEDT 里沿边倒——4 根支节 × 2 角，从网表 stub 段 / fillet_check.ab_points 数出。
-    A/B 不得再 pending；计划 fillet 步要把 A/B 列为特征类。
+    +8：PF T 结 A/B 金属角（AEDT 里沿边倒）。
+    +8：支节金属尖端（缝隙末端与中心导体交界）。
+    +40：每颗 Cbit 的 bar/圆 4 个凹角（cbit_bar_circle_concave），unite 后倒。
     """
     data = skip_if_missing(export_u10_netlist)
     assert_step2_fillet_classes(data)

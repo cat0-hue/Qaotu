@@ -94,7 +94,7 @@ def _legacy_polygon_instance(design, name: str, kind: str, already_radiused,
     if kind == "cbit":
         inst["object_name"] = name
         inst["neck_fillet_um"] = NL._opt_um(design, comp, "neck_fillet")
-        for key in ("r_pad", "feed_width", "gap"):
+        for key in ("r_pad", "feed_width", "gap", "bar_width"):
             inst[f"{key}_um"] = NL._opt_um(design, comp, key)
     return inst
 
