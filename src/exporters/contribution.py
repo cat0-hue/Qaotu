@@ -86,6 +86,7 @@ def polygon_contribution_from_decl(design, comp, name: str, decl: dict,
                                    ) -> InstanceContribution:
     """执行多边形组件的几何工作，返回贡献记录（不认 kind）。"""
     from . import netlist as nl
+    from ..toolbox_metal import frame_transform as FT
 
     ox = nl._um(design, comp.options.pos_x)
     oy = nl._um(design, comp.options.pos_y)
@@ -93,11 +94,20 @@ def polygon_contribution_from_decl(design, comp, name: str, decl: dict,
     chip = str(comp.options.chip)
     kind = str(decl.get("label") or name)
     policy = nl.fit_policy_for_decl(decl)
+    tf = FT.from_meta(decl)
+    legacy_mirror = (tf is not None and tf.representation == "keep_frame")
     parts = []
     for _, row in comp.qgeometry_table("poly").iterrows():
         is_metal = not bool(row["subtract"])
+        geom = row.geometry
+        if legacy_mirror:
+            # 旧 FlipUnit 兼容路径：先在**世界坐标**做与 mirror_component_x
+            # 完全相同的 Shapely 镜像，再走原来的世界→局部转换，保证
+            # 默认网表逐字节不变。新路径（frame）在 mirror_contribution 里
+            # 对局部环做 x -> -x。
+            geom = FT.mirror_shapely_x(geom, tf.axis_um)
         local_rings = []
-        for ringinfo in nl._rings_um(row.geometry):
+        for ringinfo in nl._rings_um(geom):
             lr = {
                 "exterior": nl._world_to_local_ring(ringinfo["exterior"], ox, oy, ang),
                 "holes": [nl._world_to_local_ring(h, ox, oy, ang)

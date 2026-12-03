@@ -86,7 +86,7 @@ qlibrary/*.py ───► designs/assemble.py        QM 装配
 | 7. 阵列间距 | 整条链 `res/cbit/unit/moat` 刚体平移 | 基准是 **Q 盘圆心** `FlipUnit.pos_x` |
 | 8. PF 定位 | PF 固定在 `x=0`，按 `L_bus` 放支节 | 默认最后一颗第一转弯到最近支节 = `PF_LAST_TURN_GAP`；可选 `PF_FIRST_UNIT` + `PF_FIRST_TURN_GAP` 换成任意一颗 |
 | 9. 整体平移 | 平移整个阵列满足第 8 条 | 基准比特的间距固定，另一端距离由几何得到 |
-| 10. 镜像/芯片尺寸 | 最后镜像 FlipUnit；`fit_chips` 按内容算芯片尺寸 | 镜像必须在所有 rebuild 之后 |
+| 10. 镜像/芯片尺寸 | 最后写镜像声明（旧 FlipUnit / opt-in 整单元）；`fit_chips` 按内容算芯片尺寸 | 镜像必须在所有 rebuild 之后；变换由导出端应用一次 |
 
 关键实现：
 
@@ -99,6 +99,11 @@ qlibrary/*.py ───► designs/assemble.py        QM 装配
 - **单比特特殊**：`n_units=1` 时耦合段中心仍对准 x=0。
 - **放不下直接报错**：耦合段超出 `±L_bus/2` 会提示增大 `L_bus` 或减小基准间距（[designs/assemble.py:387](designs/assemble.py#L387)）。
 - **芯片尺寸**：`fit_chips()` 按几何包围盒加 0.4 mm margin，最小 2 mm；Flip 层覆盖 Base + 0.15 mm（[designs/assemble.py:40](designs/assemble.py#L40)）。
+- **镜像**：装配层只写 `metadata["qaotu"]["frame"]`；导出端
+  `toolbox_metal/frame_transform.py` 对贡献应用一次 `mirror_x`（局部几何
+  `x -> -x`、帧取反、端口/特征/禁区/桥跨度/replica 帧同步）。旧
+  `mirror=True` 用 `keep_frame` 表示保持交付网表逐字节不变；
+  `unit_mirror="x"` 是 opt-in 整单元镜像，默认关闭。
 
 装配层**不负责**：JSON、倒角目标、桥、负片合并、HFSS 对象/端口。
 

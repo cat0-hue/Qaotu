@@ -1,5 +1,34 @@
 # 变更说明
 
+## 2026-12-03 装配/导出：通用实例级镜像变换（opt-in）
+
+- 新增 `src/toolbox_metal/frame_transform.py`：`mirror_x` 实例级 frame
+  transform。导出时对贡献只应用一次，局部几何做 `x -> -x`、帧
+  `orientation' = -orientation`、`pos_x' = 2*axis - pos_x`；端口公式
+  `x_end`/`orientation`、特征点、禁区、桥跨度、replica 帧同步变换。
+  原生图元按参数映射：rectangle/box 原点、arc 的 `start_deg`/`sweep_deg`、
+  polyline 点；未知 contributor、图元类型或几何字段直接报错。
+- `designs/assemble.py`：`build_array(unit_mirror="x", mirror_units=[...])`
+  把选定单元的谐振器 / Cbit / FlipUnit / Moat 作为刚体关于该单元 Q 圆心
+  竖线镜像；默认关闭（`spec.UNIT_MIRROR=None` / `MIRROR_UNITS=None`）。
+  旧 `mirror=True` 的 FlipUnit 镜像改走同一通用路径的 `keep_frame` 表示，
+  默认网表逐字节不变；`mirror="legacy"` 保留直接改 qgeometry 的兼容开关。
+  已整单元镜像的单元跳过旧镜像，避免二次镜像。
+- `exporters/netlist.py` / `exporters/contribution.py`：按声明里的
+  `frame` 在写实例前烘焙；段式 sheets 与原生配方仍由规范朝向生成，
+  水平镜像时对结果整体取镜像，避免端头构造随路径法向翻转。
+  `cli/run.py` / `export_ir.py` 增加 `--unit-mirror x` / `--mirror-units`。
+- 默认导出不变：三份交付网表 LF sha256 不变，u10 桥座 571。
+- 测试：`tests/test_frame_transform.py`（合成未来组件覆盖 polygon /
+  segments / native / port / feature / keepout / bridge span / replica，
+  两次 mirror = 原几何，未知字段报错，真实 2 单元段式 sheets 与原生图元
+  严格镜像）；`tests/test_mirror_delivery.py`（三份哈希 + 571 + 10 单元
+  u1 镜像合同）。
+- 内网交付物：`src/out/_verify/scratch/mirror-transform/u1_mirror.json`
+  （7,300,144 B，sha256 `3290d14f…dbb5`，569 座；
+  `--unit-mirror x --mirror-units 1`，不连 AEDT）。离线 `--check` /
+  `--dry-run` 通过。镜像布局的视觉与连接仍需内网建模确认。
+
 ## 2026-12-02 原生扫参：CreateCircle 参数补单位
 
 - `_raw_create_circle` 的 `XCenter/YCenter/ZCenter/Radius` 改为带 `um` 的
