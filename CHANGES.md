@@ -20,7 +20,10 @@
 - 镜像走通用 frame transform：旧 `keep_frame` 换成等价 `frame` 表示，
   `mirror_x` 对 arc 做 `start_deg -> 180-start`、`sweep_deg -> -sweep`，
   对 circle/polyline 做 `x -> -x`；不调用 `mirror_component_x`，不烘焙
-  镜像后的多边形。两次镜像回到原值。
+  镜像后的多边形。默认 `mirror=True` 时，显式整单元镜像作用在已放置的
+  单元上：它与旧 FlipUnit 镜像同轴复合，Q_pad 回到规范局部几何，而
+  谐振器/Cbit/Moat 仍整体镜像；相对默认镜像文件，Q_pad 的 arc/lead/
+  fillet 点逐项镜像。两次镜像回到原值。
 - replica：图元面在模板实例里建、倒角后由 `DuplicateAlongLine` 复制；
   10 单元顺序与 pitch 不变，成员 `metal_primitives` 逐字段一致。
 - 离线验收：图元并集 + 后倒角 vs 现有轮廓，Hausdorff ≤0.016 µm
@@ -30,10 +33,11 @@
 - 内网交付物（不连 AEDT）：
   `src/out/_verify/scratch/flip-sectors/u1_flip.json`
   （579,398 B，sha256 `2ac63d40…8437f`，默认 FlipUnit 镜像，引线朝左）；
-  `u1_flip_mirror.json`（579,383 B，sha256 `d8fa58bd…e28d`，
-  `--unit-mirror x --mirror-units 0`）。离线 `--check` / `--dry-run` 通过
-  （4 个图元面 / 7 个图元 / 24 个后倒角点）。扇形是否圆、Q pad 是否闭合、
-  后倒角是否落在正确顶点仍需内网建模确认。
+  `u1_flip_mirror.json`（579,748 B，sha256 `b6fb7e17…df9d`，
+  `--unit-mirror x --mirror-units 0`，与默认 FlipUnit 镜像复合后 Q_pad
+  规范几何、引线朝右，谐振器在 Q 圆心右侧）。离线 `--check` / `--dry-run`
+  通过（4 个图元面 / 7 个图元 / 24 个后倒角点）。扇形是否圆、Q pad 是否
+  闭合、后倒角是否落在正确顶点仍需内网建模确认。
 
 ## 2026-12-03 门禁分组与表示结构门禁
 

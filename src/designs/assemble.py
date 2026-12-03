@@ -535,11 +535,24 @@ def build_array(n_units: int | None = None,
 
     # 镜像必须在所有 rebuild / 平移之后：只写 frame 意图，导出端应用一次。
     # ① opt-in 整单元镜像：关于该单元 Q 圆心竖线，四个成员同一刚体变换。
+    #    ``mirror=True``（默认）时 FlipUnit 本来就会先做旧 keep_frame 镜像；
+    #    整单元镜像作用在“已放置”的单元上，两者复合。两轴都是 Q 圆心
+    #    （``_world_bbox_x_um`` 对 FlipUnit 等于 pos_x），复合为恒等，因此
+    #    unit 保持规范局部几何；谐振器/Cbit/Moat 仍按整单元镜像。
     for i in sorted(_mirror_set):
         _axis_um = float(design.parse_value(
             design.components[f"u{i}_unit"].options.pos_x)) * 1e3
         _tf = FrameTransform("mirror_x", _axis_um, "frame")
-        for _nm in (f"u{i}_res", f"u{i}_cbit", f"u{i}_unit", f"u{i}_moat"):
+        _members = [f"u{i}_res", f"u{i}_cbit", f"u{i}_moat"]
+        if mirror is True:
+            _legacy_axis = _world_bbox_x_um(design, f"u{i}_unit")
+            if abs(_legacy_axis - _axis_um) > 1e-6:
+                raise ValueError(
+                    f"u{i}_unit: 默认 FlipUnit 镜像轴 {_legacy_axis:.6f} 与 "
+                    f"Q 圆心 {_axis_um:.6f} 不一致，整单元复合镜像暂不支持")
+        else:
+            _members.append(f"u{i}_unit")
+        for _nm in _members:
             _set_frame(design.components[_nm], _tf)
     # ② 旧 FlipUnit 镜像：默认走通用路径（keep_frame 表示，网表逐字节不变）；
     #    mirror="legacy" 才直接改 qgeometry（兼容开关）。已整单元镜像的单元

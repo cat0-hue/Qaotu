@@ -201,7 +201,8 @@
   世界坐标做 HFSS 后倒角；图元本身不烤圆角；
 - 镜像走通用 frame transform：arc `start_deg -> 180-start`、
   `sweep_deg -> -sweep`，circle/polyline `x -> -x`；不调用
-  `mirror_component_x`；
+  `mirror_component_x`。默认 `mirror=True` 时整单元镜像与旧 FlipUnit
+  镜像同轴复合，Q_pad 回到规范几何，相对默认镜像文件逐项镜像。
 - replica：模板图元面倒角后由 `DuplicateAlongLine` 复制，10 单元顺序不变。
 
 离线验收（`tests/test_flip_sector_recipe.py`）：图元并集 + 后倒角 vs 现有
@@ -212,10 +213,12 @@
 | 文件（scratch） | 字节 | sha256 |
 |:--|--:|:--|
 | u1_flip.json | 579,398 | `2ac63d40ab01b875a84ba0d1733740f87feddae959d653a0c18938f70568437f` |
-| u1_flip_mirror.json | 579,383 | `d8fa58bdcb69b858bafda9aae951d875389dafef91b1d0798f53f1e1aef6e28d` |
+| u1_flip_mirror.json | 579,748 | `b6fb7e17e9b56f3fd9750a8e88ef7c346c3413ea274e31a4ea0e64593c94df9d` |
 
-`u1_flip.json` 用默认 FlipUnit 镜像（引线朝左，远端 x≈−108.9 µm）；
-`u1_flip_mirror.json` 用 `--unit-mirror x --mirror-units 0`。离线
+`u1_flip.json` 用默认 FlipUnit 镜像（引线朝左，远端 x≈−108.9 µm，谐振器在
+Q 圆心左侧）；`u1_flip_mirror.json` 用 `--unit-mirror x --mirror-units 0`，
+整单元镜像与默认 FlipUnit 镜像复合后 Q_pad 为规范几何（引线朝右，远端
+x≈+108.9 µm），谐振器在 Q 圆心右侧，大空档随谐振器换到右侧。离线
 `--check` / `--dry-run` 通过（4 个图元面 / 7 个图元 / 24 个后倒角点）。
 内网需看扇形是否圆、Q pad 是否闭合、后倒角是否落在正确顶点。
 

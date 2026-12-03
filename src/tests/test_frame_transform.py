@@ -372,11 +372,73 @@ def test_unit_mirror_frames_and_contract():
     assert abs(a1["pos_x_um"] - (2 * axis - a0["pos_x_um"])) < 1e-9
     assert a1["orientation_deg"] == 0.0
     unit1 = _inst(m1, "u1_unit")
-    assert unit1["orientation_deg"] == -405.0
-    assert d1.components["u1_unit"].metadata["qaotu"]["frame"]["representation"] == "frame"
+    # 默认 mirror=True：整单元镜像与旧 FlipUnit 镜像复合（两轴都是 Q 圆心），
+    # unit 回到规范局部几何；相对 m0（旧镜像 unit）的 arc/lead 仍逐项镜像。
+    assert unit1["orientation_deg"] == 405.0
+    assert "frame" not in d1.components["u1_unit"].metadata["qaotu"]
     # u0 未整单元镜像，仍是旧 keep_frame。
     assert d1.components["u0_unit"].metadata["qaotu"]["frame"]["representation"] == "keep_frame"
     assert "frame" not in d1.components["u0_res"].metadata["qaotu"]
+
+
+@lru_cache(maxsize=1)
+def _one_unit_flip_exports():
+    """1 单元：默认镜像 / 默认+整单元镜像 / 仅整单元镜像（flip_primitives）。"""
+    common = dict(res_lengths=["4.247899mm"], coupling_lengths=["200um"],
+                  **_array_kw())
+    d0 = build_array(1, spec.PITCH, mirror=True, **common)
+    m0 = NL.export_netlist(d0, bridges=False, flip_primitives=True)
+    d1 = build_array(1, spec.PITCH, mirror=True, unit_mirror="x",
+                     mirror_units=[0], **common)
+    m1 = NL.export_netlist(d1, bridges=False, flip_primitives=True)
+    d2 = build_array(1, spec.PITCH, mirror=False, unit_mirror="x",
+                     mirror_units=[0], **common)
+    m2 = NL.export_netlist(d2, bridges=False, flip_primitives=True)
+    return d1, m0, m1, m2
+
+
+def _q_pad(inst: dict) -> dict:
+    return next(f for f in inst["metal_primitives"] if f["row"] == "Q_pad")
+
+
+def test_unit_mirror_flips_q_pad_arcs_and_lead():
+    """Q_pad 的 arc/lead/fillet 点必须相对默认镜像逐项镜像，而不只是 res。"""
+    d1, m0, m1, m2 = _one_unit_flip_exports()
+    u0, u1, u2 = (_inst(m0, "u0_unit"), _inst(m1, "u0_unit"),
+                  _inst(m2, "u0_unit"))
+
+    def arcs(inst):
+        return [p for p in _q_pad(inst)["primitives"] if p["type"] == "arc"]
+
+    a0, a1 = arcs(u0), arcs(u1)
+    assert [(float(p["start_deg"]), float(p["sweep_deg"])) for p in a0] == [
+        (147.5, -25.0), (-32.5, -25.0)]
+    assert [(float(p["start_deg"]), float(p["sweep_deg"])) for p in a1] == [
+        (32.5, 25.0), (212.5, 25.0)]
+    for p0, p1 in zip(a0, a1):
+        assert abs(float(p1["start_deg"]) - (180.0 - float(p0["start_deg"]))) < 1e-9
+        assert abs(float(p1["sweep_deg"]) + float(p0["sweep_deg"])) < 1e-9
+
+    lead0 = next(p for p in _q_pad(u0)["primitives"] if p["type"] == "polyline")
+    lead1 = next(p for p in _q_pad(u1)["primitives"] if p["type"] == "polyline")
+    far0 = max(lead0["points"], key=lambda p: math.hypot(*p))
+    far1 = max(lead1["points"], key=lambda p: math.hypot(*p))
+    assert far0[0] < 0.0 < far1[0], (far0, far1)
+    for p0, p1 in zip(_q_pad(u0)["fillet_points"],
+                      _q_pad(u1)["fillet_points"]):
+        assert abs(float(p1[0]) + float(p0[0])) < 1e-9
+        assert abs(float(p1[1]) - float(p0[1])) < 1e-9
+
+    # 默认 mirror=True 的整单元镜像与旧 FlipUnit 镜像同轴复合，unit 回到
+    # 规范几何；显式 mirror=False 时整单元镜像单独作用，弧起角为镜像值。
+    assert u1["orientation_deg"] == 405.0
+    assert d1.components["u0_unit"].metadata["qaotu"].get("frame") is None
+    assert [(float(p["start_deg"]), float(p["sweep_deg"]))
+            for p in arcs(u2)] == [(147.5, -25.0), (-32.5, -25.0)]
+    far2 = max(next(p for p in _q_pad(u2)["primitives"]
+                    if p["type"] == "polyline")["points"],
+               key=lambda p: math.hypot(*p))
+    assert far2[0] < 0.0
 
 
 def test_unit_mirror_sheets_are_strict_mirror():
