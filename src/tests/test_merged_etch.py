@@ -14,9 +14,11 @@ from __future__ import annotations
 import copy
 import hashlib
 import importlib.util
+import io
 import json
 import math
 import sys
+import contextlib
 from pathlib import Path
 
 from shapely.geometry import Point, Polygon
@@ -439,6 +441,216 @@ def test_free_merged_surface_falls_back_on_coedge():
     assert c["status"] == "ok", c["error"]
     assert "arc_segments" not in c["merged_surfaces"][0], (
         "共边合并面仍写了 free 弧段")
+
+
+def _circle_ring(cx: float, cy: float, r: float, n: int = 1024):
+    """正 n 边形点列（闭合），顶点都在半径 r 的圆上。"""
+    pts = [[cx + r * math.cos(2 * math.pi * i / n),
+            cy + r * math.sin(2 * math.pi * i / n)] for i in range(n)]
+    pts.append(list(pts[0]))
+    return pts
+
+
+def _rounded_square_ring(cx: float, cy: float, half: float = 150.0,
+                         radius: float = 40.0):
+    """圆角方外环，用来验证“顶点接近圆但边不是圆”的回退。"""
+    geom = Polygon([(cx - half, cy - half), (cx + half, cy - half),
+                    (cx + half, cy + half), (cx - half, cy + half)])
+    geom = geom.buffer(-radius, join_style=1, quad_segs=64) \
+               .buffer(radius, join_style=1, quad_segs=64)
+    return [list(p) for p in geom.exterior.coords]
+
+
+def _ellipse_ring(cx: float, cy: float, rx: float = 176.0, ry: float = 180.0,
+                  n: int = 1024):
+    pts = [[cx + rx * math.cos(2 * math.pi * i / n),
+            cy + ry * math.sin(2 * math.pi * i / n)] for i in range(n)]
+    pts.append(list(pts[0]))
+    return pts
+
+
+def _synthetic_group(exterior, holes=None, arcs=None):
+    """在 sample 网表的 chips 上挂一个合成合并组。"""
+    data = copy.deepcopy(_netlist("sample"))
+    chip = next(iter(data["chips"]))
+    surf = {"exterior": exterior, "holes": holes or []}
+    if arcs is not None:
+        surf["arc_segments"] = arcs
+    data["merged_etches"] = [{
+        "group": "etch_T_chip", "chip": chip, "z_um": 0.0,
+        "status": "ok", "provenance": ["fake_prov"],
+        "merged_surfaces": [surf],
+    }]
+    return data
+
+
+def test_q_merged_surfaces_are_circles():
+    """u10 的 10 个 Q 合并面识别为整圆；C 面与尺寸不变。"""
+    data = _netlist("u10")
+    use, sheets, _drop, failures = BH.merged_etch_plan(data)
+    assert use and not failures, failures
+    qz = {g["group"]: float(g["z_um"]) for g in _groups(data)
+          if g["group"].startswith("etch_Q_chip_")}
+    circles = [s for s in sheets if s.get("circle")]
+    assert len(circles) == 10, [s["name"] for s in circles]
+    assert {s["name"] for s in circles} == {f"etch_Q_chip_u{i}" for i in range(10)}
+    for s in circles:
+        fit = s["circle"]
+        assert abs(fit["radius"] - 176.0) < 1e-6, (s["name"], fit["radius"])
+        assert fit["points"] == 1024
+        assert fit["fit_max_dev_um"] <= BH.CIRCLE_FIT_TOL_UM
+        assert fit["edge_sagitta_um"] <= BH.CIRCLE_FIT_TOL_UM
+        assert abs(fit["area_rel"]) <= 1e-5, (s["name"], fit["area_rel"])
+        assert s["subtract"] is True and s["z_um"] == qz[s["name"]]
+        assert s["etch_group"] == s["name"]
+    # 有弧且弧在圆上：Q 面仍走圆，而不是因为带弧被排除。
+    q0 = next(s for s in sheets if s["name"] == "etch_Q_chip_u0")
+    assert any(isinstance(r, dict) and r.get("arc_segments")
+               for r in q0["rings"]), "Q 面应仍带导出端弧段"
+    assert sum(1 for s in sheets if s["name"].startswith("etch_C_chip")
+               and s.get("circle")) == 0
+
+
+def test_circle_fit_rejects_ellipse_rounded_square_and_hole():
+    """椭圆 / 圆角方 / 带孔 / 弧偏离：都不得走 CreateCircle。"""
+    c = (-1000.0, -200.0)
+    ellipse = _ellipse_ring(*c)
+    assert BH.circle_ring_fit(ellipse) is None
+    rounded = _rounded_square_ring(*c)
+    assert BH.circle_ring_fit(rounded) is None
+    # 圆环（顶点全在圆上）但边是长弦：矢高门禁挡住粗多边形。
+    coarse = _circle_ring(*c, 176.0, n=24)
+    assert BH.circle_ring_fit(coarse) is None
+    ring = _circle_ring(*c, 176.0)
+    assert BH.circle_ring_fit(ring) is not None
+
+    # 带孔：即使外环是整圆也不换，孔的语义保持不变。
+    use, sheets, _drop, failures = BH.merged_etch_plan(
+        _synthetic_group(ring, holes=[_circle_ring(c[0], c[1], 50.0)]))
+    assert use and not failures, failures
+    assert sheets[0]["circle"] is None
+
+    # 弧段半径与拟合圆不符：回退。
+    bad_arcs = [{"kind": "arc", "r": 200.0, "c": [c[0], c[1]],
+                 "a0": 0.0, "a1": 1.0, "ccw": True,
+                 "p0": [c[0] + 200.0, c[1]], "p1": [c[0] + 200.0 * math.cos(1.0),
+                                                  c[1] + 200.0 * math.sin(1.0)]}]
+    use, sheets, _drop, failures = BH.merged_etch_plan(
+        _synthetic_group(ring, arcs=bad_arcs))
+    assert sheets[0]["circle"] is None
+
+
+def test_render_plan_exposes_circle_ops():
+    """dry-run 计划能看出 10 个圆面，参数与网表面一致。"""
+    data = _netlist("u10")
+    plan = BH.render_plan(data)
+    me = plan["merged_etch"]
+    assert me["mode"] == "prefer_merged"
+    assert me["circles"] == 10
+    assert len(me["circle_sheets"]) == 10
+    names = {c["name"] for c in me["circle_sheets"]}
+    assert names == {f"etch_Q_chip_u{i}" for i in range(10)}
+    for c in me["circle_sheets"]:
+        assert abs(c["radius_um"] - 176.0) < 1e-6
+        assert c["fit_max_dev_um"] <= BH.CIRCLE_FIT_TOL_UM
+    # --raw-etch 计划不消费合并面，也就没有圆。
+    assert BH.render_plan(data, cfg={"raw_etch": True})["merged_etch"]["circles"] == 0
+
+
+def test_default_subtract_inputs_unchanged_by_circle():
+    """关掉圆识别后，sheet 名单/环/z/subtract/etch_group 与开启时完全一致。"""
+    data = _netlist("u10")
+    _use, with_circle, _d1, _f1 = BH.merged_etch_plan(data)
+    real = BH.circle_ring_fit
+    BH.circle_ring_fit = lambda *a, **k: None
+    try:
+        _use, without, _d2, _f2 = BH.merged_etch_plan(data)
+    finally:
+        BH.circle_ring_fit = real
+    assert len(with_circle) == len(without) == 20
+
+    def shape(s):
+        return (s["name"], s["chip"], s["z_um"], s["subtract"],
+                s["etch_group"], s["rings"])
+
+    assert [shape(s) for s in with_circle] == [shape(s) for s in without]
+    assert sum(1 for s in with_circle if s.get("circle")) == 10
+    assert not any(s.get("circle") for s in without)
+
+
+class _CircleEditor:
+    def __init__(self, fail=False):
+        self.fail = fail
+        self.calls = []
+
+    def CreateCircle(self, params, attrs):
+        if self.fail:
+            raise RuntimeError("injected gRPC CreateCircle failure")
+        self.calls.append((params, attrs))
+        name = attrs[attrs.index("Name:=") + 1]
+        return name
+
+
+class _CircleModeler:
+    def __init__(self, fail=False):
+        self.oeditor = _CircleEditor(fail)
+        self.polyline_calls = []
+        self.deleted = []
+
+    def create_polyline(self, pts, close_surface=False, cover_surface=False,
+                        name=None):
+        self.polyline_calls.append({"pts": pts, "name": name})
+        return name
+
+    def delete(self, names):
+        self.deleted.extend(names if isinstance(names, list) else [names])
+
+
+def test_add_sheet_uses_raw_create_circle():
+    """整圆走 raw oeditor.CreateCircle，参数与目录/半径/z 一致，不建折线。"""
+    ring = _circle_ring(123.0, -45.0, 176.0)
+    fit = BH.circle_ring_fit(ring)
+    assert fit is not None
+    modeler = _CircleModeler()
+    made = BH.add_sheet(modeler, "etch_Q_chip_u0", [ring], 7.5, circle=fit)
+    assert made == "etch_Q_chip_u0"
+    assert not modeler.polyline_calls
+    assert len(modeler.oeditor.calls) == 1
+    params, attrs = modeler.oeditor.calls[0]
+    assert params[0] == "NAME:CircleParameters"
+    vals = {params[i]: params[i + 1] for i in range(1, len(params), 2)}
+    assert vals["XCenter:="] == f"{fit['center'][0]:.12g}um"
+    assert vals["YCenter:="] == f"{fit['center'][1]:.12g}um"
+    assert vals["ZCenter:="] == "7.5um"
+    assert vals["Radius:="] == f"{fit['radius']:.12g}um"
+    assert vals["WhichAxis:="] == "Z"
+    assert all(str(vals[k]).endswith("um")
+               for k in ("XCenter:=", "YCenter:=", "ZCenter:=", "Radius:="))
+    assert attrs[attrs.index("Name:=") + 1] == "etch_Q_chip_u0"
+
+
+def test_add_sheet_falls_back_when_create_circle_fails():
+    """CreateCircle 抛错：打印原因，回退现有折线，名字不变。"""
+    ring = _circle_ring(0.0, 0.0, 176.0)
+    fit = BH.circle_ring_fit(ring)
+    modeler = _CircleModeler(fail=True)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        made = BH.add_sheet(modeler, "etch_Q_chip_u1", [ring], 0.0, circle=fit)
+    assert made == "etch_Q_chip_u1"
+    assert len(modeler.polyline_calls) == 1
+    assert "回退" in buf.getvalue()
+
+
+def test_add_sheet_non_circle_uses_polyline():
+    """非整圆（圆角方）没有 circle 标记，仍走折线；CreateCircle 不调用。"""
+    ring = _rounded_square_ring(0.0, 0.0)
+    assert BH.circle_ring_fit(ring) is None
+    modeler = _CircleModeler()
+    made = BH.add_sheet(modeler, "etch_T_chip", [ring], 0.0)
+    assert made == "etch_T_chip"
+    assert len(modeler.polyline_calls) == 1
+    assert not modeler.oeditor.calls
 
 
 if __name__ == "__main__":

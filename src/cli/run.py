@@ -200,9 +200,15 @@ def cmd_export(args) -> int:
         argv += ["--contract-v2"]
     if getattr(args, "native_sweep", False):
         argv += ["--native-sweep", "--native-axis", args.native_axis,
-                 "--native-unit", str(args.native_unit),
-                 "--native-lo", str(args.native_lo),
-                 "--native-hi", str(args.native_hi)]
+                 "--native-unit", str(args.native_unit)]
+        if args.native_span is not None:
+            argv += ["--native-span", str(args.native_span)]
+        if args.native_steps != 5:
+            argv += ["--native-steps", str(args.native_steps)]
+        if args.native_lo is not None:
+            argv += ["--native-lo", str(args.native_lo)]
+        if args.native_hi is not None:
+            argv += ["--native-hi", str(args.native_hi)]
         if args.native_anchor is not None:
             argv += ["--native-anchor", str(args.native_anchor)]
     return export_ir.main(argv)
@@ -318,14 +324,18 @@ def main(argv=None) -> int:
     p3.add_argument("--native-axis", choices=("arm", "res_length"),
                     default="arm",
                     help="原生轴：arm=臂长 arm_i；res_length=腔长 res_length_i")
-    p3.add_argument("--native-unit", type=int, default=0,
-                    help="原生轴对应的单元号，默认 0")
+    p3.add_argument("--native-unit", default="0",
+                    help="原生轴对应的单元号，默认 0；all=全部单元各一条轴")
     p3.add_argument("--native-lo", type=float, default=None,
                     help="原生轴下界（µm）")
     p3.add_argument("--native-hi", type=float, default=None,
                     help="原生轴上界（µm）")
+    p3.add_argument("--native-span", type=float, default=None,
+                    help="每个单元各自的包络半宽（µm），即 anchor±span")
+    p3.add_argument("--native-steps", type=int, default=5, choices=(3, 5),
+                    help="每个轴的样本数：5=两端+中点+锚点，3=两端+锚点")
     p3.add_argument("--native-anchor", type=float, default=None,
-                    help="原生轴锚点（µm）；缺省取当前设计值")
+                    help="原生轴锚点（µm）；只用于单单元")
     p3.add_argument("--out", default=None,
                     help="缺省 out/u<units>_netlist.json")
 

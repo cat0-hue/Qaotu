@@ -380,8 +380,9 @@ Q 层负片整体换成圆。
 
 - 原始 `moat_uN_moat` 片构造后丢弃，由 `etch_Q_chip_uN` 合并面替代
   （[`merged_etch_plan`](../../src/out/build_hfss.py#L2800)）。
-- 合并面在 Global 里 `add_sheet`，`merged_surfaces[0]` 有 1,025 点，但导出端
-  把它拟合为 3 段（2 弧 + 1 线），`_segments_pts` 实际只向 AEDT 传 4 个点。
+- 合并面在 Global 里 `add_sheet`。`merged_surfaces[0]` 的 1,025 点被识别为
+  整圆后，直接用 raw `CreateCircle`（半径 176 µm）建面；只有识别失败时才
+  回退导出端拟合的 3 段（2 弧 + 1 线）或点列。
 - 该面是 `subtract=true`，参与 `ground_Q_chip − (etches ∪ metals)`。
 
 **实测数量**
@@ -391,7 +392,7 @@ Q 层负片整体换成圆。
 | 构造片 | 10（负片） | `construct_sheets` |
 | 网表原始点 | 10,250（10 × 1,025） | `local_contours` |
 | 合并面 | 10 面 × 1,025 点 | `merged_etches` |
-| AEDT 点 | 40（10 × 4） | `_segments_pts` |
+| AEDT 建面 | 10 个 `CreateCircle`（半径 176 µm） | `merged_etch_plan` / `_raw_create_circle` |
 | 联机对象 | 并入 10 个 `etch_Q_chip_uN` | 05-render.md |
 
 **随参数移动**
@@ -578,8 +579,9 @@ Q 的 x 被硬裁到 `±14800`，比 C 窄一半；y 直接复制 C。
 
 弧拟合：C 组 `status=ok` 但 `arc_segments` 全为空（`FIT_SHARED` 的
 `merged_max_segments=8` 不通过，且 C 组与 `cut_uN_res` 共边 31.6 µm，不能引入
-弧偏差）；Q 组每个面拟合为 3 段（2 弧 + 1 线）。所以 **AEDT 实际收到的合并负片
-点数是 5,320**（C 5,280 + Q 40），不是 15,530。
+弧偏差）；Q 组每个面拟合为 3 段（2 弧 + 1 线）。渲染端把 Q 面识别为整圆后
+直接 `CreateCircle`，所以 **AEDT 实际收到的合并负片点数是 5,280（C 5,280 +
+Q 10 个圆，0 点）**，不是 15,530。
 
 **渲染端怎么建**
 
@@ -600,7 +602,7 @@ Q 的 x 被硬裁到 `±14800`，比 C 窄一半；y 直接复制 C。
 | 组 | 11（C 1 + Q 10） | `merged_etches` |
 | 面 | 20（C 10 + Q 10） | 同上 |
 | 网表点 | 15,530 | 外环 + 孔 |
-| AEDT 点 | 5,320（C 5,280 + Q 40） | `_segments_pts` |
+| AEDT 点 | 5,280（C 5,280 + Q 10 个圆） | `_segments_pts` / `CreateCircle` |
 | 原始部件 / 点 | 60 / 54,340 | `provenance` / `raw_points` |
 | 丢弃的原始负片片 | 60 | `merged_etch_plan` |
 | `--keep-etch` 后对象 | 11 | `_merge_kept_etches` |
@@ -613,8 +615,8 @@ Cbit/Flip/Moat 位置不动）。所以当前设计里 merged_etches 是静态�
 
 **能否改原生图元配方**
 
-- Q 组：直接替换为一个圆（第 5 节）。一组一个 `CreateCircle`，10 个圆可由
-  模板 + `DuplicateAlongLine` 生成。这是最直接、最可证的一条。
+- Q 组：已实现——整圆面在渲染端走 raw `CreateCircle`，非整圆回退弧/折线
+  （第 5 节）。10 个圆仍逐个在 Global 建，后续可换模板 + `DuplicateAlongLine`。
 - C 组：10 个 Cbit 蚀刻轮廓，互不相交。要么逐单元建原生 pad-offset 图元
   （第 3 节），要么保留一条 528 点轮廓。前者省点，后者稳。
 - 机制层：建议保留 `merged_etches` 作为 fallback，新增“每实例的负片图元配方”
@@ -877,22 +879,22 @@ PF 固定 → 端口不随 `L_c`/`L_total` 移动；只在 `L_bus`/`L_ext` 改�
 
 ### 13.2 最值得先换的三项
 
-**第一：Q 层 Moat / 合并负片 → 每个单元一个 `CreateCircle`。**
+**第一：Q 层 Moat / 合并负片 → 每个单元一个 `CreateCircle`（已实现）。**
 
 - 实测：10 个合并面，每个 1,025 点，合计 **10,250 / 15,530 = 66.0%** 的合并
   负片网表点；10 / 20 = 50% 的合并面；50 / 60 = 83% 的原始负片部件。
 - 等价性：合并后的 Q 面点数正好等于 Moat 的 1,025 点，bbox 也等于半径 176 的
   圆；所有 Flip 蚀刻外沿到圆心 ≤165 µm，余量 11 µm。可以离线证明
   “Q 合并负片 = Moat 圆”。
-- 收益：删除 10 组 `etch_Q_chip_uN`、40 张 Flip 负片的构造，Q 负片从 10 条
-  拟合折线变成 10 个圆；AEDT 点不变（已经是 40），所以主要收益
-  是网表体积、构造 CPU 和语义清晰。
-- 风险：`MOAT_CLEARANCE`/`W_C1` 改动会破坏包含关系；把包含性写进合同即可。
+- 收益：Q 负片从 10 条拟合折线变成 10 个圆；AEDT 点 40 → 0，同时保留网格、
+  subtract 与 `--keep-etch` 语义。进一步可把 10 个圆模板化复制。
+- 风险：`MOAT_CLEARANCE`/`W_C1` 改动会破坏包含关系；识别条件已按几何
+  门禁写在渲染端，非整圆自动回退。
 
 **第二：Cbit 蚀刻 → 原生 pad-offset 图元配方。**
 
-- 实测：C 组 10 个面，每面 528 点，合计 **5,280 AEDT 点 = 99.3%** 的合并负片
-  AEDT 点（5,320），也是全部 100 张片 AEDT 点（10,048）的 **52.5%**。
+- 实测：C 组 10 个面，每面 528 点，合计 **5,280 AEDT 点 = 100%** 的合并负片
+  AEDT 点（Q 已换圆，剩 0 点），也是全部 100 张片 AEDT 点（10,048）的 **52.5%**。
 - 收益：如果每个 Cbit 用一个圆 + 一个横臂矩形 + 一个脖子矩形（约 4 个图元）
   替代 528 点轮廓，C 负片的 AEDT 点数从 5,280 降到约 40–100。
 - 风险：5 µm 偏移和 1.5 µm 凹角没有 AEDT 等价图元；`cbit_gap_CD` 倒角点依赖

@@ -71,6 +71,7 @@ python check_model.py
 - `out/*netlist*.json` are generated deliverables; never hand-edit them. Static files in `out/`: `build_hfss.py`, `check_model.py`, `panel.py`, `建模助手.bat`.
 - `TURN_FILLET=25 µm` is the waveguide bend radius, not the 1.5 µm fillet.
 - Fillet policy: fillet is declared as feature classes in the netlist `splice.fillet`; the renderer applies it after unite. PF A/B and Cbit A/B stay geometry-side.
+- Cbit 蚀刻图元配方原型在 `toolbox_metal/cbit_pad_recipe.py`：圆 + 两个圆角矩形，**opt-in**，未接入导出/渲染；离线验收见 `tests/test_cbit_pad_recipe.py`（最大偏差 ≤0.05 µm、`cbit_gap_CD` 特征点差 ≤0.01 µm，不过回退现有 528 点轮廓）。
 - `build_hfss.py` fillet order is fixed: construct → hygiene → subtract → unite → fillet → PEC → ports → bridges.
 - AOCI does not cover `qiskit-metal-main`; use `ARCHITECTURE.md` and the source, not `aoci.code.txt`, for Qaotu state.
 - Keep generated logs/PNGs and `out/*netlist*.json` out of git unless they are the checked-in deliverable.
@@ -101,9 +102,14 @@ python check_model.py
 | `cant_blend_vertex` | target vertex has a near-degenerate edge; check the `[fillet]` log |
 | `GetMeshOpNames` / `omeshmodule` missing | pyaedt version path differs; fall back to `oDesign.GetModule("MeshSetup")` |
 | `GrpcApiError: Failed to execute gRPC AEDT command: SetWCS`，随后 `GetChildNames` / `create_coordinate_system` 也报错 | CS 名可能不存在。先用只读的 `oeditor.GetChildNames("CoordinateSystems")` 查名字：存在才 SetWCS，缺失走 `_instance_cs` 创建。SetWCS 试探失败会污染会话，之后在同一会话重试仍会失败，不能用来探测存在性 |
-| 新设计上 `ChangeProperty` 的 `ChangedProps` 报 gRPC 错 | 变量尚不存在。用 `hfss.odesign.ChangeProperty`，先 ChangedProps、失败再 NewProps 创建；不要只用 `modeler.oeditor.ChangeProperty`，也不要只调用 ChangedProps |
+| 新设计上 `ChangeProperty` 的 `ChangedProps` 报 gRPC 错 | 变量尚不存在。空设计先 `NewProps`，已有变量才 `ChangedProps`；用 `hfss.odesign.ChangeProperty`。先 ChangedProps 试探会在 Message Manager 留 `Property 'arm_0' does not exist` 的红错 |
+| `Part Attributes: Name etch_C_chip is already used, use name etch_C_chip_2` | `_merge_kept_etches` 对已经用组名命名的对象又改名到自己。`obj == key` 时跳过改名；否则 AEDT 自动加 `_2`，`etch_keep` 指向不存在的旧名，网格步骤漏对象 |
 | `position_list argument must contain at least 2 points for segment of type line` | `create_polyline` 的 `segment_type` 是逐段计数：Line 消耗 2 点，Arc 消耗 3 点（起点/中点/终点），总点数 = 1 + Σ；`close_surface=True` 自动收口。`inner=0` 的扇区是 4 点（圆心 + 弧三点）两段 `["Line","Arc"]`，不要再列一段没有点的 Line |
-| Message Manager 出现 `property 'arm_0' does not exist`，但后续几何仍在建 | 可能是变量首次 `ChangedProps` 失败留下的旧消息；NewProps 成功后 trace 能正常建。先看后续图元是否存活，不要只凭这条消息判断变量没建 |
+| native 的圆弧在 AEDT 里画成尖折线（菱形/六边形） | `_native_arc_points` 的环形扇区首段不能是 Arc。从 a1 径向线的半径中点 M 起笔：`[M, I(a1), I(am), I(a0), O(a0), O(am), O(a1)]` + `["Line","Arc","Line","Arc"]`，收口由 `close_surface` 补 O(a1)→M；两段 Arc 必须保留，不能靠收口把弧变成弦。点数 = 1 + Line×1 + Arc×2 = 7 |
+| Q 合并负片仍是 polyline/弧，没走 `CreateCircle` | 只有 `merged_etch_plan` 标记了 `circle` 的面才走圆。条件是单一外环、无孔、`circle_ring_fit` 通过（Kasa 拟合后顶点径向偏差 ≤ `CIRCLE_FIT_TOL_UM`=0.05 µm、每条弦矢高 ≤0.05 µm、面积与 πr² 差 ≤2πr·0.05 µm²），且弧段的圆心/半径/端点/中点也落在同一圆上。任一条不满足就按设计回退，不要放宽阈值来“凑”圆 |
+| `[circle] ... CreateCircle 失败/返回非名字，回退弧/折线` | 先看 Message Manager：`invalid parameters to CreateCircle` 或 `PK_CURVE_make_wire_body_2` 说明中心/半径传了裸 float。`XCenter/YCenter/ZCenter/Radius` 必须是带 `um` 的字符串。对象名、z、subtract 不变，几何退到导出端弧段再退到折线；不要改用 pyaedt `create_circle` 绕过 |
+| AEDT 报 `Arc points are collinear` 或 `CreatePolyline` 失败 | 弧点表达式里有纯数字乘积（如 `0.707 * 20`）没有 `um`，AEDT 按无量纲处理，三点被当成共线。半径是数值时先把乘积折成一个常数项，`to_aedt` 才会补 `um`；变量半径才保留乘积 |
+| native u0_res 最后才建，排在静态单元和 replica 之后 | local 配方必须随 `instances` 顺序就地建（实例 CS 里先画静态 sheets、再画该 owner 的 native 配方）；只有 global 桥配方留到 bridges 步。`render_netlist` 的实例循环不能只遍历 `by_inst`，native-only 实例也要在位置上出现 |
 | Eigenmode port has no excitation | expected: `--ports` assigns 50 Ω lumped RLC |
 | airbox top not flush | `--airbox` uses `z0=-t_base`, `z1=z_flip+t_flip` |
 | `AssignLumpedPort` 报 `Length of port lines must be greater than zero` | `IntLine` 只收数字；变量名/算术表达式不会被求值。面可以表达式建，积分线在赋值时用活的设计值数值化；端口位置若随扫描变量移动，更新后要重新赋端口或锚在变量无关位置。证据（内网 AEDT 2024.2 实测）：数字面/数字积分线与表达式面/数字积分线通过；积分线用变量名或算术表达式全部失败；同一张面只换数字积分线重试通过 |

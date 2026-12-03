@@ -1,5 +1,128 @@
 # 变更说明
 
+## 2026-12-02 原生扫参：CreateCircle 参数补单位
+
+- `_raw_create_circle` 的 `XCenter/YCenter/ZCenter/Radius` 改为带 `um` 的
+  字符串。传裸 float 时 AEDT 2024.2 报 `invalid parameters to CreateCircle`
+  和 `PK_CURVE_make_wire_body_2`，随后回退折线。
+- 测试断言四个参数都以 `um` 结尾；旧数值实现会被判红。
+
+## 2026-12-02 原生扫参：门禁升级（独立审查发现）
+
+- 单位测试改为逐数字字面量检查：长度字面量必须跟 `um`，紧跟 `*` 的系数
+  放过；旧实现 `0.707 * 20` 现在会被判红。
+- fake `ChangeProperty` 在 raise 前记录每次尝试；断言空设计第一次就是
+  `NewProps`，并补“变量已存在 → NewProps 失败 → ChangedProps 成功”用例。
+- keep-etch fake 记录 name 赋值；断言 blank 已经叫组名时没有任何改名。
+- 默认 `render_plan` 不再下发 `native_recipes`/`native_plates`，note 也不提
+  native；只有 `native_build` 才带这些键。
+- `check_native` 校验 `frame=local` 的 `owner` 必须在 `instances` 里，防止
+  手改网表时静默少建。
+
+## 2026-12-02 原生扫参：全部 10 个单元
+
+- `exporters/export_ir.py` 的 `--native-unit all` 为 u0..u9 各生成一条
+  `arm_i` / `res_length_i` 轴；每个单元的样本按**自己的锚点与包络**生成，
+  不再只覆盖 u0。`--native-span <µm>` 表示每个单元各自的 `anchor±span`
+  半宽（与 `--native-lo/--native-hi` 互斥），`--native-steps 3|5` 选择每轴
+  样本数（默认 5；3 = 两端 + 锚点）。
+- 每个单元的 trace/cut/臂桥配方各自引用本单元的变量
+  （`arm_i` / `res_length_i`），不会跨单元串变量。
+- `cli/run.py` 同步暴露 `--native-unit all`、`--native-span`、
+  `--native-steps`，其余参数原样透传。
+- 渲染端 `--native-build` 按实例顺序建全部单元：local 配方在各自
+  `u*_res` 的相对 CS 里建，global 臂桥配方在 bridges 步统一建；
+  被覆盖的 20 张 trace/cut sheets 与 40 颗臂桥种子跳过，失败即停。
+- 默认路径逐字节不变：不带 `--native-sweep` 时仍是 `variables: {}`、
+  无 `native_sweep`；三份交付网表哈希与 571 座不变。
+- `L_c` 仍拒绝，G3 未动。
+- 测试：`tests/test_native_sweep.py` 新增 10 单元块结构（60 个配方 /
+  440 个图元 / 桥座 170/571）、每单元图元与桥份数、全 unit
+  `--check-native` / `--dry-run`、真实 2 单元 `--native-unit all` 导出。
+- 内网验证交付物：`src/out/_verify/scratch/native-all/u10_native_all.json`
+  （10 个 arm 轴，`--native-span 10 --native-steps 3`，不连 AEDT）。
+  注：臂桥种子的布局坐标取整到 1e-4 µm，很小的 span 可能超过
+  `NATIVE_AFFINE_TOL_UM=1e-6`；交付物用 ±10 µm / 3 样本，实测 10 个单元
+  全部通过仿射与 footprint 校验。
+
+## 2026-12-02 Q 合并负片整圆：raw CreateCircle，非整圆回退弧/折线
+
+- `out/build_hfss.py` 的 `merged_etch_plan` 现在识别整圆：面必须只有一个
+  外环、无孔；Kasa 最小二乘拟合后所有顶点径向偏差、每条弦的矢高都
+  ≤ 0.05 µm，面积与 πr² 的差 ≤ 2πr·0.05 µm²，且导出端的 arc_segments
+  全部落在同一圆上。满足才写 `circle` 标记；椭圆、圆角方、粗多边形、
+  带孔或弧偏离的面保持原路径。
+- 渲染端 `add_sheet` 优先用 raw `modeler.oeditor.CreateCircle`
+  （`NAME:CircleParameters`，XCenter/YCenter/ZCenter/Radius/WhichAxis="Z"）
+  建面；对象名、z、subtract 与 `etch_group` 语义不变。CreateCircle 抛错
+  或返回非名字时打印原因，回退现有弧拟合/折线。
+- `render_plan().merged_etch` 新增 `circles` / `circle_sheets`，dry-run
+  能直接看到圆面参数；`render_netlist` 摘要新增 `n_circle_sheets`。
+- u10 的 10 个 `etch_Q_chip_uN` 面识别为半径 176 µm 的整圆，拟合最大径向
+  偏差约 1.3e-6 µm、矢高 8.3e-4 µm、面积相对偏差 6.3e-6；AEDT 圆面点数
+  40 → 0。C 片 10 个合并非圆面不变。
+- 测试：`tests/test_merged_etch.py` 新增整圆/椭圆/圆角方/带孔/弧偏离的
+  识别与回退、raw CreateCircle 参数、失败回退、render_plan 圆面可见性，
+  以及关闭识别前后 sheet 名单/环/z/subtract/etch_group 完全一致。
+- 默认导出不变，三份交付网表哈希与 571 座不变。
+## 2026-12-02 Cbit 蚀刻：原生 pad-offset 图元配方离线原型
+
+- 新增 `src/toolbox_metal/cbit_pad_recipe.py`：由 `Cbit.make` 的构造顺序推导
+  3 个图元（圆 `r=r_pad+gap=60`、横臂圆角矩形 `260×22` 圆角 `6.5`、脖子圆角
+  矩形 `20×30` 圆角 `5`），并给出 `cbit_gap_CD` 的解析特征点。纯函数，不 import
+  Qiskit Metal / Shapely / AEDT，不接入默认导出或渲染。
+- 新增 `src/tests/test_cbit_pad_recipe.py`：逐实例与 u10 当前轮廓对比。对原始
+  1,215 点环最大偏差 `0.016565 µm`（最大径向 `0.025058 µm`）、对合并后
+  528 点面 `0.024829 µm`（最大径向 `0.025058 µm`，验收线 `0.05 µm`）；
+  `cbit_gap_CD` 特征点差 `1.7e-7 µm`（验收线 `0.01 µm`）；
+  配方面积比当前轮廓大 `3.44–3.49 µm²`，差异来自参考轮廓的 128 边形圆盘
+  （`Cbit.CIRCLE_RESOLUTION=32`）与卫生后的合并面，不是配方圆角误差。
+- `select_source` 在任一验收线不过时返回 `source="contour"`，保留现有轮廓
+  fallback，不放宽阈值。直角矩形版本（去掉两个圆角）实测最大偏差
+  `2.698411 µm`，测试确认会被回退——圆角不是可选项。
+- 默认三份交付网表哈希与 571 座桥不变。
+- 本原型不改 `out/build_hfss.py`，`VARIABLES.md` 无需更新。
+
+## 2026-12-02 原生扫参：变量先建、keep-etch 不自改名
+
+- `_native_set_variable` 改为空设计先 `NewProps`、已有变量再 `ChangedProps`。
+  先 `ChangedProps` 试探会在 Message Manager 留下
+  `Property 'arm_0' does not exist` 的红错。
+- `_merge_kept_etches` 优先用已存在的组名对象（如 `etch_C_chip`）当 unite
+  的 blank，结果直接保留组名；不再把别的对象改名到已占用的组名。否则 AEDT
+  会把它变成 `etch_C_chip_2`，`etch_keep` 仍指向旧名，网格步骤漏对象。
+- 测试 fake 断言变量第一次写就是 `NewProps`，且没有 `ChangedProps` 试探。
+
+## 2026-12-02 原生扫参：弧点表达式补单位
+
+- `_native_affine_expr` 在半径是数值时把 `b * radius` 折成一个常数项；
+  `to_aedt` 只给加法项补 `um`，保留 `0.707 * 20` 这种纯数字乘积会让弧点
+  无量纲，AEDT 把三点判成共线，`CreatePolyline` 报错。
+- `tests/test_native_live_build.py` 新增：环形扇区所有弧点坐标都带 `um`，
+  内外两段弧的三点不共线。
+
+## 2026-12-02 原生扫参：环形扇区保留圆弧，native local 按实例顺序建
+
+- `out/build_hfss.py` 的 `_native_arc_points`：环形扇区不再以 Arc 开头。
+  从 a1 处径向线的半径中点 M 起笔，点位为
+  `[M, I(a1), I(am), I(a0), O(a0), O(am), O(a1)]`，`segment_type` 为
+  `["Line", "Arc", "Line", "Arc"]`；`close_surface` 补 O(a1)→M。两段
+  Arc 都保留，收口不会把外弧收成弦。AEDT 对首段 Arc 不稳定，内网实测
+  的菱形/六边形折线就是这条路径。`inner=0` 的扇区仍是 4 点
+  `["Line", "Arc"]`。点数按 `1 + Σ(Line 1, Arc 2)` 自检。
+- 半径中点 M 用 `0.5*(ri+ro)` 折成一个数值常数项；`to_aedt` 才会补 `um`。
+  变量半径才保留乘积形式。
+- `render_netlist` 把 native local 配方接回实例构建顺序：u0_res 的
+  trace/cut 在它自己的实例位置建，不再等所有静态单元和 replica 完成；
+  global 桥配方移到 bridges 步，与静态种子桥一起赋 PEC、一起自检。
+  被配方覆盖的静态 sheets/桥种子跳过、失败即停、
+  subtract → unite → fillet → PEC → ports 的顺序都不变。
+- 测试：环形扇区首段 Line、两段 Arc、7 点几何；fake `create_polyline`
+  断言点数、首段非 Arc、含 Arc、不重复首点；新增 fake 渲染的实例顺序
+  测试（trace/cut 在 pf 与 u0_cbit 之间，臂桥在 PEC 之后、bridges 步）；
+  新增 native cut 的 23° 尖角与 `features.tip_23deg` 的对齐测试。
+- 默认导出/渲染计划不变，三份交付网表哈希与 571 座不变。
+
 ## 2026-12-02 原生扫参：内圆为零的扇区点数修复
 
 - `out/build_hfss.py` 的 `_native_arc_points`：`inner=0` 的扇区现在返回
