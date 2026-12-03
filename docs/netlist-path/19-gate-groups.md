@@ -23,6 +23,7 @@
 | `native` | `test_native_sweep`、`test_native_live_build` | 原生配方结构、文法、变量、实时构建 |
 | `etch` | `test_cbit_pad_recipe` | Cbit 蚀刻图元配方（圆 + 两个圆角矩形） |
 | `frame` | `test_frame_transform`、`test_mirror_delivery` | 镜像/坐标变换、端口/特征/桥同步 |
+| `flip` | `test_flip_sector_recipe` | Flip Q 层金属图元面、后倒角、镜像与 replica |
 | `splice` | `test_render_plan`、`test_render_batching`、`test_contribution`、`test_feature_recompute` | 拼接、倒角特征类、构造顺序、特征点重算 |
 | `bridge` | `test_bridge_range_plan`、`test_bridge_cache` | 桥座数/指纹/禁区/缓存 |
 | `geometry` | `test_regressions`、`test_pf_only`、`test_sample_one_cavity`、`test_step2_gaps` | 装配几何与回归数字 |
@@ -40,15 +41,16 @@
 | `src/qlibrary/cbit.py` | `etch`、`representation`、`replica`、`geometry`、`delivery` |
 | `src/qlibrary/qubit_moat.py` | `merged`、`representation`、`replica`、`geometry`、`delivery` |
 | `src/designs/` | `geometry`、`representation`、`replica`、`delivery` |
-| `src/exporters/netlist.py` | `contract`、`representation`、`replica`、`splice`、`bridge`、`delivery` |
-| `src/exporters/export_ir.py` | `contract`、`representation`、`replica`、`frame`、`delivery` |
-| `src/exporters/contribution.py` | `splice`、`delivery` |
+| `src/exporters/netlist.py` | `contract`、`representation`、`replica`、`splice`、`bridge`、`flip`、`delivery` |
+| `src/exporters/export_ir.py` | `contract`、`representation`、`replica`、`frame`、`flip`、`delivery` |
+| `src/exporters/contribution.py` | `splice`、`flip`、`delivery` |
 | `src/toolbox_metal/native_sweep.py` | `native` |
-| `src/toolbox_metal/frame_transform.py` | `frame` |
+| `src/toolbox_metal/frame_transform.py` | `frame`、`flip` |
 | `src/toolbox_metal/cbit_pad_recipe.py` | `etch` |
+| `src/toolbox_metal/flip_sector_recipe.py` | `flip`、`representation`、`delivery` |
 | `src/toolbox_metal/bridges.py` / `bridge_*.py` | `bridge`、`delivery` |
 | `src/toolbox_metal/cpw.py` | `splice`、`geometry` |
-| `src/out/build_hfss.py` | `native`、`merged`、`splice`、`bridge`、`source`、`delivery` |
+| `src/out/build_hfss.py` | `native`、`merged`、`splice`、`bridge`、`source`、`flip`、`delivery` |
 | `src/spec.py` | `delivery`、`representation`、`replica`、`bridge`、`geometry` |
 | `src/VARIABLES.md` | `delivery` |
 | `docs/`、`CHANGES.md`、`README.md`、`src/CLAUDE.md`、`src/ARCHITECTURE.md`、`.claude/` | 不跑代码门禁 |

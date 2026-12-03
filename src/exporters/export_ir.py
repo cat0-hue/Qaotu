@@ -336,6 +336,10 @@ def main(argv=None) -> int:
     ap.add_argument("--out", default=None, help="缺省 out/u<units>_netlist.json")
     ap.add_argument("--contract-v2", action="store_true",
                     help="启用声明式合同 v2（写 version:2 与 declarations 块）")
+    ap.add_argument("--flip-primitives", dest="flip_primitives",
+                    action="store_true", default=spec.FLIP_PRIMITIVES,
+                    help="opt-in：Flip Q 层金属改用原生图元面"
+                         "（circle/arc/polyline + 后倒角点），默认走轮廓")
     ap.add_argument("--netlist", nargs="?", const="AUTO", default=None,
                     help="已退役：网表是唯一输出，本参数被忽略")
     args = ap.parse_args(argv)
@@ -555,7 +559,8 @@ def main(argv=None) -> int:
                           plan_edge_um=args.bridge_edge_um,
                           contract_v2=args.contract_v2,
                           native_axes=native_axes,
-                          native_samples=native_samples)
+                          native_samples=native_samples,
+                          flip_primitives=args.flip_primitives)
     if native_axes:
         blk = data.get("native_sweep") or {}
         prims = sum(len(r["primitives"]) for r in blk.get("recipes") or [])

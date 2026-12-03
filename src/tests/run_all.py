@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """并行跑 Qaotu 离线套件。
 
-套件本身就是独立进程，彼此只读网表/源码，可以并行。默认跑全部 35 个；
+套件本身就是独立进程，彼此只读网表/源码，可以并行。默认跑全部 36 个；
 ``--quick`` 只跑合同、计划、回归、合并负片、守卫、复制组、只建 PF、
 布桥缓存、特征点重算、表示结构、GUI 面板、变更说明、frame transform 和
 测试注册这 25 个。
@@ -72,6 +72,7 @@ SLOW = [
     "test_native_live_build",
     "test_cbit_pad_recipe",
     "test_mirror_delivery",
+    "test_flip_sector_recipe",
 ]
 
 # 按“改什么”分组，而不是一股脑跑全量。一个套件可以出现在多个组里。
@@ -92,6 +93,7 @@ GROUPS = {
     "native": ["test_native_sweep", "test_native_live_build"],
     "etch": ["test_cbit_pad_recipe"],
     "frame": ["test_frame_transform", "test_mirror_delivery"],
+    "flip": ["test_flip_sector_recipe"],
     "splice": [
         "test_render_plan",
         "test_render_batching",
@@ -126,16 +128,19 @@ CHANGE_GROUPS = (
      ("merged", "representation", "replica", "geometry", "delivery")),
     ("src/designs/", ("geometry", "representation", "replica", "delivery")),
     ("src/exporters/netlist.py",
-     ("contract", "representation", "replica", "splice", "bridge", "delivery")),
+     ("contract", "representation", "replica", "splice", "bridge",
+      "flip", "delivery")),
     ("src/exporters/export_ir.py",
-     ("contract", "representation", "replica", "frame", "delivery")),
+     ("contract", "representation", "replica", "frame", "flip", "delivery")),
     ("src/exporters/contract_rules.py", ("contract",)),
-    ("src/exporters/declarations.py", ("contract", "representation")),
-    ("src/exporters/contribution.py", ("splice", "delivery")),
+    ("src/exporters/declarations.py", ("contract", "representation", "flip")),
+    ("src/exporters/contribution.py", ("splice", "flip", "delivery")),
     ("src/exporters/feature_recompute.py", ("splice",)),
     ("src/toolbox_metal/native_sweep.py", ("native",)),
-    ("src/toolbox_metal/frame_transform.py", ("frame",)),
+    ("src/toolbox_metal/frame_transform.py", ("frame", "flip")),
     ("src/toolbox_metal/cbit_pad_recipe.py", ("etch",)),
+    ("src/toolbox_metal/flip_sector_recipe.py",
+     ("flip", "representation", "delivery")),
     ("src/toolbox_metal/cpw.py", ("splice", "geometry")),
     ("src/toolbox_metal/bridge", ("bridge", "delivery")),
     ("src/toolbox_metal/bridges.py", ("bridge", "delivery")),
@@ -144,7 +149,7 @@ CHANGE_GROUPS = (
     ("src/toolbox_metal/hygiene.py", ("representation", "geometry")),
     ("src/toolbox_metal/place_by_pin.py", ("geometry",)),
     ("src/out/build_hfss.py",
-     ("native", "merged", "splice", "bridge", "source", "delivery")),
+     ("native", "merged", "splice", "bridge", "source", "flip", "delivery")),
     ("src/out/panel.py", ("gui",)),
     ("src/spec.py",
      ("delivery", "representation", "replica", "bridge", "geometry")),

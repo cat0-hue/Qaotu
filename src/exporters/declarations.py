@@ -98,6 +98,8 @@ BUILTIN_DECLARATIONS = {
         "fit": "shared",
         "etch": {"scope": "unit"},
         "replica": {"axis": "x"},
+        # 能力声明：opt-in 时把 Q 层金属写成原生图元面。
+        "metal_recipe": "flip_sectors",
     },
     "qubit_moat": {
         "label": "qubit_moat",

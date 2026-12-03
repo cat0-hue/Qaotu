@@ -63,6 +63,9 @@ python check_model.py
 仍被接受但不再使用；网表渲染固定用弧段，倒角在 unite 之后，半径来自网表/spec。
 `--no-fillet` 关闭倒角。
 
+`--flip-primitives` 是 Flip Q 层金属的 opt-in：导出实例级 `metal_primitives`，
+渲染端逐面 unite 并按声明点后倒角；关闭时仍写 4 行金属 `local_contours`。
+
 ## Rules
 
 - **`spec.py` is the only parameter source.** Don't hardcode dimensions in assembly/export/build.
@@ -80,6 +83,7 @@ python check_model.py
   的锚点与当前设计拓扑不一致（4 支节/2 支节、单元数不同）会被
   `design_fingerprint` 拒绝。默认导出仍是 `version: 1`、三份哈希、571 座。
 - Cbit 蚀刻图元配方原型在 `toolbox_metal/cbit_pad_recipe.py`：圆 + 两个圆角矩形，**opt-in**，未接入导出/渲染；离线验收见 `tests/test_cbit_pad_recipe.py`（最大偏差 ≤0.05 µm、`cbit_gap_CD` 特征点差 ≤0.01 µm，不过回退现有 528 点轮廓）。
+- Flip Q 层金属图元面在 `toolbox_metal/flip_sector_recipe.py`，由 `export --flip-primitives` 开启：`Q_pad` = 圆盘 + 两片 pie 扇形 + 45° 引线 polyline，`C1_x` = annulus 扇环；网表写实例级 `metal_primitives`，渲染端逐面 unite 后按 `fillet_points` 做 1.5 µm HFSS 后倒角。默认关闭，三份交付网表不变；验收见 `tests/test_flip_sector_recipe.py`。
 - **`L_c` policy:** `build_block` (`toolbox_metal/native_sweep.py`), `validate` (same file) and `build_hfss.check_native` share one gate: default reject (`spec.NATIVE_L_C_ALLOWED=False`); a conditional axis needs `l_c.allowed=true` + non-empty `l_c.validated_by`. `build_block` writes `native_sweep.policy.l_c_allowed`; the renderer copy is self-contained and reads only that field. Keep the two gate functions byte-identical; `tests/test_native_sweep.py::test_l_c_policy_three_way_parity` guards all three. Gate-passing still does not mean the `L_c` axis is supported—axis-name/geometry checks remain separate.
 - `build_hfss.py` fillet order is fixed: construct → hygiene → subtract → unite → fillet → PEC → ports → bridges.
 - AOCI does not cover `qiskit-metal-main`; use `ARCHITECTURE.md` and the source, not `aoci.code.txt`, for Qaotu state.

@@ -1,5 +1,40 @@
 # 变更说明
 
+## 2026-12-03 Flip Q 层金属：原生图元面（opt-in）
+
+- 新增 `src/toolbox_metal/flip_sector_recipe.py`：把 `FlipUnit` 的
+  `Q_pad` / `C1_2` / `C1_3` / `C1_4` 从 1339/250 点轮廓改为
+  `circle` + `arc` + `polyline` 图元。`Q_pad` = 圆盘 + 两片 inner=0
+  扇形（轴 45°/225°）+ 45° 引线矩形；`C1_x` = 75→137 µm 扇环。
+  扇形沿用 `_native_arc_points` 的线优先约定：扇环 `[Line,Arc,Line,Arc]`、
+  实心扇形 `[Line,Arc]`。
+- 导出端 `export_netlist(..., flip_primitives=True)` / CLI
+  `--flip-primitives`：实例写 `metal_primitives`（每面含图元、
+  `fillet_radius_um`、`fillet_points`），不再写对应的金属
+  `local_contours`；蚀刻行仍保留。默认关闭，三份交付网表逐字节不变。
+- 渲染端 `construct_sheets` / `_draw_local_sheet`：图元逐面
+  `CreateCircle` / `CreatePolyline` 后 unite 成一个对象（`Q_pad_u0_unit`
+  等），再按声明的局部点（世界坐标）在 unite 之后做 1.5 µm HFSS 后倒角；
+  后倒角失败记入 failures，不静默跳过。图元本身不烤圆角：扇区工具没有
+  圆角参数，union 后才出现的角全部显式写进 `fillet_points`。
+- 镜像走通用 frame transform：旧 `keep_frame` 换成等价 `frame` 表示，
+  `mirror_x` 对 arc 做 `start_deg -> 180-start`、`sweep_deg -> -sweep`，
+  对 circle/polyline 做 `x -> -x`；不调用 `mirror_component_x`，不烘焙
+  镜像后的多边形。两次镜像回到原值。
+- replica：图元面在模板实例里建、倒角后由 `DuplicateAlongLine` 复制；
+  10 单元顺序与 pitch 不变，成员 `metal_primitives` 逐字段一致。
+- 离线验收：图元并集 + 后倒角 vs 现有轮廓，Hausdorff ≤0.016 µm
+  （Q_pad 0.01597、C1 0.00562），面积等效边界偏差 ≤0.0013 µm；
+  尖角版偏差 0.63 µm，证明后倒角必需。测试见
+  `tests/test_flip_sector_recipe.py`（已注册 `run_all` SLOW）。
+- 内网交付物（不连 AEDT）：
+  `src/out/_verify/scratch/flip-sectors/u1_flip.json`
+  （579,398 B，sha256 `2ac63d40…8437f`，默认 FlipUnit 镜像，引线朝左）；
+  `u1_flip_mirror.json`（579,383 B，sha256 `d8fa58bd…e28d`，
+  `--unit-mirror x --mirror-units 0`）。离线 `--check` / `--dry-run` 通过
+  （4 个图元面 / 7 个图元 / 24 个后倒角点）。扇形是否圆、Q pad 是否闭合、
+  后倒角是否落在正确顶点仍需内网建模确认。
+
 ## 2026-12-03 门禁分组与表示结构门禁
 
 - `tests/run_all.py` 新增 `GROUPS` 与 `CHANGE_GROUPS`：
@@ -55,6 +90,7 @@
   类计数、几何驱动、轴两端、手改检出、`native_sweep` 门禁、`L_c` 拒绝、
   输入不被修改。
 - 未做：实时渲染重算/重倒角、`L_c` 条件轴、G2/G3 内网验证。
+
 ## 2026-12-03 桥检查补全 footprint：x/y/b/c/d、座数/指纹重算、seed_cs 与设计指纹
 
 - `out/build_hfss.py` 的 `check_plan` / `check_native` 现在按整座桥复查：
@@ -90,6 +126,7 @@
   四类输入在三处得到同一分类；套件仍 18 项全过。
 - `L_c` 未开放；默认导出、三份交付哈希与 571 座不变。审计细节见
   `docs/netlist-path/18-lc-audit.md`。
+
 ## 2026-12-03 装配/导出：通用实例级镜像变换（opt-in）
 
 - 新增 `src/toolbox_metal/frame_transform.py`：`mirror_x` 实例级 frame

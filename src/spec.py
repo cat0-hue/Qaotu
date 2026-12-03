@@ -125,6 +125,12 @@ BRIDGE_EDGE_CLEAR_UM = 12.0
 # 区间桥计划 plan 块 schema
 BRIDGE_PLAN_SCHEMA = 1
 
+# ---------------------------------------------------------------- Flip 图元面（opt-in）
+# 默认 False：Flip Q 层金属仍写 local_contours。显式 --flip-primitives 才
+# 把 Q_pad / C1_x 写成原生图元面（circle + arc + polyline，渲染端 unite
+# 后按声明点做 1.5 µm 后倒角）。
+FLIP_PRIMITIVES = False
+
 # ---------------------------------------------------------------- 原生扫参（opt-in）
 # 默认导出不写 native_sweep、variables 仍为 {}。只有显式请求才生成。
 NATIVE_SWEEP_SCHEMA = 1
