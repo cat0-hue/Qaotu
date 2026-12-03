@@ -2503,6 +2503,65 @@ def _vertex_table(obj):
     return out
 
 
+def _circumcenter(a, b, c):
+    """三点外接圆圆心；共线返回 None。"""
+    ax, ay = float(a[0]), float(a[1])
+    bx, by = float(b[0]), float(b[1])
+    cx, cy = float(c[0]), float(c[1])
+    d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+    scale = max(1.0, math.hypot(bx - ax, by - ay)
+                * math.hypot(cx - ax, cy - ay))
+    if abs(d) <= 1e-12 * scale:
+        return None
+    a2 = ax * ax + ay * ay
+    b2 = bx * bx + by * by
+    c2 = cx * cx + cy * cy
+    ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d
+    uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
+    return (ux, uy)
+
+
+def _edge_vertex_dirs(edge, idpos):
+    """边在两个端点处、朝边内部的切向；圆弧用三点外接圆，不用端点弦。"""
+    try:
+        vs = list(edge.vertices)
+    except Exception:                                   # noqa: BLE001
+        return {}
+    ids = [getattr(v, "id", None) for v in vs]
+    if len(ids) != 2 or None in ids:
+        return {}
+    p0, p1 = idpos.get(ids[0]), idpos.get(ids[1])
+    if p0 is None or p1 is None:
+        return {}
+    try:
+        mid = edge.midpoint
+    except Exception:                                   # noqa: BLE001
+        mid = None
+    center = None
+    if mid is not None and len(mid) >= 2:
+        center = _circumcenter(p0, p1, mid)
+    out = {}
+    for vid, other in ((ids[0], p1), (ids[1], p0)):
+        vp = idpos[vid]
+        d = None
+        if center is not None:
+            tx, ty = vp[1] - center[1], -(vp[0] - center[0])
+            if mid is not None and (tx * (mid[0] - vp[0])
+                                    + ty * (mid[1] - vp[1])) < 0.0:
+                tx, ty = -tx, -ty
+            n = math.hypot(tx, ty)
+            if n > 1e-12:
+                d = (tx / n, ty / n)
+        if d is None:
+            dx, dy = other[0] - vp[0], other[1] - vp[1]
+            n = math.hypot(dx, dy)
+            if n > 1e-12:
+                d = (dx / n, dy / n)
+        if d is not None:
+            out[vid] = d
+    return out
+
+
 def _vertex_angles(obj, vlist, vpos=None) -> dict:
     """返回 {vertex_id: 相邻两条边在顶点处的夹角(度)}。
 
@@ -2510,6 +2569,10 @@ def _vertex_angles(obj, vlist, vpos=None) -> dict:
     列表（此时用各自的 ``position``；``vpos`` 参数只为兼容旧调用，**不再**
     按下标与 vlist 配对）。
     真尖角 < 170°，圆弧采样点 / 相切点 ≈ 180°。
+
+    圆弧边不能用两端点弦当方向：r6 的 bar/圆交点一侧是一条 159° 长弧，
+    弦几乎水平，会把真角算成 180°。这里用端点/中点三点定圆，取外接圆在
+    端点处的切线方向；直线仍用端点方向。
     """
     idpos = {}
     for item in vlist:
@@ -2529,19 +2592,8 @@ def _vertex_angles(obj, vlist, vpos=None) -> dict:
         return {}
     adj = {}
     for e in edges:
-        try:
-            vs = list(e.vertices)
-        except Exception:                               # noqa: BLE001
-            continue
-        ids = [getattr(v, "id", None) for v in vs]
-        if len(ids) != 2 or None in ids:
-            continue
-        p0, p1 = idpos.get(ids[0]), idpos.get(ids[1])
-        if p0 is None or p1 is None:
-            continue
-        d = (p1[0] - p0[0], p1[1] - p0[1])
-        adj.setdefault(ids[0], []).append(d)
-        adj.setdefault(ids[1], []).append((-d[0], -d[1]))
+        for vid, d in _edge_vertex_dirs(e, idpos).items():
+            adj.setdefault(vid, []).append(d)
     out = {}
     for vid, ds in adj.items():
         if len(ds) != 2:

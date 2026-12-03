@@ -1,5 +1,19 @@
 # 变更说明
 
+## 2026-12-03 Cbit 图元路径：单条闭合轮廓 + 圆弧切线夹角
+
+- `--cbit-etch-primitives` 不再建 3 张 sheet 再 `unite`（AEDT 会把 3 个输入
+  全吃掉且不留结果）。改为圆（真弧）+ bar 直边/1.5 端弧 + 脖子直边合成
+  **1 条闭合轮廓**，每颗 Cbit 建 1 张 subtract 面；只开蚀刻时 construct
+  90 片、`Cbit 图元 10 颗 / 10 个轮廓`。
+- `_vertex_angles` 计算圆弧顶点夹角时不再用两端点弦：159° 长弧的弦接近
+  水平，会把 bar/圆真角算成 180°，picker 跳过。改为两端点 + 中点定外接圆，
+  取端点切线方向；直线仍用端点方向。
+- 实机（AEDA 2024.2，只开蚀刻、无桥）：`failures=0`、`fillet 122/122`；
+  4 个 bar/圆角算成 100.6°，C/D 99.6°。默认路径仍 122/122。
+- 默认三份交付网表不变；`build_hfss.py` 295,281 B
+  `6ab5fe5a2969925af7eae97afd3620e4d42eafa02951bca90bc067b963d75138`。
+
 ## 2026-12-03 Cbit 蚀刻改为法线平移 gap；bar/圆凹角走 unite 后倒角
 
 - `qlibrary/cbit.py` 的蚀刻不再用 `pad.buffer(gap)` 做回心放大，改为：
