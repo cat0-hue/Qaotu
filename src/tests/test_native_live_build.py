@@ -71,11 +71,13 @@ def test_default_paths_ignore_native_recipes():
     assert native_plates == 17
 
     # 默认 render_plan 不带 native_build 步、也不多出计划键。
-    plan = bh.render_plan(netlist)
+    plan = bh.render_plan(netlist, cfg={"cbit_etch_primitives": False,
+                                           "cbit_pad_primitives": False})
     assert "native_build" not in plan
-    assert [s["op"] for s in plan["steps"]] == [
-        "construct_segments", "hygiene", "subtract_etches", "unite",
-        "fillet", "ports", "bridges"]
+    ops = [s["op"] for s in plan["steps"]]
+    assert "native_build" not in ops
+    assert "cbit_etch_primitives" not in ops
+    assert "cbit_pad_primitives" not in ops
     assert plan["bridges"]["seeds"] == len(netlist["bridges"]["seeds"])
     assert "native_recipes" not in plan["bridges"]
     assert "native_plates" not in plan["bridges"]
@@ -132,7 +134,8 @@ def test_dry_run_native_build_summary():
     with tempfile.TemporaryDirectory(prefix="qaotu-native-live-") as td:
         path = Path(td) / "native.json"
         export_ir._write_json(netlist, path)
-        r = _run_build(path, "--dry-run", "--native-build", "--bridges")
+        r = _run_build(path, "--dry-run", "--native-build", "--bridges",
+                       "--no-cbit-etch-primitives", "--no-cbit-pad-primitives")
         assert r.returncode == 0, r.stdout + r.stderr
         assert "[native] 变量 arm_0=845.937um" in r.stdout
         assert "[native] 桥配方份数 17" in r.stdout

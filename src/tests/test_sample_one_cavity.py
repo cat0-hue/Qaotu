@@ -42,6 +42,14 @@ from Qaotu.src.tests.arch_hooks import (
     splice_decl,
 )
 
+from Qaotu.src.tests import arch_hooks as _ah
+
+
+def export_sample_netlist(*args, **kwargs):
+    """几何门禁用旧轮廓路径；默认图元面由 flip 套件覆盖。"""
+    kwargs.setdefault("flip_primitives", False)
+    return _ah.export_sample_netlist(*args, **kwargs)
+
 
 def test_sample_exports_with_same_contract():
     """单腔 + 一段总线（可含一对对接支节）的网表通过同一合同，与 10 比特同一格式。"""

@@ -30,7 +30,7 @@ TOL_UM = 1e-9
 
 def _u10() -> dict:
     """真实 10 比特网表（走导出入口，缓存按源码指纹）。"""
-    return ah.cached_export("u10")
+    return ah.export_netlist(flip_primitives=False)
 
 
 def _renderable(data: dict) -> dict:
@@ -163,10 +163,13 @@ class _HFSS:
 
 
 def _render(data: dict, dup_mode="ok", cfg=None):
+    cfg = dict(cfg or {})
+    cfg.setdefault("cbit_etch_primitives", False)
+    cfg.setdefault("cbit_pad_primitives", False)
     modeler = _Modeler(dup_mode)
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        summary = BH.render_netlist(data, cfg=cfg or {}, hfss=_HFSS(modeler),
+        summary = BH.render_netlist(data, cfg=cfg, hfss=_HFSS(modeler),
                                     with_ports=False, with_bridges=False,
                                     fillet=False)
     return modeler, summary, out.getvalue()

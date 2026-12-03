@@ -39,11 +39,11 @@ DELIVERIES = ("u10_netlist.json", "sample_netlist.json", "swapped_netlist.json")
 # 由 --dump 生成；改表示结构时显式更新这里，不能靠坐标变化带过。
 GOLDENS = {
     "u10_netlist.json":
-        "sha256:ccceb42eb0a2d48bea498551ab64c7ebf6c6c65b6608ff8fa645f0dc0525ed76",
+        "sha256:16a56c64885940cfc4e0384445c96a11e81a71fd3feff7ca5dd74b5d8b656e6e",
     "sample_netlist.json":
-        "sha256:ad39d2835f9586081518e6bcd1549a513d07c9db795524a8cfee73529c6618e5",
+        "sha256:ca27290d4aa79d700d4c225108136a2f3cf5d5b65aa1b0a955e1a8b88a259a6d",
     "swapped_netlist.json":
-        "sha256:a766bb53ce6b50e0ac2c85fdc3112b00415cd58b3da5d957492f066f8a0521fe",
+        "sha256:b901539e69070d430acfbd1367f8b58f7447e336dd323673e8836a64f987cd1e",
 }
 
 

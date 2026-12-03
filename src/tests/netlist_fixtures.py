@@ -26,7 +26,9 @@ def assembled_design():
 @lru_cache(None)
 def sample_netlist(bridges: bool = True):
     from Qaotu.src.exporters.export_ir import export_netlist
-    return export_netlist(assembled_design(), bridges=bridges)
+    # 本 fixture 服务旧轮廓/卫生断言；默认图元面由 flip 套件覆盖。
+    return export_netlist(assembled_design(), bridges=bridges,
+                          flip_primitives=False)
 
 
 def load_build_hfss():

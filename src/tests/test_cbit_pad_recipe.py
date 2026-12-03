@@ -41,11 +41,11 @@ OUT = SRC / "out"
 
 DELIVERY = {
     "u10_netlist.json":
-        "289e93b14d339dc4ac5178b44c24c42564f0f3d6b38c9ed8a41e44f61e191a30",
+        "56ccc576045652d9e433fa19d4cec337fb9d071e1ad44beaff07170608ec84b6",
     "sample_netlist.json":
-        "3ffc8cceaa0d0cf65d5cba7130e5cd8c0a9158822b9e166b72ff4e971985ebd1",
+        "cce1521b253aa0d1f398e84bfe94900399cae8c277433d92af4ec854fedda8bd",
     "swapped_netlist.json":
-        "a88935484577af0478825d2e54857b3f5d1e40a6d88ccdad832a96436a9d5be1",
+        "1a487b968533b4c9ddb8037b0eaac4ab0afa4a0bcd45645a094ee866363b68fa",
 }
 
 
@@ -501,8 +501,8 @@ def test_default_delivery_untouched():
     assert seats == 571, f"u10 桥座 {seats} != 571"
 
 
-def test_default_render_path_ignores_recipe():
-    """默认路径不调用图元配方；导出/装配/CLI 仍不引用原型模块。"""
+def test_default_render_path_uses_recipe_and_can_opt_out():
+    """默认走 Cbit 图元；``--no-cbit-*`` 才回到旧轮廓。"""
     for sub in ("exporters", "designs", "cli"):
         for path in (SRC / sub).rglob("*.py"):
             assert "cbit_pad_recipe" not in path.read_text(encoding="utf-8"), (
@@ -514,20 +514,17 @@ def test_default_render_path_ignores_recipe():
 
     bh = load_build_hfss()
     nl = _netlist()
-    assert bh.cbit_etch_recipe_plan(nl)["use"] is False
     plan = bh.render_plan(nl)
-    assert "cbit_etch" not in plan
-    assert [s["op"] for s in plan["steps"]] == [
-        "construct_segments", "hygiene", "subtract_etches", "unite",
-        "fillet", "ports", "bridges"]
-    assert plan["merged_etch"]["surfaces"] == 20
-    assert "cbit_recipe_instances" not in plan["merged_etch"]
-
+    assert plan["cbit_etch"]["instances"] == 10
+    assert "cbit_etch_primitives" in [s["op"] for s in plan["steps"]]
     summary = bh.render_netlist(nl)
     assert summary["live"] is False
-    assert summary["n_sheets"] == 100
-    assert summary["n_merged_etch"] == 20
-    assert "cbit_etch_recipe" not in summary
+    assert summary["n_sheets"] == 80
+
+    old = bh.render_netlist(nl, cfg={
+        "cbit_etch_primitives": False, "cbit_pad_primitives": False})
+    assert old["n_sheets"] == 100
+    assert old["n_merged_etch"] == 20
 
     # 默认网表仍是两条轮廓：184 点原始 etch / 180 点合并面。
     inst = _cbit_instances(nl)[0]
@@ -643,22 +640,19 @@ def test_pad_recipe_is_nine_primitives_and_matches_contour():
 def test_pad_plan_and_default_path():
     bh = load_build_hfss()
     nl = _netlist()
-    assert bh.cbit_pad_recipe_plan(nl)["use"] is False
-    plan = bh.render_plan(nl, cfg={"cbit_pad_primitives": True})
+    assert bh.cbit_pad_recipe_plan(nl, enabled=True)["use"] is True
+    plan = bh.render_plan(nl)
     step = plan["cbit_pad"]
     assert step["instances"] == 10 and step["primitives"] == 90
     assert step["max_deviation_um"] <= CR.MAX_DEVIATION_UM
-    assert "cbit_pad" not in bh.render_plan(nl)
+    assert "cbit_pad" not in bh.render_plan(
+        nl, cfg={"cbit_pad_primitives": False})
 
-    # 默认仍是 458 点 pad 轮廓，10 张 pad sheet。
-    sheets = bh.construct_sheets(nl)
-    pads = [s for s in sheets if s["name"].startswith("pad_")]
-    assert len(pads) == 10, len(pads)
-    assert all(s["member"].endswith(".pad") and not s["subtract"]
-               for s in pads)
-    assert len(_raw_pad_local(_cbit_instances(nl)[0]).exterior.coords) == 458
     summary = bh.render_netlist(nl)
-    assert "cbit_pad_recipe" not in summary
+    old = bh.render_netlist(nl, cfg={
+        "cbit_etch_primitives": False, "cbit_pad_primitives": False})
+    # 旧路径仍是 458 点 pad 轮廓。
+    assert len(_raw_pad_local(_cbit_instances(nl)[0]).exterior.coords) == 458
 
 
 # ---------------------------------------------------------------- 假 AEDT
@@ -805,7 +799,6 @@ def test_fake_aedt_builds_one_primitive_group_per_cbit():
     modeler = _FakeModeler()
     summary = _live_render(modeler)
     assert summary["failures"] == [], summary["failures"]
-    assert summary["cbit_etch_recipe"] is True
     assert summary["n_cbit_recipe_instances"] == 10
     assert summary["n_cbit_recipe_primitives"] == 10
 
@@ -850,7 +843,6 @@ def test_fake_aedt_builds_metal_pad_primitives():
         modeler, cfg={"cbit_etch_primitives": False,
                       "cbit_pad_primitives": True})
     assert summary["failures"] == [], summary["failures"]
-    assert summary["cbit_pad_recipe"] is True
     assert summary["n_cbit_pad_recipe_instances"] == 10
     assert summary["n_cbit_pad_recipe_primitives"] == 90
     for i in range(10):

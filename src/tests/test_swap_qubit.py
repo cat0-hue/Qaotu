@@ -21,7 +21,8 @@ STRICT_CLEARANCE_UM = 1.0
 
 
 def _data():
-    return _ah.skip_if_missing(_ah.export_transmon_swap_netlist)
+    return _ah.skip_if_missing(
+        lambda: _ah.export_transmon_swap_netlist(flip_primitives=False))
 
 
 def test_transmon_swap_uses_same_exporter():

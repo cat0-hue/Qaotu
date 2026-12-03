@@ -1,5 +1,21 @@
 # 变更说明
 
+## 2026-12-03 默认图元建模
+
+- `spec.FLIP_PRIMITIVES` / `CBIT_ETCH_PRIMITIVES` / `CBIT_PAD_PRIMITIVES`
+  默认改为 `True`：默认导出写 Flip `metal_primitives`，默认构建开 Cbit
+  蚀刻单轮廓和 Cbit 金属 pad 图元。旧轮廓只作回退或 `--no-flip-primitives`
+  / `--no-cbit-etch-primitives` / `--no-cbit-pad-primitives` 对照。
+- 三份默认交付网表按 Flip 图元面重新导出：
+  u10 4,638,868 B `56ccc576…`、sample 482,866 B `cce1521b…`、
+  swapped 4,628,307 B `1a487b96…`。
+- `--no-flip-primitives` 保留旧 4 行金属 `local_contours`；Cbit 两个 `--no-*`
+  保留 180 点蚀刻轮廓和 458 点 pad 轮廓。
+- `TransmonStar` 等声明为 `flip_unit` 但没有 Flip 图元参数的组件，自动回到
+  普通多边形贡献，不中断 swapped 导出。
+- 默认构建：u10 80 片、Cbit 蚀刻 10/10、Cbit 金属 10/90、Flip 40 面 /
+  70 图元 / 240 后倒角点、122 targets。
+
 ## 2026-12-03 Flip Q 层金属：原生图元面（opt-in）
 
 - 新增 `src/toolbox_metal/flip_sector_recipe.py`：把 `FlipUnit` 的

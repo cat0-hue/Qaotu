@@ -50,6 +50,14 @@ from Qaotu.src.tests.arch_hooks import (
     skip_live_aedt,
 )
 
+import Qaotu.src.tests.arch_hooks as _ah
+
+
+def export_u10_netlist(*args, **kwargs):
+    """复刻几何门禁用旧轮廓路径；默认图元面由 flip 套件覆盖。"""
+    kwargs.setdefault("flip_primitives", False)
+    return _ah.export_u10_netlist(*args, **kwargs)
+
 
 def test_u10_export_bridge_count_571():
     """按自由区间座数（网表 bridges.seeds[].n）逐段核对：feed_L/R 各 21、feed_M 135、

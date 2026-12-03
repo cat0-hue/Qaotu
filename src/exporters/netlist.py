@@ -1735,7 +1735,8 @@ def export_netlist(design=None, *, bridges: bool = True,
                    plan_range=None, plan_anchor=None,
                    plan_edge_um=None, contract_v2: bool = False,
                    native_axes=None, native_samples=None,
-                   native_edge_um=None, flip_primitives: bool = False,
+                   native_edge_um=None,
+                   flip_primitives: bool = spec.FLIP_PRIMITIVES,
                    allow_lc: bool = False, multi_samples=None,
                    **kwargs) -> dict:
     """从已摆好的设计序列化干净网表。不执行建模操作。

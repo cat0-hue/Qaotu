@@ -102,8 +102,8 @@ CONFIG = {
     "fillet_probe": False,
     "color": True,
     "nonmodel": False,
-    "cbit_etch_primitives": False,
-    "cbit_pad_primitives": False,
+    "cbit_etch_primitives": True,
+    "cbit_pad_primitives": True,
 }
 
 AIR_PAD_UM = 1500.0
@@ -2528,7 +2528,8 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
                     "之后仍 subtract → unite → fillet → PEC",
         }
     cbit_plan = cbit_etch_recipe_plan(
-        data, enabled=bool((cfg or {}).get("cbit_etch_primitives")),
+        data, enabled=bool((cfg or {}).get("cbit_etch_primitives",
+                                 CONFIG["cbit_etch_primitives"])),
         raw_etch=bool((cfg or {}).get("raw_etch")))
     cbit_step = None
     if cbit_plan["use"]:
@@ -2545,7 +2546,8 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
                     "整组回退合并轮廓",
         }
     pad_plan = cbit_pad_recipe_plan(
-        data, enabled=bool((cfg or {}).get("cbit_pad_primitives")))
+        data, enabled=bool((cfg or {}).get("cbit_pad_primitives",
+                                 CONFIG["cbit_pad_primitives"])))
     pad_step = None
     if pad_plan["use"]:
         pad_step = {
@@ -7089,14 +7091,19 @@ def main(argv=None) -> int:
     ap.add_argument("--raw-etch", action="store_true",
                     help="忽略 merged_etches，按原始负片路径构造（A/B 对照/兜底）")
     ap.add_argument("--cbit-etch-primitives", dest="cbit_etch_primitives",
-                    action="store_true",
-                    help="opt-in：Cbit 蚀刻改用 1 条闭合轮廓（圆真弧 + bar + "
-                         "脖子）建 1 张面，取代 180 点合并轮廓；建面失败整组回退")
+                    action="store_true", default=True,
+                    help="默认开启：Cbit 蚀刻用 1 条闭合轮廓（圆真弧 + bar + "
+                         "脖子）建 1 张面；失败整组回退 180 点轮廓")
+    ap.add_argument("--no-cbit-etch-primitives", dest="cbit_etch_primitives",
+                    action="store_false",
+                    help="关闭 Cbit 蚀刻图元，回到 180 点合并轮廓")
     ap.add_argument("--cbit-pad-primitives", dest="cbit_pad_primitives",
-                    action="store_true",
-                    help="opt-in：Cbit 金属 pad 改用图元（圆 + 2 矩形 + 6 凹角"
-                         "补片）unite 成 pad_<inst>，进 metals；验收或建面失败"
-                         "整组回退 pad 轮廓")
+                    action="store_true", default=True,
+                    help="默认开启：Cbit 金属 pad 用圆 + 2 矩形 + 6 补片 "
+                         "unite 成 pad_<inst>；失败整组回退 pad 轮廓")
+    ap.add_argument("--no-cbit-pad-primitives", dest="cbit_pad_primitives",
+                    action="store_false",
+                    help="关闭 Cbit 金属 pad 图元，回到 458 点 pad 轮廓")
     ap.add_argument("--bridges", action="store_true", help="建空气桥")
     ap.add_argument("--color", dest="color", action="store_true", default=True,
                     help="启用对象上色（默认开启）")

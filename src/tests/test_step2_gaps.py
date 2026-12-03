@@ -158,7 +158,8 @@ def test_selfcheck_already_radiused():
 def _u10_fixed_ground():
     """复刻网表副本，地面换回旧路径值（= B1 修好的样子）；自检从这里出发，不依赖现码对错。"""
     from Qaotu.src.tests import geom_equiv as ge
-    data = ah.skip_if_missing(ah.export_u10_netlist)
+    data = ah.skip_if_missing(
+        lambda: ah.export_u10_netlist(flip_primitives=False))
     if not ge.ref_json_path().is_file():
         raise ah.HookSkip(f"缺旧路径交付 JSON {ge.ref_json_path()}")
     return ge, ge.with_old_ground(data)
@@ -277,7 +278,8 @@ def test_selfcheck_symdiff_cap_many_slivers():
 
 def _cp_inputs():
     from Qaotu.src.tests import corner_precision as cp
-    data = ah.skip_if_missing(ah.export_u10_netlist)
+    data = ah.skip_if_missing(
+        lambda: ah.export_u10_netlist(flip_primitives=False))
     return cp, data, cp.expected_rows_u10(data)
 
 

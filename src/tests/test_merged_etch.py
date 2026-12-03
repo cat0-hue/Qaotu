@@ -204,7 +204,8 @@ def test_merged_etch_group_fallback_injection():
     assert counts["raw"] == 20, counts
     assert counts["total"] == 39, counts
 
-    summary = BH.render_netlist(data)
+    summary = BH.render_netlist(data, cfg={
+        "cbit_etch_primitives": False, "cbit_pad_primitives": False})
     assert summary["live"] is False
     assert any("etch_Q_chip_u3" in f for f in summary["failures"])
     assert summary["n_merged_etch"] == 19
