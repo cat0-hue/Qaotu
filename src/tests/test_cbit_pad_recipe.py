@@ -693,6 +693,7 @@ class _FakeModeler:
         self.history: list[tuple[str, str]] = []
         self.unite_calls: list[list[str]] = []
         self.unite_fail_prefixes: tuple[str, ...] = ()
+        self.unite_rename_prefixes: tuple[str, ...] = ()
         self.fail_circle_prefixes: tuple[str, ...] = ()
         self.fail_polyline_prefixes: tuple[str, ...] = ()
         self.subtract_tools: dict[str, list[str]] = {}
@@ -722,6 +723,12 @@ class _FakeModeler:
     def unite(self, names):
         names = list(names)
         self.unite_calls.append(names)
+        if any(name.startswith(p) for name in names
+               for p in self.unite_rename_prefixes):
+            for n in names:
+                self.objs.pop(n, None)
+            self.add(names[0] + "_united")
+            return False
         if any(name.startswith(p) for name in names
                for p in self.unite_fail_prefixes):
             return False
@@ -897,6 +904,19 @@ def test_fake_aedt_pad_falls_back_when_unite_fails():
     pads = [n for n in modeler.objs if n.startswith("pad_u") and "__" not in n]
     assert len(pads) == 10, sorted(modeler.objs)
     assert not [n for n in modeler.objs if n.startswith("pad_u") and "__" in n]
+
+
+def test_fake_aedt_accepts_unite_renamed_result():
+    """pyaedt unite 返回 False/新名字时，按存活对象接受合并结果，不误回退。"""
+    modeler = _FakeModeler()
+    modeler.unite_rename_prefixes = ("etch_u0_cbit",)
+    summary = _live_render(modeler)
+    assert summary["failures"] == [], summary["failures"]
+    assert summary["cbit_etch_recipe"] is True
+    assert summary["n_cbit_recipe_instances"] == 10
+    # 合并结果用了新名字；工具在 subtract 后按默认路径被清理，查 subtract 列表。
+    assert "etch_u0_cbit_united" in modeler.subtract_tools["ground_C_chip"]
+    assert not [n for n in modeler.objs if n.startswith("etch_u0_cbit__")]
 
 
 def test_keep_etch_merges_cbit_tools_into_group_name():

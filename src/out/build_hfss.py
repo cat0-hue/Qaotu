@@ -5106,6 +5106,7 @@ def _build_cbit_etch_recipe(hfss, inst: dict, prims: list[dict]) -> str:
                 raise CbitRecipeError(
                     f"{inst['name']}: 图元 {prim['name']} 建面失败")
             created.append(made)
+        before = set(_all_object_names(hfss))
         try:
             ok = modeler.unite(created)
         except Exception as exc:                        # noqa: BLE001
@@ -5113,10 +5114,27 @@ def _build_cbit_etch_recipe(hfss, inst: dict, prims: list[dict]) -> str:
                 f"{inst['name']}: unite 异常 {type(exc).__name__}: {exc}") from exc
         alive = set(_all_object_names(hfss))
         leftovers = [n for n in created[1:] if n in alive]
-        if not ok or leftovers or created[0] not in alive:
+        survivors = [n for n in created if n in alive]
+        new_names = sorted(alive - before)
+        # pyaedt 的 unite 返回值和/或结果对象名在不同 AEDT 版本下不一致：
+        # 成功时可能是 True/None，结果也可能不沿用第一个对象的名字。以对象
+        # 存活关系判断，而不是只信返回值。
+        result = None
+        if not leftovers:
+            if created[0] in alive:
+                result = created[0]
+            elif len(survivors) == 1:
+                result = survivors[0]
+            elif not survivors and len(new_names) == 1:
+                result = new_names[0]
+        if result is None:
             raise CbitRecipeError(
-                f"{inst['name']}: unite 失败，残留 {leftovers[:3]}")
-        return created[0]
+                f"{inst['name']}: unite 失败，残留 {leftovers[:3]}，"
+                f"存活 {survivors[:3]}，新对象 {new_names[:3]}")
+        if not ok:
+            print(f"[cbit] {inst['name']}: unite 返回 {ok!r}，按合并结果 "
+                  f"{result} 继续", flush=True)
+        return result
     except CbitRecipeError:
         _cbit_delete_created(modeler, created)
         raise
