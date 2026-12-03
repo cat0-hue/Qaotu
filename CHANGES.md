@@ -1,5 +1,24 @@
 # 变更说明
 
+## 2026-12-03 门禁分组与表示结构门禁
+
+- `tests/run_all.py` 新增 `GROUPS` 与 `CHANGE_GROUPS`：
+  - `--group native etch` 只跑指定组；`--list-groups` 列组；
+  - `--changed` 按当前工作树改动路径选组，未匹配的代码改动回退全量，
+    只改 `docs/` 跳过；
+  - 新增 `test_structure_representation` 到 `QUICK`（共 25 个快套件）。
+- 新增 `tests/test_structure_representation.py`：只锁实例表示结构，
+  不锁数值。
+  - `segments`：id/kind/role 顺序、`already_radiused`；
+  - `sheets`：name/member/subtract、逐段类型顺序；
+  - `local_contours`：row/subtract、环数、每个环的外环/内环顶点数；
+  - 三份默认交付的 golden；值变化（平移、改宽）不触发；
+    拆线、弧换线、`sheets` 重排、`local_contours` 换 `sheets` 都必须红。
+- `tests/test_suite_registry.py` 增加归组检查：组只能引用已注册套件、
+  每个套件至少归一组、`CHANGE_GROUPS` 只引用已定义组、路径选择符合预期。
+- 新增 `docs/netlist-path/19-gate-groups.md`，记录“改动 → 组 → 套件”。
+- 默认交付、渲染计划和三份哈希不变。
+
 ## 2026-12-03 特征点重算离线层（O-F1/F2/F3）
 
 - 新增 `src/exporters/feature_recompute.py`：从实例参数/几何重算网表

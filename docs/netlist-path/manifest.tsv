@@ -46,4 +46,5 @@
 文档	docs/netlist-path/14-bridge-cache.md	桥布局缓存	—	本文档	key/存储/命中/验证
 文档	docs/netlist-path/15-contract-v2.md	合同 v2 设计	—	本文档	声明式器件/原生扫参/规则清单
 文档	docs/netlist-path/16-modeling-inventory.md	建模清单	—	本文档	12 个部分的网表形态/AEDT 操作/实测点数/迁移优先级
+文档	docs/netlist-path/19-gate-groups.md	门禁分组	—	本文档	改动类型→组/表示结构门禁/--changed
 工具	docs/netlist-path/inspect_netlist.py	离线检查器	—	本文档	合同 + 计划 + 构造摘要
