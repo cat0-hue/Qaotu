@@ -1,5 +1,32 @@
 # 变更说明
 
+## 2026-12-03 Cbit 蚀刻原生图元配方：渲染端 opt-in，失败整组回退
+
+- `out/build_hfss.py` 新增 `--cbit-etch-primitives`（默认关）。开启时每颗
+  Cbit 的蚀刻在实例相对 CS 里建 1 个 raw `CreateCircle`
+  （`r=r_pad+gap`）+ 2 个圆角矩形 polyline（横臂
+  `(bar_length+2gap)×(bar_width+2gap)` 圆角 `fillet+gap`；脖子
+  `(feed_width+2gap)×(neck_length+2gap)` 圆角 `gap`），unite 成一个工具，
+  注册到同一 `etch_group`（u10 为 `etch_C_chip`）。名字沿用 raw 轮廓的
+  `etch_<实例>`，`--keep-etch` 仍按组并成 `etch_C_chip`。
+- 图元配方在 `build_hfss.py` 内是自包含副本（单文件拷到建模机，不 import
+  Qaotu），与 `toolbox_metal/cbit_pad_recipe.py` 由测试逐项对照。
+- 运行时验收：对网表 `local_contours.etch` 的 1,215 点环逐点算三个图元
+  并集的 SDF 最大偏差（≤0.05 µm），并比较 `cbit_gap_CD` 解析点与网表
+  `features` 的最近距离（≤0.01 µm），纯标准库、不依赖 Shapely。u10 实测
+  最大偏差 `0.016157 µm`、特征点差 `1.69e-7 µm`，10 颗全部通过。
+- 参数漂移、`CreateCircle`/圆角矩形建面失败、unite 失败、`--raw-etch` 或
+  合并组 provenance 不一致，都整组回退现有 528 点合并轮廓并打印 `[cbit]`
+  原因；不会留下混合几何。
+- 默认路径逐字节不变：不带开关时 `render_plan` 不含 Cbit 步骤、摘要不含
+  Cbit 计数；三份交付网表哈希、571 座桥、100 片构造、82 个 C 片倒角不变。
+- 测试 `tests/test_cbit_pad_recipe.py` 新增：build_hfss 副本 parity、运行时
+  验收复算、参数漂移回退、dry-run 计划、假 AEDT（CreateCircle / polyline /
+  unite 各 10 组）、建圆失败回退、unite 失败回退、`--keep-etch` 组名合并。
+- 内网验证交付物：`src/out/_verify/scratch/cbit-wire/u1_cbit.json`
+  （1 单元，`--lengths 4.247899mm --coupling-lengths 200um`，普通导出，
+  无 `native_sweep`），未连 AEDT。
+
 ## 2026-12-02 原生扫参：CreateCircle 参数补单位
 
 - `_raw_create_circle` 的 `XCenter/YCenter/ZCenter/Radius` 改为带 `um` 的

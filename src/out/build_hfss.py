@@ -102,6 +102,7 @@ CONFIG = {
     "fillet_probe": False,
     "color": True,
     "nonmodel": False,
+    "cbit_etch_primitives": False,
 }
 
 AIR_PAD_UM = 1500.0
@@ -1944,6 +1945,22 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
             "note": "local 配方在各自实例位置就地建；global 桥配方在 bridges 步建；"
                     "之后仍 subtract → unite → fillet → PEC",
         }
+    cbit_plan = cbit_etch_recipe_plan(
+        data, enabled=bool((cfg or {}).get("cbit_etch_primitives")),
+        raw_etch=bool((cfg or {}).get("raw_etch")))
+    cbit_step = None
+    if cbit_plan["use"]:
+        cbit_step = {
+            "op": "cbit_etch_primitives",
+            "method": "circle_and_rounded_rectangles",
+            "instances": len(cbit_plan["instances"]),
+            "primitives": sum(len(it["prims"]) for it in cbit_plan["instances"]),
+            "etch_group": cbit_plan["group"],
+            "max_deviation_um": cbit_plan["max_deviation_um"],
+            "feature_delta_um": cbit_plan["feature_delta_um"],
+            "note": "每颗 Cbit 1 圆 + 2 圆角矩形在实例 CS 建、unite 成一个 "
+                    "subtract 工具；验收或建面失败整组回退合并轮廓",
+        }
     steps = [
         {"op": "construct_segments",
          "method": "constructive",
@@ -1984,6 +2001,11 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
     if native_step is not None:
         # 图元配方在 subtract 之前建；默认路径不插入该步。
         steps.insert(2, native_step)
+    if cbit_step is not None:
+        # Cbit 图元也在 subtract 之前建；与 native 同时开启时排在 native 之后。
+        idx = next(i for i, s in enumerate(steps)
+                   if s.get("op") == "subtract_etches")
+        steps.insert(idx, cbit_step)
     bridge_step = next(s for s in steps if s.get("op") == "bridges")
     if not native_build:
         # 默认计划保持原样：不出现 native 键，note 也不提 native。
@@ -2009,8 +2031,9 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
         "merged_etch": {
             "mode": "prefer_merged" if merged_groups else "raw",
             "groups": len(merged_groups),
-            "surfaces": sum(len(g.get("merged_surfaces") or [])
-                            for g in merged_groups if g.get("status") == "ok"),
+            "surfaces": (sum(len(g.get("merged_surfaces") or [])
+                             for g in merged_groups if g.get("status") == "ok")
+                         - (len(cbit_plan["instances"]) if cbit_step else 0)),
             "circles": len(circle_sheets),
             "circle_sheets": [{"name": s["name"],
                                "center": s["circle"]["center"],
@@ -2024,6 +2047,10 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
     }
     if native_step is not None:
         result["native_build"] = native_step
+    if cbit_step is not None:
+        result["cbit_etch"] = cbit_step
+        result["merged_etch"]["cbit_recipe_instances"] = len(
+            cbit_plan["instances"])
     return result
 
 
@@ -4391,6 +4418,401 @@ def merged_etch_plan(netlist: dict, raw_etch: bool = False):
     return True, sheets, drop, failures
 
 
+# =====================================================================
+# Cbit 蚀刻原生图元配方（自包含副本，opt-in）
+#
+# 与 Qaotu/src/toolbox_metal/cbit_pad_recipe.py 由 parity 测试逐项对照。
+# 本文件要能单文件拷到建模机运行，不能 import Qaotu。默认路径不调用本段：
+# 只有 --cbit-etch-primitives 才把每颗 Cbit 的蚀刻换成
+#
+#   * 圆 ``r = r_pad + gap``（raw CreateCircle）；
+#   * 横臂圆角矩形 ``(bar_length+2gap) × (bar_width+2gap)``，圆角 ``fillet+gap``；
+#   * 脖子圆角矩形 ``(feed_width+2gap) × (neck_length+2gap)``，圆角 ``gap``。
+#
+# 三个图元在实例相对 CS 里建、unite 成一个工具，注册到同一 ``etch_group``。
+# 验收线不过、AEDT 建面/unite 失败，都整组回退现有 merged_etches 轮廓并
+# 打印原因；不得静默改几何。验收用三个图元的并集 SDF 对网表 ``etch``
+# 局部环逐点求距，不需要 Shapely。
+# =====================================================================
+
+CBIT_RECIPE_MAX_DEVIATION_UM = 0.05
+CBIT_RECIPE_MAX_FEATURE_DELTA_UM = 0.01
+
+#: 与 qlibrary/cbit.py 的默认几何一致（单位 µm）。网表只带 r_pad/gap/
+#: feed_width/neck_fillet 四个可覆盖参数；其余按默认值建，由验收逐点比对
+#: 实际轮廓兜底——参数被改过就过不了偏差线，整组回退。
+CBIT_RECIPE_DEFAULTS = dict(
+    r_pad=55.0,
+    gap=5.0,
+    bar_width=12.0,
+    bar_length=250.0,
+    feed_width=10.0,
+    neck_length=20.0,
+    fillet=1.5,
+    gap_fillet=1.5,
+    neck_fillet=1.5,
+)
+
+
+class CbitRecipeError(RuntimeError):
+    """Cbit 图元配方建面失败；调用方整组回退合并轮廓。"""
+
+
+def _cbit_line(p0, p1):
+    return {"type": "line", "p0": [float(p0[0]), float(p0[1])],
+            "p1": [float(p1[0]), float(p1[1])]}
+
+
+def _cbit_arc(center, radius, a0_deg, a1_deg, ccw=True):
+    return {"type": "arc", "c": [float(center[0]), float(center[1])],
+            "r": float(radius),
+            "a0": math.radians(float(a0_deg)),
+            "a1": math.radians(float(a1_deg)),
+            "ccw": bool(ccw)}
+
+
+def _cbit_etch_primitives(r_pad: float = CBIT_RECIPE_DEFAULTS["r_pad"],
+                          gap: float = CBIT_RECIPE_DEFAULTS["gap"],
+                          bar_width: float = CBIT_RECIPE_DEFAULTS["bar_width"],
+                          bar_length: float = CBIT_RECIPE_DEFAULTS["bar_length"],
+                          feed_width: float = CBIT_RECIPE_DEFAULTS["feed_width"],
+                          neck_length: float = CBIT_RECIPE_DEFAULTS["neck_length"],
+                          fillet: float = CBIT_RECIPE_DEFAULTS["fillet"],
+                          gap_fillet: float = CBIT_RECIPE_DEFAULTS["gap_fillet"],
+                          neck_fillet: float = CBIT_RECIPE_DEFAULTS["neck_fillet"]) -> list[dict]:
+    """3 个原生图元（实例局部坐标，µm）：圆 + 横臂圆角矩形 + 脖子圆角矩形。"""
+    positive = dict(r_pad=r_pad, gap=gap, bar_width=bar_width,
+                    bar_length=bar_length, feed_width=feed_width,
+                    neck_length=neck_length)
+    bad = [name for name, value in positive.items() if not float(value) > 0]
+    if bad:
+        raise ValueError(f"Cbit 图元配方参数必须为正：{bad}")
+    bad = [name for name, value in (("fillet", fillet),
+                                    ("gap_fillet", gap_fillet),
+                                    ("neck_fillet", neck_fillet))
+           if float(value) < 0]
+    if bad:
+        raise ValueError(f"Cbit 图元配方圆角不能为负：{bad}")
+
+    bar_size = [bar_length + 2.0 * gap, bar_width + 2.0 * gap]
+    bar_radius = fillet + gap
+    if bar_radius > 0.5 * min(bar_size):
+        raise ValueError(
+            f"横臂圆角 {bar_radius} µm 超过半宽/半高 {bar_size}，图元退化")
+
+    neck_size = [feed_width + 2.0 * gap, neck_length + 2.0 * gap]
+    neck_radius = gap
+    if neck_radius > 0.5 * min(neck_size):
+        raise ValueError(
+            f"脖子圆角 {neck_radius} µm 超过半宽/半高 {neck_size}，图元退化")
+
+    neck_center = [0.0, -(r_pad + 0.5 * neck_length)]
+    outer_r = r_pad + gap
+    neck_top_y = neck_center[1] + 0.5 * neck_size[1]
+    if 0.5 * neck_size[0] >= outer_r:
+        raise ValueError("脖子半宽已达到/超过蚀刻圆半径，C/D 交点不存在")
+    if math.hypot(0.5 * neck_size[0], neck_top_y) >= outer_r:
+        raise ValueError("脖子顶角已露出蚀刻圆；该参数组合需要重新推导图元配方")
+
+    return [
+        {"type": "circle", "name": "etch_pad",
+         "center": [0.0, 0.0], "r": outer_r},
+        {"type": "rounded_rectangle", "name": "etch_bar",
+         "center": [0.0, 0.0], "size": bar_size,
+         "corner_radius": bar_radius},
+        {"type": "rounded_rectangle", "name": "etch_neck",
+         "center": neck_center, "size": neck_size,
+         "corner_radius": neck_radius},
+    ]
+
+
+def _cbit_translate_segments(segs, dx: float, dy: float) -> list[dict]:
+    out = []
+    for seg in segs:
+        if seg["type"] == "line":
+            out.append(_cbit_line((seg["p0"][0] + dx, seg["p0"][1] + dy),
+                                  (seg["p1"][0] + dx, seg["p1"][1] + dy)))
+        else:
+            out.append(_cbit_arc((seg["c"][0] + dx, seg["c"][1] + dy),
+                                 seg["r"], math.degrees(seg["a0"]),
+                                 math.degrees(seg["a1"]), seg["ccw"]))
+    return out
+
+
+def _cbit_rounded_rect_segments(prim: dict) -> list[dict]:
+    """圆角矩形 → 闭合的直线/圆弧段，可直接交给 ``_create_arc_ring``。"""
+    if prim.get("type") != "rounded_rectangle":
+        raise ValueError(f"不是 rounded_rectangle 图元：{prim.get('type')!r}")
+    cx, cy = prim["center"]
+    hw = 0.5 * float(prim["size"][0])
+    hh = 0.5 * float(prim["size"][1])
+    rad = float(prim["corner_radius"])
+    if rad <= 0:
+        pts = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]
+        segs = [_cbit_line(pts[i], pts[(i + 1) % 4]) for i in range(4)]
+    else:
+        if rad > min(hw, hh):
+            raise ValueError(f"圆角 {rad} 超过半宽/半高 {hw},{hh}")
+        kx, ky = hw - rad, hh - rad
+        segs = [
+            _cbit_line((-kx, -hh), (kx, -hh)),
+            _cbit_arc((kx, -ky), rad, -90.0, 0.0),
+            _cbit_line((hw, -ky), (hw, ky)),
+            _cbit_arc((kx, ky), rad, 0.0, 90.0),
+            _cbit_line((kx, hh), (-kx, hh)),
+            _cbit_arc((-kx, ky), rad, 90.0, 180.0),
+            _cbit_line((-hw, ky), (-hw, -ky)),
+            _cbit_arc((-kx, -ky), rad, 180.0, 270.0),
+        ]
+    if abs(cx) > 1e-15 or abs(cy) > 1e-15:
+        segs = _cbit_translate_segments(segs, cx, cy)
+    return segs
+
+
+def _cbit_feature_points(r_pad: float, feed_width: float,
+                         gap: float) -> list[tuple[float, float]]:
+    """``cbit_gap_CD`` 的两个解析角点（实例局部坐标）。"""
+    hg = 0.5 * float(feed_width) + float(gap)
+    outer_r = float(r_pad) + float(gap)
+    if hg >= outer_r:
+        raise ValueError("脖子侧边已达到/超过蚀刻圆半径，C/D 交点不存在")
+    yg = -math.sqrt(max(outer_r ** 2 - hg * hg, 0.0))
+    return [(-hg, yg), (hg, yg)]
+
+
+def _cbit_primitive_sdf(x: float, y: float, prim: dict) -> float:
+    """有符号距离：圆用解析式，圆角矩形用标准 rounded-box SDF。"""
+    cx, cy = prim["center"]
+    if prim["type"] == "circle":
+        return math.hypot(x - cx, y - cy) - float(prim["r"])
+    hw = 0.5 * float(prim["size"][0])
+    hh = 0.5 * float(prim["size"][1])
+    rad = float(prim["corner_radius"])
+    qx = abs(x - cx) - (hw - rad)
+    qy = abs(y - cy) - (hh - rad)
+    outside = math.hypot(max(qx, 0.0), max(qy, 0.0))
+    inside = min(max(qx, qy), 0.0)
+    return outside + inside - rad
+
+
+def _cbit_recipe_params(inst: dict) -> dict:
+    """网表实例 → 配方参数；只覆盖网表实际携带的可变参数。"""
+    params = dict(CBIT_RECIPE_DEFAULTS)
+    for key in ("r_pad", "feed_width", "gap"):
+        value = inst.get(f"{key}_um")
+        if value is None:
+            raise CbitRecipeError(f"{inst.get('name')}: 缺 {key}_um")
+        params[key] = float(value)
+    if inst.get("neck_fillet_um") is not None:
+        params["neck_fillet"] = float(inst["neck_fillet_um"])
+    return params
+
+
+def _cbit_recipe_check(inst: dict, prims: list[dict],
+                       features_by_owner: dict) -> dict:
+    """图元配方对网表 ``etch`` 局部环的验收（纯标准库）。
+
+    最大偏差取并集 SDF 在每个轮廓点上的绝对值；特征点差取
+    ``cbit_gap_CD`` 解析点与网表 ``features`` 的最近距离（世界坐标）。
+    """
+    name = str(inst.get("name"))
+    rows = [r for r in inst.get("local_contours") or [] if r.get("row") == "etch"]
+    rings = (rows[0].get("local_rings") if rows else None) or []
+    ring = (rings[0].get("exterior") if rings else None) or []
+    if len(ring) < 3:
+        return {"pass": False, "max_deviation_um": float("inf"),
+                "feature_delta_um": float("inf"),
+                "reasons": [f"{name}: 缺 etch 局部轮廓，无法验收"]}
+
+    worst = 0.0
+    for point in ring:
+        x, y = float(point[0]), float(point[1])
+        worst = max(worst, abs(min(_cbit_primitive_sdf(x, y, p) for p in prims)))
+
+    reasons = []
+    if not math.isfinite(worst) or worst > CBIT_RECIPE_MAX_DEVIATION_UM:
+        reasons.append(
+            f"{name}: 图元 vs 蚀刻轮廓最大偏差 {worst:.6g} µm > "
+            f"{CBIT_RECIPE_MAX_DEVIATION_UM} µm")
+
+    feature_delta = 0.0
+    got = features_by_owner.get(name) or []
+    if got:
+        params = _cbit_recipe_params(inst)
+        local = _cbit_feature_points(params["r_pad"], params["feed_width"],
+                                     params["gap"])
+        ang, ox, oy = _inst_frame(inst)
+        th = math.radians(ang)
+        ca, sa = math.cos(th), math.sin(th)
+        for x, y in local:
+            wx = ox + x * ca - y * sa
+            wy = oy + x * sa + y * ca
+            feature_delta = max(
+                feature_delta, min(math.hypot(wx - gx, wy - gy)
+                                   for gx, gy in got))
+        if not math.isfinite(feature_delta) \
+                or feature_delta > CBIT_RECIPE_MAX_FEATURE_DELTA_UM:
+            reasons.append(
+                f"{name}: cbit_gap_CD 特征点差 {feature_delta:.6g} µm > "
+                f"{CBIT_RECIPE_MAX_FEATURE_DELTA_UM} µm")
+
+    return {"pass": not reasons, "max_deviation_um": worst,
+            "feature_delta_um": feature_delta, "reasons": reasons}
+
+
+def cbit_etch_recipe_plan(netlist: dict, enabled: bool = False,
+                          raw_etch: bool = False) -> dict:
+    """检查能否用 Cbit 图元配方替换 C 组合并轮廓；不改任何状态。
+
+    只有 ``enabled``、``merged_etches`` 的 C 组可用、provenance 恰是这些
+    Cbit 的 ``etch_<name>``、面数与实例数一致、每颗 Cbit 逐点验收通过，
+    才返回 ``use=True``。任何一条不过都返回 ``use=False`` 和原因。
+    """
+    plan = {"use": False, "instances": [], "by_owner": {}, "group": None,
+            "chip": None, "reasons": [], "max_deviation_um": None,
+            "feature_delta_um": None}
+    if not enabled:
+        return plan
+    if raw_etch:
+        plan["reasons"].append("--raw-etch 指定原始轮廓，不启用图元配方")
+        return plan
+    cbits = [i for i in netlist.get("instances") or []
+             if str(i.get("kind")) == "cbit"]
+    if not cbits:
+        plan["reasons"].append("网表没有 cbit 实例")
+        return plan
+    groups = {str(i.get("etch_group") or "") for i in cbits}
+    if len(groups) != 1 or "" in groups:
+        plan["reasons"].append(f"cbit 的 etch_group 不唯一：{sorted(groups)}")
+        return plan
+    gname = groups.pop()
+    group = next((g for g in merged_etch_groups(netlist)
+                  if str(g.get("group")) == gname), None)
+    if group is None:
+        plan["reasons"].append(f"merged_etches 缺 {gname}")
+        return plan
+    if group.get("status") != "ok":
+        plan["reasons"].append(f"merged_etch {gname} status={group.get('status')}")
+        return plan
+    prov = {str(n) for n in group.get("provenance") or []}
+    expect = {f"etch_{c['name']}" for c in cbits}
+    if prov != expect:
+        plan["reasons"].append(
+            f"{gname} provenance 与 cbit 轮廓不一致：多 {sorted(prov - expect)} "
+            f"缺 {sorted(expect - prov)}")
+        return plan
+    surfaces = group.get("merged_surfaces") or []
+    if len(surfaces) != len(cbits):
+        plan["reasons"].append(
+            f"{gname} 面数 {len(surfaces)} != cbit 数 {len(cbits)}")
+        return plan
+    chips = {str(c.get("chip")) for c in cbits}
+    if len(chips) != 1:
+        plan["reasons"].append(f"cbit 分属多片芯片：{sorted(chips)}")
+        return plan
+    if group.get("chip") is not None and str(group.get("chip")) not in chips:
+        plan["reasons"].append(
+            f"{gname} chip={group.get('chip')} 与 cbit 芯片 {sorted(chips)} 不一致")
+        return plan
+    gz = float(group.get("z_um", 0.0))
+    bad_z = [str(c.get("name")) for c in cbits
+             if abs(float(c.get("z_um", 0.0)) - gz) > 1e-9]
+    if bad_z:
+        plan["reasons"].append(f"cbit z 与 {gname} 不一致：{bad_z}")
+        return plan
+
+    features_by_owner: dict[str, list[tuple[float, float]]] = {}
+    for f in netlist.get("features") or []:
+        if f.get("class") == "cbit_gap_CD":
+            xy = f.get("xy") or (0.0, 0.0)
+            features_by_owner.setdefault(str(f.get("owner")), []).append(
+                (float(xy[0]), float(xy[1])))
+
+    entries = []
+    for c in cbits:
+        try:
+            params = _cbit_recipe_params(c)
+            prims = _cbit_etch_primitives(**params)
+        except (ValueError, CbitRecipeError) as exc:
+            plan["reasons"].append(f"{c.get('name')}: {exc}")
+            return plan
+        check = _cbit_recipe_check(c, prims, features_by_owner)
+        if not check["pass"]:
+            plan["reasons"].extend(check["reasons"])
+            return plan
+        entries.append({"name": str(c["name"]), "inst": c, "params": params,
+                        "prims": prims, "check": check})
+
+    plan.update(
+        use=True, group=gname, chip=chips.pop(), instances=entries,
+        by_owner={e["name"]: e for e in entries},
+        max_deviation_um=max(e["check"]["max_deviation_um"] for e in entries),
+        feature_delta_um=max(e["check"]["feature_delta_um"] for e in entries))
+    return plan
+
+
+def _cbit_delete_created(modeler, names) -> None:
+    """逐个删除建了一半的图元；对象已被布尔消耗时忽略该名字。"""
+    for name in names:
+        if not name:
+            continue
+        try:
+            modeler.delete([name])
+        except Exception:                               # noqa: BLE001
+            pass
+
+
+def _build_cbit_etch_recipe(hfss, inst: dict, prims: list[dict]) -> str:
+    """在实例 CS 里建 1 圆 + 2 圆角矩形并 unite，返回工具对象名。
+
+    任一图元建不出或 unite 后残留，删掉本次已建对象并抛 CbitRecipeError。
+    """
+    modeler = hfss.modeler
+    base = f"etch_{inst['name']}"
+    created: list[str] = []
+    try:
+        disk = prims[0]
+        made = _create_circle_ring(
+            modeler, base, {"center": disk["center"], "radius": disk["r"]}, 0.0)
+        if made is None:
+            raise CbitRecipeError(f"{inst['name']}: CreateCircle 失败")
+        created.append(made)
+        for prim in prims[1:]:
+            name = f"{base}__{prim['name']}"
+            made = _create_arc_ring(
+                modeler, name, _cbit_rounded_rect_segments(prim), 0.0)
+            if made is None:
+                raise CbitRecipeError(
+                    f"{inst['name']}: 圆角矩形 {prim['name']} 建面失败")
+            created.append(made)
+        try:
+            ok = modeler.unite(created)
+        except Exception as exc:                        # noqa: BLE001
+            raise CbitRecipeError(
+                f"{inst['name']}: unite 异常 {type(exc).__name__}: {exc}") from exc
+        alive = set(_all_object_names(hfss))
+        leftovers = [n for n in created[1:] if n in alive]
+        if not ok or leftovers or created[0] not in alive:
+            raise CbitRecipeError(
+                f"{inst['name']}: unite 失败，残留 {leftovers[:3]}")
+        return created[0]
+    except CbitRecipeError:
+        _cbit_delete_created(modeler, created)
+        raise
+    except Exception as exc:                            # noqa: BLE001
+        _cbit_delete_created(modeler, created)
+        raise CbitRecipeError(
+            f"{inst['name']}: {type(exc).__name__}: {exc}") from exc
+
+
+def _cbit_disable(plan: dict, reason: str) -> dict:
+    """把已通过验收的配方计划改成回退，并保留原因。"""
+    plan = dict(plan)
+    plan["use"] = False
+    plan["reasons"] = list(plan.get("reasons") or []) + [reason]
+    return plan
+
+
 def negative_sheet_counts(netlist: dict, raw_etch: bool = False) -> dict:
     """离线统计负片张数：合并面 + 仍按 raw 建的 sheet。"""
     sheets = construct_sheets(netlist)
@@ -4784,6 +5206,30 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         netlist, raw_etch=bool(cfg.get("raw_etch")))
     if use_merged:
         sheets = [s for s in sheets if s["name"] not in drop_names]
+    cbit_plan = cbit_etch_recipe_plan(
+        netlist, enabled=bool(cfg.get("cbit_etch_primitives")),
+        raw_etch=bool(cfg.get("raw_etch")))
+    cbit_stash = []
+    if cbit_plan["use"]:
+        if not use_merged:
+            cbit_plan = _cbit_disable(cbit_plan, "merged_etches 未启用")
+        else:
+            stash = [s for s in merged_sheets
+                     if str(s.get("etch_group")) == cbit_plan["group"]]
+            if len(stash) != len(cbit_plan["instances"]):
+                cbit_plan = _cbit_disable(
+                    cbit_plan,
+                    f"待替换合并面 {len(stash)} 与 cbit 实例数 "
+                    f"{len(cbit_plan['instances'])} 不一致")
+            else:
+                cbit_stash = stash
+                merged_sheets = [
+                    s for s in merged_sheets
+                    if str(s.get("etch_group")) != cbit_plan["group"]]
+    if cfg.get("cbit_etch_primitives") and not cbit_plan["use"]:
+        print("[cbit] 图元配方不启用，保持当前轮廓："
+              + "；".join(cbit_plan.get("reasons") or ["未通过验收"]),
+              flush=True)
     replicas = replica_plan(netlist)
     targets = feature_fillet_targets(netlist)
     ports = netlist_ports(netlist)
@@ -4817,6 +5263,14 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         "n_bridges_expected": len(bridges),
         "n_bridge_seeds": len({b["segment"] for b in bridges}),
     }
+    if cfg.get("cbit_etch_primitives"):
+        summary.update(
+            cbit_etch_recipe=bool(cbit_plan["use"]),
+            n_cbit_recipe_instances=(len(cbit_plan["instances"])
+                                     if cbit_plan["use"] else 0),
+            n_cbit_recipe_primitives=(
+                sum(len(it["prims"]) for it in cbit_plan["instances"])
+                if cbit_plan["use"] else 0))
     if native_build:
         summary.update(
             native_build=True,
@@ -4834,6 +5288,10 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
             tail = (f"；原生配方 {summary['n_native_recipes']} 个 / 图元 "
                     f"{summary['n_native_primitives']} / 桥板 "
                     f"{summary['n_native_bridge_plates']}")
+        if cbit_plan["use"]:
+            tail += (f"；Cbit 图元 {len(cbit_plan['instances'])} 颗 / "
+                     f"{sum(len(it['prims']) for it in cbit_plan['instances'])} 个"
+                     f"（组 {cbit_plan['group']}）")
         print(f"[render] 离线：{summary['n_sheets']} 张构造片，unite {len(steps)} 步，"
               f"倒角目标 {summary['fillet_targets']}，端口 {len(ports)}，"
               f"桥 {len(bridges)} 座（{summary['n_bridge_seeds']} 颗种子）"
@@ -4884,17 +5342,22 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         native_objects: list[str] = []
         native_bridge_plates = 0
         t_native_local = 0.0
+        cbit_by_owner = cbit_plan["by_owner"] if cbit_plan["use"] else {}
+        cbit_created: list[str] = []
+        cbit_fail_reason = None
         for iname, inst in insts.items():
             if iname in replica_skip:
                 continue                       # 模板建完统一复制，见下面
             group = by_inst.get(iname) or []
             native_recs_here = native_by_owner.get(iname) or []
-            if not group and not native_recs_here:
+            cbit_rec_here = cbit_by_owner.get(iname)
+            if not group and not native_recs_here and not cbit_rec_here:
                 continue
             z = float(inst.get("z_um", (chips.get(inst.get("chip")) or {}).get("z_um", 0.0)))
             # native owner 在非 fresh 会话里可能已有 CS；先查名字再复用，
             # 不拿 SetWCS 试探（缺失名字的 SetWCS 会污染会话）。
-            cs = (_native_instance_cs(hfss, inst, z) if native_recs_here
+            cs = (_native_instance_cs(hfss, inst, z)
+                  if (native_recs_here or cbit_rec_here)
                   else _instance_cs(hfss, inst, z))
             _set_wcs(hfss, cs)
             drawn = (_draw_sheet_list(hfss, group, metals, etches, name_of, failures)
@@ -4904,6 +5367,12 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                 native_objects.extend(_native_build_owner_recipes(
                     hfss, native_recs_here, inst, metals, etches, name_of))
                 t_native_local += time.perf_counter() - tn
+            if cbit_rec_here and cbit_fail_reason is None:
+                try:
+                    cbit_created.append(_build_cbit_etch_recipe(
+                        hfss, inst, cbit_rec_here["prims"]))
+                except CbitRecipeError as exc:
+                    cbit_fail_reason = str(exc)
             if iname in replica_by_template:
                 template_drawn[iname] = drawn
             _set_wcs(hfss, "Global")
@@ -4958,6 +5427,34 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
             print(f"[replica] {grp['group']}: 模板 {tname}，{len(members)} 个成员"
                   f"（回退 {len(missing)} 个）", flush=True)
         summary["n_replica_copies"] = replicated
+        # Cbit 图元：全部建成才登记成 subtract 工具；任一颗失败就删掉已建的，
+        # 把 C 组合并面放回计划，几何与默认路径完全一致。
+        if cbit_plan["use"]:
+            if cbit_fail_reason is None \
+                    and len(cbit_created) != len(cbit_plan["instances"]):
+                cbit_fail_reason = (
+                    f"建出 {len(cbit_created)} 颗 != 应建 "
+                    f"{len(cbit_plan['instances'])} 颗")
+            if cbit_fail_reason is not None:
+                _cbit_delete_created(hfss.modeler, cbit_created)
+                merged_sheets.extend(cbit_stash)
+                print(f"[cbit] 建面失败，回退当前 528 点合并轮廓："
+                      f"{cbit_fail_reason}", flush=True)
+                summary.update(cbit_etch_recipe=False,
+                               n_cbit_recipe_instances=0,
+                               n_cbit_recipe_primitives=0)
+                summary["n_merged_etch"] += len(cbit_stash)
+                summary["n_sheets"] += len(cbit_stash)
+                summary["n_etch"] += len(cbit_stash)
+            else:
+                for obj in cbit_created:
+                    etches.setdefault(cbit_plan["chip"], []).append(
+                        (obj, cbit_plan["group"]))
+                print(f"[cbit] {len(cbit_created)} 颗 Cbit：圆 + 2 圆角矩形 "
+                      f"unite 成 1 个工具，etch_group={cbit_plan['group']}；"
+                      f"验收偏差 {cbit_plan['max_deviation_um']:.6g}µm，"
+                      f"特征点 {cbit_plan['feature_delta_um']:.3g}µm",
+                      flush=True)
         # 合并负片是全局坐标面，按组自带的 z 在 Global 建一张 sheet。
         if merged_sheets:
             _set_wcs(hfss, "Global")
@@ -5426,6 +5923,10 @@ def main(argv=None) -> int:
                     help="相减后保留负片 sheet（默认删除）")
     ap.add_argument("--raw-etch", action="store_true",
                     help="忽略 merged_etches，按原始负片路径构造（A/B 对照/兜底）")
+    ap.add_argument("--cbit-etch-primitives", dest="cbit_etch_primitives",
+                    action="store_true",
+                    help="opt-in：Cbit 蚀刻改用原生图元（圆 + 两个圆角矩形）建，"
+                         "取代 528 点合并轮廓；验收或建面失败整组回退")
     ap.add_argument("--bridges", action="store_true", help="建空气桥")
     ap.add_argument("--color", dest="color", action="store_true", default=True,
                     help="启用对象上色（默认开启）")
@@ -5525,7 +6026,9 @@ def _main_netlist(args) -> int:
                                       "fillet_batch": args.fillet_batch,
                                       "fillet_fast_table": args.fillet_fast_table,
                                       "unite_batch": args.unite_batch,
-                                      "verify_booleans": args.verify_booleans},
+                                      "verify_booleans": args.verify_booleans,
+                                      "cbit_etch_primitives":
+                                          bool(args.cbit_etch_primitives)},
                            with_ports=bool(args.ports), with_bridges=bool(args.bridges),
                            with_substrate=args.substrate, with_airbox=args.airbox,
                            fillet=not args.no_fillet,
@@ -5550,7 +6053,8 @@ def _main_netlist(args) -> int:
                eigen_delta=args.eigen_delta, fillet_batch=args.fillet_batch,
                fillet_fast_table=args.fillet_fast_table,
                unite_batch=args.unite_batch,
-               verify_booleans=args.verify_booleans)
+               verify_booleans=args.verify_booleans,
+               cbit_etch_primitives=bool(args.cbit_etch_primitives))
     if args.solve:
         cfg["solution_type"] = "Eigenmode"
     _own_desktop_cfg(cfg)

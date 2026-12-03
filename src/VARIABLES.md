@@ -132,7 +132,7 @@
 
 | 文件 | 大小 (B) | SHA256 |
 |:--|--:|:--|
-| `build_hfss.py` | 249,499 | `d2b0f372d10159c0bd90a87656b6d99f5fa6703de5e914400e18ed1bb23d5126` |
+| `build_hfss.py` | 272,965 | `fd0f5ef27a8577d9562c9aa400902807cef74ef58aed77a1d88540bee34a6eaf` |
 | `check_model.py` | 8,427 | `C296319E32A95C24A691F7ACA8578FD3F3B6F017B63A4B6BEEECBD571449C3B9` |
 
 正式建模参数：
@@ -141,6 +141,7 @@
 |:--|:--|
 | 输入 | `--netlist u10_netlist.json`（`--json` 已停用） |
 | 倒角 | unite 后按网表特征类，半径 1.5 µm；`--no-fillet` 关闭 |
+| Cbit 图元（opt-in） | `--cbit-etch-primitives`，默认关；验收或建面失败整组回退合并轮廓 |
 | 端口 | `--ports`（Eigenmode 50 Ω 终端） |
 | 求解 | `--solve` |
 | 无桥命令 | `python build_hfss.py --netlist u10_netlist.json --fresh --keep-etch --substrate --airbox --ports --solve` |

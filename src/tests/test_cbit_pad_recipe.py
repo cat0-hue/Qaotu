@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
-"""Cbit 蚀刻原生 pad-offset 图元配方的离线验收（设计机，不连 AEDT）。
-
-原型只做纯几何对比，不改默认导出/渲染：
+"""Cbit 蚀刻原生 pad-offset 图元配方的验收与 opt-in 接线（不连 AEDT）。
 
 * 配方由 ``toolbox_metal/cbit_pad_recipe.py`` 给出（圆 + 两个圆角矩形）；
 * 参考是 u10 网表里 Cbit 的 ``local_contours.etch``（1,215 点未卫生环）与
   ``merged_etches.etch_C_chip``（每面 528 点、10 面）；
 * 验收线：最大偏差 ≤ 0.05 µm，``cbit_gap_CD`` 特征点差 ≤ 0.01 µm；
   不过则 ``select_source`` 明确回退轮廓；
-* 默认三份交付网表哈希与 571 座桥不变，配方没有被接入导出/渲染路径。
+* ``build_hfss.py --cbit-etch-primitives`` 是显式 opt-in：每颗 Cbit 在实例
+  CS 建 1 圆 + 2 圆角矩形、unite 成一个 subtract 工具，注册同一
+  ``etch_group``；默认路径不调用，三份交付网表哈希与 571 座桥不变；
+* 假 AEDT 记录 CreateCircle / 圆角矩形 polyline / unite，并验证建面或
+  unite 失败时整组回退到现有合并轮廓。
 
 用法（Qaotu 工作树根目录）::
 
@@ -16,6 +18,8 @@
 """
 from __future__ import annotations
 
+import copy
+import fnmatch
 import hashlib
 import json
 import math
@@ -24,7 +28,7 @@ from pathlib import Path
 from shapely.geometry import Point, Polygon
 from shapely.ops import unary_union
 
-from Qaotu.src.tests.arch_hooks import run_as_script
+from Qaotu.src.tests.arch_hooks import load_build_hfss, run_as_script
 from Qaotu.src.toolbox_metal import cbit_pad_recipe as CR
 from Qaotu.src.toolbox_metal import cpw
 
@@ -331,27 +335,312 @@ def test_default_delivery_untouched():
     assert seats == 571, f"u10 桥座 {seats} != 571"
 
 
-def test_recipe_not_wired_into_default_paths():
-    """原型只存在于 toolbox_metal，导出/装配/渲染不得引用它。"""
-    needles = ("cbit_pad_recipe",)
-    files = []
+def test_default_render_path_ignores_recipe():
+    """默认路径不调用图元配方；导出/装配/CLI 仍不引用原型模块。"""
     for sub in ("exporters", "designs", "cli"):
-        files.extend((SRC / sub).rglob("*.py"))
-    files.extend([SRC / "spec.py", SRC / "out" / "build_hfss.py",
-                  SRC / "out" / "panel.py", SRC / "out" / "check_model.py"])
-    hits = []
-    for path in files:
-        text = path.read_text(encoding="utf-8")
-        if any(n in text for n in needles):
-            hits.append(str(path.relative_to(HERE)))
-    assert not hits, f"默认路径引用了 Cbit 图元配方原型：{hits}"
+        for path in (SRC / sub).rglob("*.py"):
+            assert "cbit_pad_recipe" not in path.read_text(encoding="utf-8"), (
+                f"{path.relative_to(HERE)} 不应引用 Cbit 图元配方原型")
+    # build_hfss.py 是自包含副本，不能 import Qaotu。
+    text = (SRC / "out" / "build_hfss.py").read_text(encoding="utf-8")
+    assert not any(line.strip().startswith(("import Qaotu", "from Qaotu"))
+                   for line in text.splitlines())
+
+    bh = load_build_hfss()
+    nl = _netlist()
+    assert bh.cbit_etch_recipe_plan(nl)["use"] is False
+    plan = bh.render_plan(nl)
+    assert "cbit_etch" not in plan
+    assert [s["op"] for s in plan["steps"]] == [
+        "construct_segments", "hygiene", "subtract_etches", "unite",
+        "fillet", "ports", "bridges"]
+    assert plan["merged_etch"]["surfaces"] == 20
+    assert "cbit_recipe_instances" not in plan["merged_etch"]
+
+    summary = bh.render_netlist(nl)
+    assert summary["live"] is False
+    assert summary["n_sheets"] == 100
+    assert summary["n_merged_etch"] == 20
+    assert "cbit_etch_recipe" not in summary
 
     # 默认网表仍是两条轮廓：1,215 点原始 etch / 528 点合并面。
-    nl = _netlist()
     inst = _cbit_instances(nl)[0]
     raw_row = next(r for r in inst["local_contours"] if r["row"] == "etch")
     assert len(raw_row["local_rings"][0]["exterior"]) == 1215
     assert len(_merged_c_group(nl)["merged_surfaces"][0]["exterior"]) == 528
+
+
+def test_build_hfss_copy_parity_and_runtime_acceptance():
+    """build_hfss 的自包含副本与原型逐项一致；运行时验收复算偏差/特征点。"""
+    bh = load_build_hfss()
+    assert bh._cbit_etch_primitives(**CR.DEFAULTS) == CR.etch_primitives()
+    for prim in CR.etch_primitives()[1:]:
+        assert bh._cbit_rounded_rect_segments(prim) == \
+            CR.rounded_rect_segments(prim), prim["name"]
+
+    nl = _netlist()
+    plan = bh.cbit_etch_recipe_plan(nl, enabled=True)
+    assert plan["use"], plan["reasons"]
+    metrics = _worst_metrics(nl)
+    features = _feature_delta(nl)
+    assert plan["max_deviation_um"] <= CR.MAX_DEVIATION_UM
+    assert abs(plan["max_deviation_um"]
+               - metrics["raw"]["max_deviation_um"]) < 0.01
+    assert plan["feature_delta_um"] <= CR.MAX_FEATURE_DELTA_UM
+    assert abs(plan["feature_delta_um"]
+               - features["feature_delta_um"]) < 1e-12
+    assert abs(metrics["area_delta_raw_um2"] - 3.4905813624827715) < 1e-9
+
+    sharp = copy.deepcopy(CR.etch_primitives())
+    sharp[1]["corner_radius"] = 0.0
+    sharp[2]["corner_radius"] = 0.0
+    got = bh._cbit_recipe_check(_cbit_instances(nl)[0], sharp, {})
+    assert not got["pass"], got
+    assert got["max_deviation_um"] > CR.MAX_DEVIATION_UM, got
+
+
+def test_opt_in_plan_falls_back_when_instance_params_drift():
+    """网表参数与默认配方不一致时，验收线拦下并回退当前轮廓。"""
+    bh = load_build_hfss()
+    bad = copy.deepcopy(_netlist())
+    _cbit_instances(bad)[0]["r_pad_um"] = 60.0
+    plan = bh.cbit_etch_recipe_plan(bad, enabled=True)
+    assert plan["use"] is False
+    assert plan["reasons"] and "最大偏差" in plan["reasons"][0], plan["reasons"]
+
+    raw = bh.cbit_etch_recipe_plan(bad, enabled=True, raw_etch=True)
+    assert raw["use"] is False and "--raw-etch" in raw["reasons"][0]
+
+
+def test_dry_run_plan_exposes_cbit_step_only_when_enabled():
+    bh = load_build_hfss()
+    nl = _netlist()
+    plan = bh.render_plan(nl, cfg={"cbit_etch_primitives": True})
+    step = plan["cbit_etch"]
+    assert step["instances"] == 10 and step["primitives"] == 30
+    assert step["etch_group"] == "etch_C_chip"
+    ops = [s["op"] for s in plan["steps"]]
+    assert ops.index("cbit_etch_primitives") < ops.index("subtract_etches")
+    assert plan["merged_etch"]["surfaces"] == 10
+    assert plan["merged_etch"]["cbit_recipe_instances"] == 10
+
+
+# ---------------------------------------------------------------- 假 AEDT
+class _Obj:
+    def __init__(self, name):
+        self.name = name
+
+
+class _FakeOeditor:
+    def __init__(self, modeler):
+        self.modeler = modeler
+
+    def CreateCircle(self, arg, attrs):
+        name = attrs[2]
+        self.modeler.history.append(("circle", name))
+        if any(name.startswith(p) for p in self.modeler.fail_circle_prefixes):
+            raise RuntimeError("injected CreateCircle failure")
+        self.modeler.add(name)
+        return name
+
+    def GetMatchedObjectName(self, pattern):
+        return [n for n in self.modeler.objs if fnmatch.fnmatch(n, pattern)]
+
+    def GetChildNames(self, kind):
+        if kind == "CoordinateSystems":
+            return sorted(self.modeler.cs)
+        return []
+
+
+class _FakeModeler:
+    def __init__(self):
+        self.objs: dict[str, _Obj] = {}
+        self.cs = {"Global"}
+        self.wcs = "Global"
+        self.history: list[tuple[str, str]] = []
+        self.unite_calls: list[list[str]] = []
+        self.unite_fail_prefixes: tuple[str, ...] = ()
+        self.fail_circle_prefixes: tuple[str, ...] = ()
+        self.subtract_tools: dict[str, list[str]] = {}
+        self.oeditor = _FakeOeditor(self)
+
+    def add(self, name):
+        self.objs[name] = _Obj(name)
+        return name
+
+    def create_polyline(self, pts, **kwargs):
+        name = kwargs.get("name")
+        self.history.append(("polyline", name))
+        self.add(name)
+        return name
+
+    def create_coordinate_system(self, origin=None, reference_cs=None,
+                                 name=None, mode=None, x_pointing=None,
+                                 y_pointing=None):
+        self.cs.add(name)
+        return name
+
+    def set_working_coordinate_system(self, name):
+        self.wcs = name
+
+    def unite(self, names):
+        names = list(names)
+        self.unite_calls.append(names)
+        if any(name.startswith(p) for name in names
+               for p in self.unite_fail_prefixes):
+            return False
+        for n in names[1:]:
+            self.objs.pop(n, None)
+        return True
+
+    def subtract(self, blank, tools, keep_originals=False):
+        self.subtract_tools[blank] = [
+            t for t in tools if not isinstance(t, (list, tuple))]
+        return True
+
+    def delete(self, names):
+        if isinstance(names, str):
+            names = [names]
+        for n in names:
+            self.objs.pop(n, None)
+
+    def duplicate_along_line(self, names, vector, clones=2,
+                             duplicate_assignment=False):
+        out = []
+        for name in names:
+            for k in range(1, int(clones)):
+                nn = f"{name}__rep{k}"
+                self.add(nn)
+                out.append(nn)
+        return out
+
+    @property
+    def object_names(self):
+        return list(self.objs)
+
+
+class _FakeDesign:
+    def __init__(self):
+        self.pec = None
+
+    def GetModule(self, name):
+        return self
+
+    def AssignPerfectE(self, args):
+        self.pec = args
+
+
+class _FakeHfss:
+    def __init__(self, modeler):
+        self.modeler = modeler
+        self.odesign = _FakeDesign()
+
+
+def _renderable(data: dict) -> dict:
+    """去掉 unite 组，假 AEDT 只验证 Cbit 图元与构造/回退段。"""
+    data = copy.deepcopy(data)
+    data.setdefault("splice", {})["merge_groups"] = []
+    return data
+
+
+def _live_render(modeler, cfg=None):
+    bh = load_build_hfss()
+    summary = bh.render_netlist(
+        _renderable(_netlist()), cfg=dict(cfg or {}, cbit_etch_primitives=True),
+        hfss=_FakeHfss(modeler), with_ports=False, with_bridges=False,
+        fillet=False)
+    return summary
+
+
+def test_fake_aedt_builds_one_primitive_group_per_cbit():
+    bh = load_build_hfss()
+    modeler = _FakeModeler()
+    summary = _live_render(modeler)
+    assert summary["failures"] == [], summary["failures"]
+    assert summary["cbit_etch_recipe"] is True
+    assert summary["n_cbit_recipe_instances"] == 10
+    assert summary["n_cbit_recipe_primitives"] == 30
+
+    for i in range(10):
+        base = f"etch_u{i}_cbit"
+        circles = [n for kind, n in modeler.history
+                   if kind == "circle" and n == base]
+        rects = [n for kind, n in modeler.history
+                 if kind == "polyline" and n.startswith(base + "__")]
+        unites = [c for c in modeler.unite_calls if c and c[0] == base]
+        assert len(circles) == 1, (i, circles)
+        assert len(rects) == 2, (i, rects)
+        assert len(unites) == 1 and len(unites[0]) == 3, (i, unites)
+
+    # C 组合并面不再建；Cbit 的 10 个工具进 C_chip 的 subtract 列表。
+    assert not [n for kind, n in modeler.history
+                if kind == "polyline" and n.startswith("etch_C_chip")]
+    tools = modeler.subtract_tools["ground_C_chip"]
+    got = sorted(t for t in tools if t.startswith("etch_u") and t.endswith("_cbit"))
+    assert got == sorted(f"etch_u{i}_cbit" for i in range(10)), got
+    assert bh._cbit_etch_primitives() == CR.etch_primitives()
+
+
+def test_fake_aedt_falls_back_when_create_circle_fails():
+    modeler = _FakeModeler()
+    modeler.fail_circle_prefixes = ("etch_u0_cbit",)
+    summary = _live_render(modeler)
+    assert summary["failures"] == [], summary["failures"]
+    assert summary["cbit_etch_recipe"] is False
+    assert summary["n_cbit_recipe_instances"] == 0
+    # 回退路径建了 C 组合并轮廓。
+    c_sheets = [n for kind, n in modeler.history
+                if kind == "polyline" and n.startswith("etch_C_chip")]
+    assert c_sheets, "回退时没有建 C 组合并轮廓"
+    # 没有残留半成品图元。
+    assert not [n for n in modeler.objs if "__" in n and n.startswith("etch_u")]
+
+
+def test_fake_aedt_falls_back_when_unite_fails():
+    modeler = _FakeModeler()
+    modeler.unite_fail_prefixes = ("etch_u0_cbit",)
+    summary = _live_render(modeler)
+    assert summary["failures"] == [], summary["failures"]
+    assert summary["cbit_etch_recipe"] is False
+    c_sheets = [n for kind, n in modeler.history
+                if kind == "polyline" and n.startswith("etch_C_chip")]
+    assert c_sheets, "unite 失败后没有建 C 组合并轮廓"
+    assert not [n for n in modeler.objs if "__" in n and n.startswith("etch_u")]
+
+
+def test_keep_etch_merges_cbit_tools_into_group_name():
+    """--keep-etch：10 个 Cbit 工具按 etch_group 并成 etch_C_chip。"""
+    bh = load_build_hfss()
+    names = [f"etch_u{i}_cbit" for i in range(10)]
+
+    class _KeepModeler:
+        def __init__(self):
+            self.objs = {n: _Obj(n) for n in names}
+            self.united = []
+
+        def unite(self, items):
+            items = list(items)
+            self.united.append(items)
+            for n in items[1:]:
+                self.objs.pop(n, None)
+            return True
+
+        def __getitem__(self, name):
+            return next(o for o in self.objs.values() if o.name == name)
+
+    class _KeepHfss:
+        def __init__(self, modeler):
+            self.modeler = modeler
+
+    modeler = _KeepModeler()
+    failures = []
+    out = bh._merge_kept_etches(
+        _KeepHfss(modeler), "C_chip",
+        [(n, "etch_C_chip") for n in names], failures)
+    assert out == ["etch_C_chip"], out
+    assert not failures, failures
+    assert len(modeler.united) == 1 and len(modeler.united[0]) == 10
+    assert {o.name for o in modeler.objs.values()} == {"etch_C_chip"}
 
 
 if __name__ == "__main__":

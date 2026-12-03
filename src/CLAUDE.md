@@ -71,7 +71,12 @@ python check_model.py
 - `out/*netlist*.json` are generated deliverables; never hand-edit them. Static files in `out/`: `build_hfss.py`, `check_model.py`, `panel.py`, `建模助手.bat`.
 - `TURN_FILLET=25 µm` is the waveguide bend radius, not the 1.5 µm fillet.
 - Fillet policy: fillet is declared as feature classes in the netlist `splice.fillet`; the renderer applies it after unite. PF A/B and Cbit A/B stay geometry-side.
-- Cbit 蚀刻图元配方原型在 `toolbox_metal/cbit_pad_recipe.py`：圆 + 两个圆角矩形，**opt-in**，未接入导出/渲染；离线验收见 `tests/test_cbit_pad_recipe.py`（最大偏差 ≤0.05 µm、`cbit_gap_CD` 特征点差 ≤0.01 µm，不过回退现有 528 点轮廓）。
+- Cbit 蚀刻图元配方在 `toolbox_metal/cbit_pad_recipe.py`（原型）与
+  `out/build_hfss.py`（自包含副本）：`build --cbit-etch-primitives` 才启用，
+  默认仍是 528 点合并轮廓。每颗 Cbit 1 圆（raw `CreateCircle`）+ 2 圆角矩形
+  （polyline）unite 成一个 subtract 工具，注册同一 `etch_group`。验收线
+  最大偏差 ≤0.05 µm、`cbit_gap_CD` 特征点差 ≤0.01 µm；参数漂移或建面/unite
+  失败整组回退并打印 `[cbit]` 原因。测试见 `tests/test_cbit_pad_recipe.py`。
 - `build_hfss.py` fillet order is fixed: construct → hygiene → subtract → unite → fillet → PEC → ports → bridges.
 - AOCI does not cover `qiskit-metal-main`; use `ARCHITECTURE.md` and the source, not `aoci.code.txt`, for Qaotu state.
 - Keep generated logs/PNGs and `out/*netlist*.json` out of git unless they are the checked-in deliverable.
@@ -108,6 +113,8 @@ python check_model.py
 | native 的圆弧在 AEDT 里画成尖折线（菱形/六边形） | `_native_arc_points` 的环形扇区首段不能是 Arc。从 a1 径向线的半径中点 M 起笔：`[M, I(a1), I(am), I(a0), O(a0), O(am), O(a1)]` + `["Line","Arc","Line","Arc"]`，收口由 `close_surface` 补 O(a1)→M；两段 Arc 必须保留，不能靠收口把弧变成弦。点数 = 1 + Line×1 + Arc×2 = 7 |
 | Q 合并负片仍是 polyline/弧，没走 `CreateCircle` | 只有 `merged_etch_plan` 标记了 `circle` 的面才走圆。条件是单一外环、无孔、`circle_ring_fit` 通过（Kasa 拟合后顶点径向偏差 ≤ `CIRCLE_FIT_TOL_UM`=0.05 µm、每条弦矢高 ≤0.05 µm、面积与 πr² 差 ≤2πr·0.05 µm²），且弧段的圆心/半径/端点/中点也落在同一圆上。任一条不满足就按设计回退，不要放宽阈值来“凑”圆 |
 | `[circle] ... CreateCircle 失败/返回非名字，回退弧/折线` | 先看 Message Manager：`invalid parameters to CreateCircle` 或 `PK_CURVE_make_wire_body_2` 说明中心/半径传了裸 float。`XCenter/YCenter/ZCenter/Radius` 必须是带 `um` 的字符串。对象名、z、subtract 不变，几何退到导出端弧段再退到折线；不要改用 pyaedt `create_circle` 绕过 |
+| `[cbit] 图元配方不启用，保持当前轮廓：...` | `--cbit-etch-primitives` 开启但验收不过：看最大偏差/特征点差/合并组 provenance。网表 Cbit 参数与默认配方不一致时逐点 SDF 会超 0.05 µm，属预期回退，不是几何错误 |
+| `[cbit] 建面失败，回退当前 528 点合并轮廓` | raw CreateCircle、圆角矩形 polyline 或 unite 失败；本次已建对象已删、C 组合并面已放回，构建可继续。先看 Message Manager 的原始报错，不要放宽验收线 |
 | AEDT 报 `Arc points are collinear` 或 `CreatePolyline` 失败 | 弧点表达式里有纯数字乘积（如 `0.707 * 20`）没有 `um`，AEDT 按无量纲处理，三点被当成共线。半径是数值时先把乘积折成一个常数项，`to_aedt` 才会补 `um`；变量半径才保留乘积 |
 | native u0_res 最后才建，排在静态单元和 replica 之后 | local 配方必须随 `instances` 顺序就地建（实例 CS 里先画静态 sheets、再画该 owner 的 native 配方）；只有 global 桥配方留到 bridges 步。`render_netlist` 的实例循环不能只遍历 `by_inst`，native-only 实例也要在位置上出现 |
 | Eigenmode port has no excitation | expected: `--ports` assigns 50 Ω lumped RLC |
