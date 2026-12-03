@@ -1,5 +1,12 @@
 # 变更说明
 
+## 2026-12-02 原生扫参：CreateCircle 参数补单位
+
+- `_raw_create_circle` 的 `XCenter/YCenter/ZCenter/Radius` 改为带 `um` 的
+  字符串。传裸 float 时 AEDT 2024.2 报 `invalid parameters to CreateCircle`
+  和 `PK_CURVE_make_wire_body_2`，随后回退折线。
+- 测试断言四个参数都以 `um` 结尾；旧数值实现会被判红。
+
 ## 2026-12-02 原生扫参：门禁升级（独立审查发现）
 
 - 单位测试改为逐数字字面量检查：长度字面量必须跟 `um`，紧跟 `*` 的系数

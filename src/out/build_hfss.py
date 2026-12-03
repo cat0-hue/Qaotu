@@ -3581,12 +3581,15 @@ def _raw_create_rectangle(modeler, origin, sizes, name, material=None):
 def _raw_create_circle(modeler, center, radius, z_um, name, material=None):
     """raw ``oeditor.CreateCircle`` 建 Z 向整圆 sheet（模型单位 µm）。
 
-    pyaedt 1.9.0 的 ``create_circle`` 在 gRPC 下不稳，这里沿用 build_hfss
-    其他图元的 raw 风格；返回 AEDT 对象名（字符串）或失败时抛异常。
+    中心/半径必须带 ``um`` 字符串；传裸 float 时 AEDT 2024.2 会报
+    ``invalid parameters to CreateCircle`` / ``PK_CURVE_make_wire_body_2``。
     """
+    def _um(value):
+        return f"{float(value):.12g}um"
+
     arg_1 = ["NAME:CircleParameters",
-             "XCenter:=", float(center[0]), "YCenter:=", float(center[1]),
-             "ZCenter:=", float(z_um), "Radius:=", float(radius),
+             "XCenter:=", _um(center[0]), "YCenter:=", _um(center[1]),
+             "ZCenter:=", _um(z_um), "Radius:=", _um(radius),
              "WhichAxis:=", "Z"]
     return modeler.oeditor.CreateCircle(arg_1, _object_attributes(name, material))
 

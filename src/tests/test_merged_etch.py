@@ -619,11 +619,13 @@ def test_add_sheet_uses_raw_create_circle():
     params, attrs = modeler.oeditor.calls[0]
     assert params[0] == "NAME:CircleParameters"
     vals = {params[i]: params[i + 1] for i in range(1, len(params), 2)}
-    assert vals["XCenter:="] == fit["center"][0]
-    assert vals["YCenter:="] == fit["center"][1]
-    assert vals["ZCenter:="] == 7.5
-    assert vals["Radius:="] == fit["radius"]
+    assert vals["XCenter:="] == f"{fit['center'][0]:.12g}um"
+    assert vals["YCenter:="] == f"{fit['center'][1]:.12g}um"
+    assert vals["ZCenter:="] == "7.5um"
+    assert vals["Radius:="] == f"{fit['radius']:.12g}um"
     assert vals["WhichAxis:="] == "Z"
+    assert all(str(vals[k]).endswith("um")
+               for k in ("XCenter:=", "YCenter:=", "ZCenter:=", "Radius:="))
     assert attrs[attrs.index("Name:=") + 1] == "etch_Q_chip_u0"
 
 
