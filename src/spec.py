@@ -12,6 +12,12 @@ UNITS = 10                 # 比特数（Q 盘圆心个数）
 PITCH_MM = 1.6 * 2 ** 0.5  # 1.6√2 ≈ 2.262742 mm
 PITCH = f"{PITCH_MM:.6f}mm"   # 相邻 Q 盘圆心距离
 
+# opt-in 整单元镜像：默认关闭，关闭时默认导出逐字节不变。
+#   "x" 把单元所有成员关于该单元 Q 圆心竖线镜像；MIRROR_UNITS 选单元
+#   （None = 全部）。由 build_array(unit_mirror=..., mirror_units=...) 覆盖。
+UNIT_MIRROR = None
+MIRROR_UNITS = None
+
 # ★ 优化时直接改下面两列（每个单元独立，改一个不影响其他单元）：
 #   腔长 RES_LENGTHS[i]       —— 最终中心线总长（含末段 500um）
 #   耦合长度 COUPLING_LENGTHS[i] —— 与总线平行的耦合段长度

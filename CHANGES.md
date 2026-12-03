@@ -1,5 +1,228 @@
 # 变更说明
 
+## 2026-12-03 特征点重算离线层（O-F1/F2/F3）
+
+- 新增 `src/exporters/feature_recompute.py`：从实例参数/几何重算网表
+  `features`，不读已写死的绝对 `xy`。
+  - `recompute_features(netlist, axis, value_um)` 支持 `arm_i` /
+    `res_length_i`；`res_length` 的臂长按 `Δarm = Δres/n_arms` 派生，
+    锚点腔长取 `native_sweep.axes[].anchor_um` 或显式参数。`L_c`/耦合轴
+    仍直接报错。
+  - `feature_drift_errors` 逐项对照重算值与网表写死值（≤1e-6 µm），
+    手改 `xy`/owner 会报出具体下标。
+  - `check_native_features`：`native_sweep` 存在时校验锚点一致、包络两端
+    重算不崩溃且特征类计数不变；旧网表（无 `native_sweep`）直接通过。
+  - `movement_table` / `compare_features` 输出每类特征的最大位移。
+- `exporters/netlist.py` 的 `check_netlist_contract` 在 `native_sweep`
+  存在时追加 `check_native_features`。默认导出没有该块，路径与字节不变。
+- 实测：默认 u10 的 82 点锚点重算残差 0（逐项 ≤1e-6 µm）。`arm_i` /
+  `res_length_i` 包络内 7 类特征全部不动（各 10 个单元、每轴两端）：
+
+  | class | n | max Δx | max Δy |
+  |:--|--:|--:|--:|
+  | `res_shorted_end_ground` | 20 | 0 | 0 |
+  | `cbit_gap_CD` | 20 | 0 | 0 |
+  | `tip_23deg` | 10 | 0 | 0 |
+  | `stub_tip_ground` | 8 | 0 | 0 |
+  | `stub_tip_metal` | 8 | 0 | 0 |
+  | `stub_base_gap_CD` | 8 | 0 | 0 |
+  | `pf_metal_AB` | 8 | 0 | 0 |
+
+  原因：短接端在耦合段近端、23° 在第一转弯缝外沿，二者都在臂端上游；
+  Cbit/PF 不随谐振器臂长移动。
+- 测试：新增 `tests/test_feature_recompute.py`（10 例），已登记
+  `run_all.QUICK`；`tests/test_native_sweep.py` 增加真实导出对照
+  （arm ±25 µm 的 5 个样本 features 与锚点逐字节相同）。覆盖锚点一致性、
+  类计数、几何驱动、轴两端、手改检出、`native_sweep` 门禁、`L_c` 拒绝、
+  输入不被修改。
+- 未做：实时渲染重算/重倒角、`L_c` 条件轴、G2/G3 内网验证。
+## 2026-12-03 桥检查补全 footprint：x/y/b/c/d、座数/指纹重算、seed_cs 与设计指纹
+
+- `out/build_hfss.py` 的 `check_plan` / `check_native` 现在按整座桥复查：
+  顶板 x/y 跨度、板宽 `b`、桥墩 `c/d` 与 `s`；板与桥墩必须在当前窗口/
+  运行段外，`b` 要覆盖宿主槽宽，桥墩内沿不得进入走线。
+- `check_plan` 从 `bridges.seeds` 重算 bus/stub/arm/total 座数与
+  `plan.fingerprint`，空 `seeds` 直接红；核对 `plan.seats.total`，
+  并要求当前设计的每个单元都有臂桥种子（template 只含 u0 时会红）。
+- `bridges.seeds` 与 `splice.seed_cs` 逐条交叉核对；`merge_plan_bundle`
+  随新 seeds 重写 `seed_cs`，并用 `design_fingerprint` 校验锚点与当前
+  设计拓扑一致，4 支节锚点套到 2 支节设计等不一致会拒绝。
+- 原生 `check_native` 同步：重算 `native_sweep.fingerprint`、拒绝空
+  `bridges.seeds`、要求 2 个桥墩 box 的完整 footprint；
+  `toolbox_metal/native_sweep.py` 的 `validate` 保持对等。
+- 负向测试：`tests/test_bridge_range_plan.py` 覆盖空 seeds、座数、指纹、
+  seed_cs、y/b/c/d 越界、template 缺单元、plan-from 设计不一致；
+  `tests/test_native_sweep.py` 覆盖空 seeds、指纹、y/b/c/d 与桥墩越界。
+- 默认导出/渲染不变：三份交付网表哈希与 571 座不变。
+## 2026-12-03 `L_c` 实测验与三处原生策略统一
+
+- 真实导出 u0 的 `cl=190/200/240`（其余单元 200）并做逐项 diff：
+  `L_c` 只平移 `u0_res` 的实例原点、trace/cut 段和
+  `res_shorted_end_ground`；Cbit/Flip/Moat 的实例位置、`local_contours`、
+  `chips`、`ports` 与全部 11 组 `merged_etches` 逐字节不变；`tip_23deg`
+  不动。doc 15 §3.2/§7 的“平移 Cbit/Flip/Moat、移动合并组”偏大。
+  对照导出十个单元同时 240：总线 177→175、总座 569；只改 u0 时仍是 571。
+- `build_block`、`validate`、`build_hfss.check_native` 改为同一门禁：
+  默认拒绝；`NATIVE_L_C_ALLOWED` 为真且轴带 `l_c.allowed=true` 与非空
+  `l_c.validated_by` 才放行门禁。`build_block` 在 `native_sweep` 块写
+  `policy.l_c_allowed`（默认 `false`）。放行门禁不等于支持 `L_c` 轴，
+  三处随后都按轴名不受支持拒绝。
+- 新增 `tests/test_native_sweep.py::test_l_c_policy_three_way_parity`，
+  四类输入在三处得到同一分类；套件仍 18 项全过。
+- `L_c` 未开放；默认导出、三份交付哈希与 571 座不变。审计细节见
+  `docs/netlist-path/18-lc-audit.md`。
+## 2026-12-03 装配/导出：通用实例级镜像变换（opt-in）
+
+- 新增 `src/toolbox_metal/frame_transform.py`：`mirror_x` 实例级 frame
+  transform。导出时对贡献只应用一次，局部几何做 `x -> -x`、帧
+  `orientation' = -orientation`、`pos_x' = 2*axis - pos_x`；端口公式
+  `x_end`/`orientation`、特征点、禁区、桥跨度、replica 帧同步变换。
+  原生图元按参数映射：rectangle/box 原点、arc 的 `start_deg`/`sweep_deg`、
+  polyline 点；未知 contributor、图元类型或几何字段直接报错。
+- `designs/assemble.py`：`build_array(unit_mirror="x", mirror_units=[...])`
+  把选定单元的谐振器 / Cbit / FlipUnit / Moat 作为刚体关于该单元 Q 圆心
+  竖线镜像；默认关闭（`spec.UNIT_MIRROR=None` / `MIRROR_UNITS=None`）。
+  旧 `mirror=True` 的 FlipUnit 镜像改走同一通用路径的 `keep_frame` 表示，
+  默认网表逐字节不变；`mirror="legacy"` 保留直接改 qgeometry 的兼容开关。
+  已整单元镜像的单元跳过旧镜像，避免二次镜像。
+- `exporters/netlist.py` / `exporters/contribution.py`：按声明里的
+  `frame` 在写实例前烘焙；段式 sheets 与原生配方仍由规范朝向生成，
+  水平镜像时对结果整体取镜像，避免端头构造随路径法向翻转。
+  `cli/run.py` / `export_ir.py` 增加 `--unit-mirror x` / `--mirror-units`。
+- 默认导出不变：三份交付网表 LF sha256 不变，u10 桥座 571。
+- 测试：`tests/test_frame_transform.py`（合成未来组件覆盖 polygon /
+  segments / native / port / feature / keepout / bridge span / replica，
+  两次 mirror = 原几何，未知字段报错，真实 2 单元段式 sheets 与原生图元
+  严格镜像）；`tests/test_mirror_delivery.py`（三份哈希 + 571 + 10 单元
+  u1 镜像合同）。
+- 内网交付物：`src/out/_verify/scratch/mirror-transform/u1_mirror.json`
+  （7,300,144 B，sha256 `3290d14f…dbb5`，569 座；
+  `--unit-mirror x --mirror-units 1`，不连 AEDT）。离线 `--check` /
+  `--dry-run` 通过。镜像布局的视觉与连接仍需内网建模确认。
+
+## 2026-12-02 原生扫参：CreateCircle 参数补单位
+
+- `_raw_create_circle` 的 `XCenter/YCenter/ZCenter/Radius` 改为带 `um` 的
+  字符串。传裸 float 时 AEDT 2024.2 报 `invalid parameters to CreateCircle`
+  和 `PK_CURVE_make_wire_body_2`，随后回退折线。
+- 测试断言四个参数都以 `um` 结尾；旧数值实现会被判红。
+
+## 2026-12-02 原生扫参：门禁升级（独立审查发现）
+
+- 单位测试改为逐数字字面量检查：长度字面量必须跟 `um`，紧跟 `*` 的系数
+  放过；旧实现 `0.707 * 20` 现在会被判红。
+- fake `ChangeProperty` 在 raise 前记录每次尝试；断言空设计第一次就是
+  `NewProps`，并补“变量已存在 → NewProps 失败 → ChangedProps 成功”用例。
+- keep-etch fake 记录 name 赋值；断言 blank 已经叫组名时没有任何改名。
+- 默认 `render_plan` 不再下发 `native_recipes`/`native_plates`，note 也不提
+  native；只有 `native_build` 才带这些键。
+- `check_native` 校验 `frame=local` 的 `owner` 必须在 `instances` 里，防止
+  手改网表时静默少建。
+
+## 2026-12-02 原生扫参：全部 10 个单元
+
+- `exporters/export_ir.py` 的 `--native-unit all` 为 u0..u9 各生成一条
+  `arm_i` / `res_length_i` 轴；每个单元的样本按**自己的锚点与包络**生成，
+  不再只覆盖 u0。`--native-span <µm>` 表示每个单元各自的 `anchor±span`
+  半宽（与 `--native-lo/--native-hi` 互斥），`--native-steps 3|5` 选择每轴
+  样本数（默认 5；3 = 两端 + 锚点）。
+- 每个单元的 trace/cut/臂桥配方各自引用本单元的变量
+  （`arm_i` / `res_length_i`），不会跨单元串变量。
+- `cli/run.py` 同步暴露 `--native-unit all`、`--native-span`、
+  `--native-steps`，其余参数原样透传。
+- 渲染端 `--native-build` 按实例顺序建全部单元：local 配方在各自
+  `u*_res` 的相对 CS 里建，global 臂桥配方在 bridges 步统一建；
+  被覆盖的 20 张 trace/cut sheets 与 40 颗臂桥种子跳过，失败即停。
+- 默认路径逐字节不变：不带 `--native-sweep` 时仍是 `variables: {}`、
+  无 `native_sweep`；三份交付网表哈希与 571 座不变。
+- `L_c` 仍拒绝，G3 未动。
+- 测试：`tests/test_native_sweep.py` 新增 10 单元块结构（60 个配方 /
+  440 个图元 / 桥座 170/571）、每单元图元与桥份数、全 unit
+  `--check-native` / `--dry-run`、真实 2 单元 `--native-unit all` 导出。
+- 内网验证交付物：`src/out/_verify/scratch/native-all/u10_native_all.json`
+  （10 个 arm 轴，`--native-span 10 --native-steps 3`，不连 AEDT）。
+  注：臂桥种子的布局坐标取整到 1e-4 µm，很小的 span 可能超过
+  `NATIVE_AFFINE_TOL_UM=1e-6`；交付物用 ±10 µm / 3 样本，实测 10 个单元
+  全部通过仿射与 footprint 校验。
+
+## 2026-12-02 Q 合并负片整圆：raw CreateCircle，非整圆回退弧/折线
+
+- `out/build_hfss.py` 的 `merged_etch_plan` 现在识别整圆：面必须只有一个
+  外环、无孔；Kasa 最小二乘拟合后所有顶点径向偏差、每条弦的矢高都
+  ≤ 0.05 µm，面积与 πr² 的差 ≤ 2πr·0.05 µm²，且导出端的 arc_segments
+  全部落在同一圆上。满足才写 `circle` 标记；椭圆、圆角方、粗多边形、
+  带孔或弧偏离的面保持原路径。
+- 渲染端 `add_sheet` 优先用 raw `modeler.oeditor.CreateCircle`
+  （`NAME:CircleParameters`，XCenter/YCenter/ZCenter/Radius/WhichAxis="Z"）
+  建面；对象名、z、subtract 与 `etch_group` 语义不变。CreateCircle 抛错
+  或返回非名字时打印原因，回退现有弧拟合/折线。
+- `render_plan().merged_etch` 新增 `circles` / `circle_sheets`，dry-run
+  能直接看到圆面参数；`render_netlist` 摘要新增 `n_circle_sheets`。
+- u10 的 10 个 `etch_Q_chip_uN` 面识别为半径 176 µm 的整圆，拟合最大径向
+  偏差约 1.3e-6 µm、矢高 8.3e-4 µm、面积相对偏差 6.3e-6；AEDT 圆面点数
+  40 → 0。C 片 10 个合并非圆面不变。
+- 测试：`tests/test_merged_etch.py` 新增整圆/椭圆/圆角方/带孔/弧偏离的
+  识别与回退、raw CreateCircle 参数、失败回退、render_plan 圆面可见性，
+  以及关闭识别前后 sheet 名单/环/z/subtract/etch_group 完全一致。
+- 默认导出不变，三份交付网表哈希与 571 座不变。
+## 2026-12-02 Cbit 蚀刻：原生 pad-offset 图元配方离线原型
+
+- 新增 `src/toolbox_metal/cbit_pad_recipe.py`：由 `Cbit.make` 的构造顺序推导
+  3 个图元（圆 `r=r_pad+gap=60`、横臂圆角矩形 `260×22` 圆角 `6.5`、脖子圆角
+  矩形 `20×30` 圆角 `5`），并给出 `cbit_gap_CD` 的解析特征点。纯函数，不 import
+  Qiskit Metal / Shapely / AEDT，不接入默认导出或渲染。
+- 新增 `src/tests/test_cbit_pad_recipe.py`：逐实例与 u10 当前轮廓对比。对原始
+  1,215 点环最大偏差 `0.016565 µm`（最大径向 `0.025058 µm`）、对合并后
+  528 点面 `0.024829 µm`（最大径向 `0.025058 µm`，验收线 `0.05 µm`）；
+  `cbit_gap_CD` 特征点差 `1.7e-7 µm`（验收线 `0.01 µm`）；
+  配方面积比当前轮廓大 `3.44–3.49 µm²`，差异来自参考轮廓的 128 边形圆盘
+  （`Cbit.CIRCLE_RESOLUTION=32`）与卫生后的合并面，不是配方圆角误差。
+- `select_source` 在任一验收线不过时返回 `source="contour"`，保留现有轮廓
+  fallback，不放宽阈值。直角矩形版本（去掉两个圆角）实测最大偏差
+  `2.698411 µm`，测试确认会被回退——圆角不是可选项。
+- 默认三份交付网表哈希与 571 座桥不变。
+- 本原型不改 `out/build_hfss.py`，`VARIABLES.md` 无需更新。
+
+## 2026-12-02 原生扫参：变量先建、keep-etch 不自改名
+
+- `_native_set_variable` 改为空设计先 `NewProps`、已有变量再 `ChangedProps`。
+  先 `ChangedProps` 试探会在 Message Manager 留下
+  `Property 'arm_0' does not exist` 的红错。
+- `_merge_kept_etches` 优先用已存在的组名对象（如 `etch_C_chip`）当 unite
+  的 blank，结果直接保留组名；不再把别的对象改名到已占用的组名。否则 AEDT
+  会把它变成 `etch_C_chip_2`，`etch_keep` 仍指向旧名，网格步骤漏对象。
+- 测试 fake 断言变量第一次写就是 `NewProps`，且没有 `ChangedProps` 试探。
+
+## 2026-12-02 原生扫参：弧点表达式补单位
+
+- `_native_affine_expr` 在半径是数值时把 `b * radius` 折成一个常数项；
+  `to_aedt` 只给加法项补 `um`，保留 `0.707 * 20` 这种纯数字乘积会让弧点
+  无量纲，AEDT 把三点判成共线，`CreatePolyline` 报错。
+- `tests/test_native_live_build.py` 新增：环形扇区所有弧点坐标都带 `um`，
+  内外两段弧的三点不共线。
+
+## 2026-12-02 原生扫参：环形扇区保留圆弧，native local 按实例顺序建
+
+- `out/build_hfss.py` 的 `_native_arc_points`：环形扇区不再以 Arc 开头。
+  从 a1 处径向线的半径中点 M 起笔，点位为
+  `[M, I(a1), I(am), I(a0), O(a0), O(am), O(a1)]`，`segment_type` 为
+  `["Line", "Arc", "Line", "Arc"]`；`close_surface` 补 O(a1)→M。两段
+  Arc 都保留，收口不会把外弧收成弦。AEDT 对首段 Arc 不稳定，内网实测
+  的菱形/六边形折线就是这条路径。`inner=0` 的扇区仍是 4 点
+  `["Line", "Arc"]`。点数按 `1 + Σ(Line 1, Arc 2)` 自检。
+- 半径中点 M 用 `0.5*(ri+ro)` 折成一个数值常数项；`to_aedt` 才会补 `um`。
+  变量半径才保留乘积形式。
+- `render_netlist` 把 native local 配方接回实例构建顺序：u0_res 的
+  trace/cut 在它自己的实例位置建，不再等所有静态单元和 replica 完成；
+  global 桥配方移到 bridges 步，与静态种子桥一起赋 PEC、一起自检。
+  被配方覆盖的静态 sheets/桥种子跳过、失败即停、
+  subtract → unite → fillet → PEC → ports 的顺序都不变。
+- 测试：环形扇区首段 Line、两段 Arc、7 点几何；fake `create_polyline`
+  断言点数、首段非 Arc、含 Arc、不重复首点；新增 fake 渲染的实例顺序
+  测试（trace/cut 在 pf 与 u0_cbit 之间，臂桥在 PEC 之后、bridges 步）；
+  新增 native cut 的 23° 尖角与 `features.tip_23deg` 的对齐测试。
+- 默认导出/渲染计划不变，三份交付网表哈希与 571 座不变。
+
 ## 2026-12-02 原生扫参：内圆为零的扇区点数修复
 
 - `out/build_hfss.py` 的 `_native_arc_points`：`inner=0` 的扇区现在返回

@@ -437,7 +437,7 @@ def check_netlist(data: dict) -> list[str]:
 
 
 def _current_arm_runs(netlist: dict) -> dict:
-    """当前设计各单元的运行段：(unit, run_k) -> (x_lo, x_hi)。
+    """当前设计各单元的运行段：(unit, run_k) -> (x_lo, x_hi, y_c, w, gap)。
 
     v2 从声明读 ``unit``；旧网表回退名字解析。不 import Qaotu。
     """
@@ -449,6 +449,7 @@ def _current_arm_runs(netlist: dict) -> dict:
         if unit is None:
             continue
         ox = float(inst.get("pos_x_um") or 0.0)
+        oy = float(inst.get("pos_y_um") or 0.0)
         for seg in inst.get("segments") or []:
             if not isinstance(seg, dict) or seg.get("role") != "arm":
                 continue
@@ -461,75 +462,334 @@ def _current_arm_runs(netlist: dict) -> dict:
                 continue
             a = ox + float(seg["x0_local_um"])
             b = ox + float(seg["x1_local_um"])
-            runs.setdefault(unit, {})[k] = (min(a, b), max(a, b))
+            yc = oy + float(seg.get("y_local_um") or 0.0)
+            runs.setdefault(unit, {})[k] = (
+                min(a, b), max(a, b), yc,
+                float(seg.get("width_um") or 0.0),
+                float(seg.get("gap_um") or 0.0))
     return runs
 
 
+def _current_bridge_hosts(netlist: dict) -> tuple[dict, dict]:
+    """当前总线 / 支节水平段的几何：(x_lo, x_hi, y_c, w, gap)。"""
+    insts = {str(i.get("name")): i for i in netlist.get("instances") or []
+             if isinstance(i, dict)}
+    buses, stubs = {}, {}
+    for seg in netlist.get("segments") or []:
+        if not isinstance(seg, dict):
+            continue
+        inst = insts.get(str(seg.get("instance") or "")) or {}
+        py = float(inst.get("pos_y_um") or 0.0)
+        sid = str(seg.get("id") or "")
+        if not sid:
+            continue
+        if seg.get("role") == "bus" and "x0_um" in seg and "x1_um" in seg:
+            buses[sid] = (min(float(seg["x0_um"]), float(seg["x1_um"])),
+                          max(float(seg["x0_um"]), float(seg["x1_um"])),
+                          py + float(seg.get("y_um") or 0.0),
+                          float(seg.get("width_um") or 0.0),
+                          float(seg.get("gap_um") or 0.0))
+        elif seg.get("role") == "stub":
+            try:
+                d, R = float(seg["d_um"]), float(seg["R_um"])
+                length = float(seg["length_um"])
+                xj, side = float(seg["xj_um"]), int(seg["side"])
+                sy = float(seg.get("sy") or 0.0)
+            except (KeyError, TypeError, ValueError):
+                continue
+            s_ctr = length - (d - min(R, d)) - 0.5 * math.pi * min(R, d)
+            x0 = xj + side * min(R, d)
+            x1 = xj + side * (min(R, d) + s_ctr)
+            stubs[sid] = (min(x0, x1), max(x0, x1), py + sy * d,
+                          float(seg.get("width_um") or 0.0),
+                          float(seg.get("gap_um") or 0.0))
+    return buses, stubs
+
+
+# ---------------------------------------------------------------- 桥 footprint
+#: 桥尺寸自洽 / 位置复查的浮点容差（µm）。
+BRIDGE_TOL_UM = 1e-6
+#: 种子位置经过 6 位取整；贴边座允许的几何容差。
+BRIDGE_POS_TOL_UM = 1e-3
+
+
+def _bridge_size_errors(key, size) -> list[str]:
+    """桥尺寸自洽：桥墩 d 在顶板 a 内、桥墩 s/2+c 在顶板 b 内。"""
+    try:
+        a = float(size["a"])
+        b = float(size["b"])
+        c = float(size["c"])
+        d = float(size["d"])
+        s = float(size["s"])
+    except (KeyError, TypeError, ValueError):
+        return [f"bridges.sizes 缺 {key} 的 a/b/c/d/s"]
+    errs = []
+    if min(a, b, c, d, s) <= 0:
+        errs.append(f"桥型 {key}: a/b/c/d/s 必须为正（{a:g}/{b:g}/{c:g}/{d:g}/{s:g}）")
+    if a + BRIDGE_TOL_UM < d:
+        errs.append(f"桥型 {key}: 桥墩 d={d:g} 超过顶板 a={a:g}")
+    if b + BRIDGE_TOL_UM < s + 2.0 * c:
+        errs.append(f"桥型 {key}: 顶板 b={b:g} 装不下桥墩 s={s:g}+2c={2.0 * c:g}")
+    return errs
+
+
+def _bridge_footprint(size, xc: float, yc: float):
+    """一颗桥座的顶板与两个桥墩矩形 (x0, y0, x1, y1)。"""
+    a = float(size["a"])
+    b = float(size["b"])
+    c = float(size["c"])
+    d = float(size["d"])
+    s = float(size["s"])
+    plate = (xc - 0.5 * a, yc - 0.5 * b, xc + 0.5 * a, yc + 0.5 * b)
+    lo = yc - 0.5 * s
+    hi = yc + 0.5 * s
+    posts = [(xc - 0.5 * d, lo - c, xc + 0.5 * d, lo),
+             (xc - 0.5 * d, hi, xc + 0.5 * d, hi + c)]
+    return plate, posts
+
+
+def _rect_clear_of(rect, keep, edge: float) -> bool:
+    """矩形与禁区保持 ``edge`` 净距（任一轴分离即可）。"""
+    tol = BRIDGE_POS_TOL_UM
+    return (rect[0] >= keep[2] + edge - tol
+            or rect[2] <= keep[0] - edge + tol
+            or rect[1] >= keep[3] + edge - tol
+            or rect[3] <= keep[1] - edge + tol)
+
+
+def _plan_fingerprint(seeds, axes, edge_um) -> str:
+    """与 ``bridge_plan.fingerprint`` 相同的规范 sha256（含 ``sha256:``）。"""
+    def canon(obj):
+        if isinstance(obj, dict):
+            return {k: canon(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [canon(v) for v in obj]
+        if isinstance(obj, float):
+            return round(obj, 6)
+        return obj
+
+    payload = {"seeds": canon(seeds), "axes": canon(axes),
+               "edge_um": round(float(edge_um), 6)}
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False)
+    return "sha256:" + hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _seed_cs_errors(netlist: dict) -> list[str]:
+    """``bridges.seeds`` 与 ``splice.seed_cs`` 必须指向同一批种子。"""
+    br = netlist.get("bridges") or {}
+    seeds = br.get("seeds") or []
+    splice = netlist.get("splice") or {}
+    if "seed_cs" not in splice:
+        return ["splice.seed_cs 缺失，无法与 bridges.seeds 交叉核对"]
+    sc = splice.get("seed_cs")
+    if not isinstance(sc, list):
+        return ["splice.seed_cs 必须是数组"]
+    errs = []
+    if len(sc) != len(seeds):
+        errs.append(f"splice.seed_cs 有 {len(sc)} 条，bridges.seeds 有 {len(seeds)} 条")
+    for i, (sd, cs) in enumerate(zip(seeds, sc)):
+        if not isinstance(sd, dict) or not isinstance(cs, dict):
+            errs.append(f"seed[{i}] 或 seed_cs[{i}] 不是对象")
+            continue
+        seg = sd.get("segment") or sd.get("group")
+        if str(cs.get("segment")) != str(seg):
+            errs.append(f"seed_cs[{i}] segment={cs.get('segment')!r} != {seg!r}")
+            continue
+        for key, want in (("n", int(sd.get("n") or 0)),
+                          ("pitch", sd.get("pitch"))):
+            got = cs.get(key)
+            if key == "pitch":
+                if abs(float(got or 0.0) - float(want or 0.0)) > BRIDGE_TOL_UM:
+                    errs.append(f"seed_cs[{i}] pitch={got} != {want}")
+            elif int(got if got is not None else -1) != want:
+                errs.append(f"seed_cs[{i}] n={got} != {want}")
+        a = sd.get("seed") or {}
+        b = cs.get("seed") or {}
+        for key in ("s0_um", "y_um"):
+            av, bv = a.get(key), b.get(key)
+            if av is None and bv is None:
+                continue
+            if av is None or bv is None or abs(float(av) - float(bv)) > BRIDGE_TOL_UM:
+                errs.append(f"seed_cs[{i}] {key}={bv} != {av}")
+    return errs
+
+
 def check_plan(netlist: dict) -> list[str]:
-    """按当前值复查区间桥计划。没有 ``bridges.plan`` 的旧网表返回空表。"""
+    """按当前值复查区间桥计划。没有 ``bridges.plan`` 的旧网表返回空表。
+
+    覆盖：区间包络、``seeds`` 重算的座数与指纹、``splice.seed_cs`` 交叉核对、
+    当前设计单元覆盖，以及每座桥的完整 footprint（x/y、板宽 ``b``、桥墩
+    ``c/d``）是否仍在当前窗口/运行段外。
+    """
     br = netlist.get("bridges") or {}
     plan = br.get("plan")
     if not plan:
         return []
     errs = []
-    axis = next((a for a in plan.get("axes") or []
+    seeds = br.get("seeds") or []
+    if not seeds:
+        errs.append("bridges.seeds 为空，无法证明桥座覆盖")
+    errs.extend(_seed_cs_errors(netlist))
+
+    axes = plan.get("axes") or []
+    axis = next((a for a in axes
                  if isinstance(a, dict) and a.get("param") == "L_c"), None)
     if axis is None:
-        return ["plan 缺 L_c 轴"]
-    lo, hi = float(axis["lo_um"]), float(axis["hi_um"])
+        return errs + ["plan 缺 L_c 轴"]
+    try:
+        lo, hi = float(axis["lo_um"]), float(axis["hi_um"])
+    except (KeyError, TypeError, ValueError):
+        return errs + ["plan 的 L_c 轴缺 lo_um/hi_um"]
+
+    edge = float(plan.get("edge_um") or 0.0)
+
+    # 指纹：从 seeds + axes + edge 重算，不信任 plan 里的值。
+    fp = plan.get("fingerprint")
+    if not fp:
+        errs.append("plan 缺 fingerprint，无法核对种子集")
+    else:
+        got_fp = _plan_fingerprint(seeds, axes, edge)
+        if got_fp != fp:
+            errs.append(f"plan.fingerprint={fp} 与 seeds 重算 {got_fp} 不一致")
+
+    # 座数：从 seeds 重算 bus/stub/arm/total。
+    bus_seeds = [s for s in seeds if s.get("grid") == "segment_fixed_pitch"]
+    arm_seeds = [s for s in seeds if s.get("unit") is not None]
+    stub_seeds = [s for s in seeds
+                  if s.get("unit") is None
+                  and s.get("grid") != "segment_fixed_pitch"]
+    counts = {
+        "bus": sum(int(s.get("n") or 0) for s in bus_seeds),
+        "stub": sum(int(s.get("n") or 0) for s in stub_seeds),
+        "arm": sum(int(s.get("n") or 0) for s in arm_seeds),
+    }
+    total = counts["bus"] + counts["stub"] + counts["arm"]
+    seats = plan.get("seats") or {}
+    for key in ("bus", "stub", "arm"):
+        if int(seats.get(key, -1)) != counts[key]:
+            errs.append(
+                f"plan.seats.{key}={seats.get(key)} != seeds 重算 {counts[key]}")
+    if int(seats.get("total", -1)) != total:
+        errs.append(f"plan.seats.total={seats.get('total')} != seeds 重算 {total}")
+    if seats.get("dropped") is None or int(seats["dropped"]) < 0:
+        errs.append("plan.seats.dropped 缺失或为负")
+
+    runs = _current_arm_runs(netlist)
+    plan_units = {int(s["unit"]) for s in arm_seeds
+                  if s.get("unit") is not None and int(s.get("n") or 0) > 0}
+    for u in sorted(runs):
+        if u not in plan_units:
+            errs.append(f"单元 u{u} 有运行段但 plan 没有臂桥种子"
+                        "（template/plan-from 设计不一致）")
 
     cur_vals = [float(inst["coupling_length_um"])
                 for inst in netlist.get("instances") or []
                 if isinstance(inst, dict)
                 and inst.get("coupling_length_um") is not None]
     if not cur_vals:
-        return ["网表实例缺 coupling_length_um，无法核对 L_c"]
+        errs.append("网表实例缺 coupling_length_um，无法核对 L_c")
     tol = 1e-3                       # µm；桥座本来就贴边界，容纳浮点与 6 位取整
     for cur in cur_vals:
         if not (lo - tol <= cur <= hi + tol):
             errs.append(f"当前 L_c={cur:g} 不在区间 [{lo:g},{hi:g}]，需重导")
 
-    edge = float(plan.get("edge_um") or 0.0)
     sizes = br.get("sizes") or {}
-    seeds = br.get("seeds") or []
-    bus_seeds = [s for s in seeds if s.get("grid") == "segment_fixed_pitch"]
-    arm_seeds = [s for s in seeds if s.get("unit") is not None]
-    bus_key = bus_seeds[0]["size_key"] if bus_seeds else None
-    a_bus = (0.5 * float(sizes[bus_key]["a"])
-             if bus_key in sizes else None)
+    buses, stubs = _current_bridge_hosts(netlist)
 
-    keep = []
-    if a_bus is not None:
-        for ko in br.get("keepouts") or []:
-            if ko.get("kind") != "coupling":
-                continue
-            x0, x1 = sorted((float(ko["x0_um"]), float(ko["x1_um"])))
-            keep.append((x0 - a_bus - edge, x1 + a_bus + edge))
-        for seg in netlist.get("segments") or []:
-            if seg.get("role") != "stub":
-                continue
-            xj, r = float(seg["xj_um"]), float(seg["R_um"])
-            half = r + a_bus + edge
-            keep.append((xj - half, xj + half))
-
-    for sd in bus_seeds:
-        key = str(sd["size_key"])
-        if key not in sizes:
-            errs.append(f"bridges.sizes 缺 {key}")
+    keep_rects = []
+    for ko in br.get("keepouts") or []:
+        if ko.get("kind") != "coupling":
             continue
-        s0 = float(sd["seed"]["s0_um"])
-        p = float(sd.get("pitch") or 0.0)
-        n = int(sd.get("n") or 0)
+        x0, x1 = sorted((float(ko["x0_um"]), float(ko["x1_um"])))
+        if "y0_um" in ko and "y1_um" in ko:
+            y0, y1 = sorted((float(ko["y0_um"]), float(ko["y1_um"])))
+        else:
+            y0, y1 = -math.inf, math.inf
+        keep_rects.append((x0, y0, x1, y1))
+    nodes = [(float(seg["xj_um"]), float(seg["R_um"]))
+             for seg in netlist.get("segments") or []
+             if isinstance(seg, dict) and seg.get("role") == "stub"
+             and "xj_um" in seg and "R_um" in seg]
+
+    size_seen: set = set()
+
+    def _check_seed(sd, run, tag):
+        key = str(sd.get("size_key") or "")
+        z = sizes.get(key)
+        if z is None:
+            errs.append(f"bridges.sizes 缺 {key}（{sd.get('segment')}）")
+            return
+        if key not in size_seen:
+            size_seen.add(key)
+            errs.extend(_bridge_size_errors(key, z))
+        seed = sd.get("seed") or {}
+        try:
+            n = int(sd.get("n") or 0)
+            s0 = float(seed["s0_um"])
+            y = float(seed["y_um"])
+            p = float(sd.get("pitch") or 0.0)
+        except (KeyError, TypeError, ValueError):
+            if int(sd.get("n") or 0) > 0:
+                errs.append(f"{tag}种子 {sd.get('segment')} 缺 s0_um/y_um")
+            return
+        if n <= 0:
+            return
+        if run is not None:
+            xlo, xhi, yc, w, g = run
+            if abs(y - yc) > BRIDGE_POS_TOL_UM:
+                errs.append(f"{tag}桥座 y={y:.3f} 不在宿主中心线 {yc:.3f}")
+            slot = w + 2.0 * g
+            if float(z["b"]) + BRIDGE_TOL_UM < slot:
+                errs.append(f"{tag}桥型 {key} 板宽 b={float(z['b']):g} "
+                            f"盖不住宿主槽宽 {slot:g}")
+            s2 = 0.5 * float(z["s"])
+            if y - s2 > yc - 0.5 * w + BRIDGE_POS_TOL_UM:
+                errs.append(f"{tag}桥墩内沿 y={y - s2:.3f} 落进走线")
+            if y + s2 < yc + 0.5 * w - BRIDGE_POS_TOL_UM:
+                errs.append(f"{tag}桥墩内沿 y={y + s2:.3f} 落进走线")
         for k in range(n):
             x = s0 + k * p
-            for a, b in keep:
-                if a + tol < x < b - tol:
+            plate, posts = _bridge_footprint(z, x, y)
+            if run is not None:
+                xlo, xhi = run[0], run[1]
+                if plate[0] < xlo + edge - BRIDGE_POS_TOL_UM:
+                    errs.append(f"{tag}桥座 {x:.2f} 左端净距 < {edge:g}"
+                                f"（{sd.get('segment')}）")
+                if plate[2] > xhi - edge + BRIDGE_POS_TOL_UM:
+                    errs.append(f"{tag}桥座 {x:.2f} 右端净距 < {edge:g}"
+                                f"（{sd.get('segment')}）")
+                for pr in posts:
+                    if pr[0] < xlo + edge - BRIDGE_POS_TOL_UM:
+                        errs.append(f"{tag}桥墩 {x:.2f} 左端净距 < {edge:g}")
+                    if pr[2] > xhi - edge + BRIDGE_POS_TOL_UM:
+                        errs.append(f"{tag}桥墩 {x:.2f} 右端净距 < {edge:g}")
+            for keep in keep_rects:
+                if any(not _rect_clear_of(r, keep, edge) for r in (plate, *posts)):
                     errs.append(
-                        f"总线桥座 {x:.2f} 落在禁区 [{a:.2f},{b:.2f}]"
+                        f"{tag}桥座 {x:.2f} footprint 进入禁区 "
+                        f"[{keep[0]:.2f},{keep[2]:.2f}]"
                         f"（{sd.get('segment')}）")
-                    break
+            if tag == "总线":
+                for xj, r in nodes:
+                    node = (xj - r, -math.inf, xj + r, math.inf)
+                    if any(not _rect_clear_of(r0, node, edge)
+                           for r0 in (plate, *posts)):
+                        errs.append(f"{tag}桥座 {x:.2f} footprint 落在 T 结禁区"
+                                    f"（{sd.get('segment')}）")
 
-    runs = _current_arm_runs(netlist)
+    for sd in bus_seeds:
+        run = buses.get(str(sd.get("segment")))
+        if run is None:
+            errs.append(f"总线种子 {sd.get('segment')} 找不到当前总线段")
+            continue
+        _check_seed(sd, run, "总线")
+    for sd in stub_seeds:
+        run = stubs.get(str(sd.get("segment")))
+        if run is None:
+            errs.append(f"支节种子 {sd.get('segment')} 找不到当前支节水平段")
+            continue
+        _check_seed(sd, run, "支节")
     for sd in arm_seeds:
         seg = str(sd.get("segment") or "")
         if "_run" not in seg:
@@ -542,22 +802,7 @@ def check_plan(netlist: dict) -> list[str]:
         if iv is None:
             errs.append(f"臂桥种子 {seg} 找不到当前运行段")
             continue
-        key = str(sd["size_key"])
-        if key not in sizes:
-            errs.append(f"bridges.sizes 缺 {key}")
-            continue
-        a = 0.5 * float(sizes[key]["a"])
-        s0 = float(sd["seed"]["s0_um"])
-        p = float(sd.get("pitch") or 0.0)
-        n = int(sd.get("n") or 0)
-        for kk in range(n):
-            x = s0 + kk * p
-            left = (x - a) - iv[0]
-            right = iv[1] - (x + a)
-            if left < edge - tol:
-                errs.append(f"臂桥座 {x:.2f} 左端净距 {left:.2f} < {edge:g}（{seg}）")
-            if right < edge - tol:
-                errs.append(f"臂桥座 {x:.2f} 右端净距 {right:.2f} < {edge:g}（{seg}）")
+        _check_seed(sd, iv, "臂桥")
     return errs
 
 
@@ -586,6 +831,32 @@ NATIVE_AFFINE_TOL_UM = 1e-6
 NATIVE_AXIS_RE = re.compile(r"^(arm|res_length)_(\d+)$")
 NATIVE_COUPLING_RE = re.compile(
     r"(coupling|clength|\bcl\b|l_c(oup)?|coupling_length)", re.I)
+
+
+def native_l_c_policy_error(param: str, axis: dict, allowed: bool) -> str | None:
+    """``L_c``/耦合轴门禁，与 ``toolbox_metal.native_sweep`` 逐字一致。
+
+    默认拒绝；``NATIVE_L_C_ALLOWED`` 与块内 ``policy.l_c_allowed`` 都为真，
+    且轴带 ``l_c.allowed=true`` / 非空 ``l_c.validated_by`` 时才放行门禁。
+    放行门禁不代表 v2.0 支持该轴，轴名/几何检查仍在后面。
+    """
+    if not NATIVE_COUPLING_RE.search(param) or NATIVE_AXIS_RE.match(param):
+        return None
+    if not allowed:
+        return (f"{param}: L_c axis forbidden by default "
+                "(NATIVE_L_C_ALLOWED=False)")
+    cond = axis.get("l_c") if isinstance(axis, dict) else None
+    if not isinstance(cond, dict) or cond.get("allowed") is not True:
+        return f"{param}: L_c conditional axis requires l_c.allowed=true"
+    if not str(cond.get("validated_by") or "").strip():
+        return (f"{param}: L_c conditional axis requires non-empty "
+                "l_c.validated_by")
+    return None
+
+
+def _native_l_c_allowed(block: dict) -> bool:
+    policy = block.get("policy") if isinstance(block, dict) else None
+    return bool(isinstance(policy, dict) and policy.get("l_c_allowed") is True)
 
 #: 固定操作枚举：图元类型 → AEDT Draw 操作。
 NATIVE_DRAW_OPS = {
@@ -976,6 +1247,7 @@ def _native_find_metal_rect(recipes, owner, run_edge):
 
 def _native_check_bridge_footprint(rec, values, netlist, recipes,
                                    axis_ranges, edge, errors):
+    """包络两端复查整座桥的 footprint：x/y、板宽 b、桥墩 c/d。"""
     dup = rec.get("duplicate") or {}
     n = int(dup.get("count") or 0)
     vec = dup.get("vector") or []
@@ -986,13 +1258,16 @@ def _native_check_bridge_footprint(rec, values, netlist, recipes,
     if rect is None:
         errors.append(f"bridge {rec.get('name')}: host straight rectangle not found")
         return
-    sizes = ((netlist.get("bridges") or {}).get("sizes") or {}).get(
-        str(rec.get("size_key")))
+    size_key = str(rec.get("size_key"))
+    sizes = ((netlist.get("bridges") or {}).get("sizes") or {}).get(size_key)
     if sizes is None:
-        errors.append(f"bridge {rec.get('name')}: bridges.sizes missing {rec.get('size_key')}")
+        errors.append(f"bridge {rec.get('name')}: bridges.sizes missing {size_key}")
         return
+    errors.extend(_bridge_size_errors(size_key, sizes))
     a = float(sizes.get("a") or 0.0)
     b = float(sizes.get("b") or 0.0)
+    c = float(sizes.get("c") or 0.0)
+    d = float(sizes.get("d") or 0.0)
     owner = rec.get("owner") or ""
     inst = next((i for i in netlist.get("instances") or []
                  if isinstance(i, dict) and i.get("name") == owner), None)
@@ -1005,6 +1280,12 @@ def _native_check_bridge_footprint(rec, values, netlist, recipes,
     ox0 = float(inst.get("pos_x_um") or 0.0)
     oy0 = float(inst.get("pos_y_um") or 0.0)
     plate = rec["primitives"][0]
+    boxes = [p for p in (rec.get("primitives") or [])
+             if isinstance(p, dict) and p.get("type") == "box"]
+    if len(boxes) != 2:
+        errors.append(f"bridge {rec.get('name')}: footprint needs 2 post boxes, "
+                      f"got {len(boxes)}")
+        return
     for param, rng in axis_ranges.items():
         for value in (rng["lo_um"], rng["hi_um"]):
             vals = dict(values)
@@ -1016,26 +1297,65 @@ def _native_check_bridge_footprint(rec, values, netlist, recipes,
                 oh = native_eval(rect["size"][1], vals)
                 px = native_eval(plate["origin"][0], vals)
                 py = native_eval(plate["origin"][1], vals)
+                pw = native_eval(plate["size"][0], vals)
+                ph = native_eval(plate["size"][1], vals)
                 pitch = (native_eval(vec[0], vals)
                          if isinstance(vec[0], str) else float(vec[0]))
+                post = []
+                for box in boxes:
+                    post.append((native_eval(box["origin"][0], vals),
+                                 native_eval(box["origin"][1], vals),
+                                 native_eval(box["size"][0], vals),
+                                 native_eval(box["size"][1], vals)))
             except NativeError as exc:
                 errors.append(f"bridge {rec.get('name')} @{value}: {exc}")
                 continue
+            # 配方的板/墩尺寸必须与 bridges.sizes 一致；否则 footprint 检查在骗自己。
+            if abs(pw - a) > 1e-6 or abs(ph - b) > 1e-6:
+                errors.append(f"bridge {rec.get('name')} @{value}: plate size "
+                              f"{pw:g}x{ph:g} != sizes a/b {a:g}x{b:g}")
+            for bx, by, bw, bh in post:
+                if abs(bw - d) > 1e-6 or abs(bh - c) > 1e-6:
+                    errors.append(f"bridge {rec.get('name')} @{value}: post size "
+                                  f"{bw:g}x{bh:g} != sizes d/c {d:g}x{c:g}")
             left, right = ox, ox + ow
             run_y = oy + 0.5 * oh
-            for k in range(n):
-                x = px + 0.5 * a + k * pitch
-                if x - 0.5 * a < left + edge - 1e-3:
-                    errors.append(
-                        f"bridge {rec.get('name')} @{value}: seat {x:.2f} left < {edge:g}")
-                    break
-                if x + 0.5 * a > right - edge + 1e-3:
-                    errors.append(
-                        f"bridge {rec.get('name')} @{value}: seat {x:.2f} right < {edge:g}")
-                    break
-            if abs(py + 0.5 * b - run_y) > 1e-6:
+            plate_y0, plate_y1 = py, py + ph
+            yc = py + 0.5 * ph
+            if abs(yc - run_y) > 1e-6:
                 errors.append(
                     f"bridge {rec.get('name')} @{value}: y off run centerline {run_y:.3f}")
+            for bx, by, bw, bh in post:
+                if by < plate_y0 - 1e-6 or by + bh > plate_y1 + 1e-6:
+                    errors.append(
+                        f"bridge {rec.get('name')} @{value}: post outside plate b")
+                    break
+            lower = min(post, key=lambda q: q[1])
+            upper = max(post, key=lambda q: q[1])
+            if lower[1] + lower[3] > run_y - 0.5 * oh + 1e-6:
+                errors.append(
+                    f"bridge {rec.get('name')} @{value}: lower post overlaps trace")
+            if upper[1] < run_y + 0.5 * oh - 1e-6:
+                errors.append(
+                    f"bridge {rec.get('name')} @{value}: upper post overlaps trace")
+            for k in range(n):
+                x0 = px + k * pitch
+                x1 = x0 + pw
+                if x0 < left + edge - 1e-3:
+                    errors.append(
+                        f"bridge {rec.get('name')} @{value}: seat {x0:.2f} left < {edge:g}")
+                    break
+                if x1 > right - edge + 1e-3:
+                    errors.append(
+                        f"bridge {rec.get('name')} @{value}: seat {x1:.2f} right < {edge:g}")
+                    break
+                for bx, _by, bw, _bh in post:
+                    bx0 = bx + k * pitch
+                    if bx0 < left + edge - 1e-3 or bx0 + bw > right - edge + 1e-3:
+                        errors.append(
+                            f"bridge {rec.get('name')} @{value}: post {bx0:.2f} "
+                            f"outside run")
+                        break
 
 
 def check_native(netlist: dict) -> list:
@@ -1067,6 +1387,12 @@ def check_native(netlist: dict) -> list:
     declared = set(values)
     if block.get("variables_digest") != _native_digest(netlist.get("variables") or {}):
         errs.append("variables_digest mismatch")
+    want_fp = block.get("fingerprint")
+    if want_fp is not None:
+        got_fp = _native_digest({k: v for k, v in block.items()
+                                 if k != "fingerprint"})
+        if got_fp != want_fp:
+            errs.append(f"native_sweep.fingerprint mismatch: {want_fp} != {got_fp}")
 
     axis_params = set()
     axis_ranges = {}
@@ -1075,6 +1401,11 @@ def check_native(netlist: dict) -> list:
             errs.append("axis is not an object")
             continue
         param = str(ax.get("param") or "")
+        policy_err = native_l_c_policy_error(
+            param, ax, _native_l_c_allowed(block))
+        if policy_err:
+            errs.append(policy_err)
+            continue
         m = NATIVE_AXIS_RE.match(param)
         if not m:
             errs.append(f"invalid axis name {param!r}")
@@ -1108,8 +1439,6 @@ def check_native(netlist: dict) -> list:
             errs.append(f"{param}: affine_ok must be true")
         if float(ax.get("max_residual_um", 1e9)) > NATIVE_AFFINE_TOL_UM:
             errs.append(f"{param}: residual too large")
-        if NATIVE_COUPLING_RE.search(param):
-            errs.append(f"{param}: L_c axis is forbidden")
         axis_ranges[param] = {"lo_um": lo, "hi_um": hi}
 
     for p in netlist.get("ports") or []:
@@ -1130,6 +1459,7 @@ def check_native(netlist: dict) -> list:
             errs.append(f"feature {(feat or {}).get('class')}: feature expressions are not allowed")
 
     used = set()
+    inst_names = {i.get("name") for i in netlist.get("instances") or []}
     for rec in recipes:
         if not isinstance(rec, dict):
             errs.append("recipe is not an object")
@@ -1137,6 +1467,9 @@ def check_native(netlist: dict) -> list:
         rname = rec.get("name") or "<unnamed>"
         if rec.get("frame") not in ("local", "global"):
             errs.append(f"{rname}: frame must be local/global")
+        if rec.get("frame") == "local" and rec.get("owner") not in inst_names:
+            errs.append(f"{rname}: local owner {rec.get('owner')!r} "
+                        "not in instances")
         prims = rec.get("primitives")
         if not isinstance(prims, list) or not prims:
             errs.append(f"{rname}: primitives must be non-empty")
@@ -1176,6 +1509,8 @@ def check_native(netlist: dict) -> list:
     seeds = (netlist.get("bridges") or {}).get("seeds") or []
     seats = 0
     bridge_recipes = [r for r in recipes if r.get("frame") == "global"]
+    if bridge_recipes and not seeds:
+        errs.append("bridges.seeds 为空，无法证明臂桥座覆盖")
     for rec in bridge_recipes:
         dup = rec.get("duplicate") or {}
         n = int(dup.get("count") or 0)
@@ -1227,6 +1562,14 @@ def native_local_recipes(netlist: dict) -> list[dict]:
     block = netlist.get("native_sweep") or {}
     return [r for r in block.get("recipes") or []
             if isinstance(r, dict) and r.get("frame") == "local" and r.get("name")]
+
+
+def native_local_recipe_map(netlist: dict) -> dict[str, list[dict]]:
+    """owner → local 配方，保持网表声明顺序；实例构建时按 owner 就地取用。"""
+    out: dict[str, list[dict]] = {}
+    for rec in native_local_recipes(netlist):
+        out.setdefault(rec.get("owner"), []).append(rec)
+    return out
 
 
 def native_bridge_recipes(netlist: dict) -> list[dict]:
@@ -1325,9 +1668,24 @@ def _apply_native_variables(netlist: dict) -> dict:
 # ---------------- 图元配方 → AEDT Draw（固定操作枚举） ----------------
 
 def _native_affine_expr(offset_expr: str, b: float, scale_expr: str) -> str:
-    """``offset_expr + b * scale_expr``，保持 arith1 可解析。"""
+    """``offset_expr + b * scale_expr``，保持 arith1 可解析。
+
+    ``scale_expr`` 是数值时把乘积折成一个常数项；``to_aedt`` 只给加法项补
+    ``um``，留着 ``0.707 * 20`` 这种纯数字乘积会变成无量纲，弧点被 AEDT
+    当成共线。变量半径才保留乘积形式。
+    """
     if abs(b) < 5e-13:
         return offset_expr
+    try:
+        scale = float(scale_expr)
+    except (TypeError, ValueError):
+        scale = None
+    if scale is not None:
+        val = b * scale
+        if abs(val) < 5e-13:
+            return offset_expr
+        sign = " + " if val > 0 else " - "
+        return f"({offset_expr}){sign}{_native_fmt_num(abs(val))}"
     if abs(b - 1.0) < 5e-13:
         return f"({offset_expr}) + ({scale_expr})"
     if abs(b + 1.0) < 5e-13:
@@ -1335,9 +1693,19 @@ def _native_affine_expr(offset_expr: str, b: float, scale_expr: str) -> str:
     return f"({offset_expr}) + {_native_fmt_num(b)} * ({scale_expr})"
 
 
+def _native_expr_str(value) -> str:
+    """图元参数值 → arith1 表达式字符串；数值按 µm 常数格式化。"""
+    return value if isinstance(value, str) else _native_fmt_num(float(value))
+
+
 def _native_arc_points(prim: dict):
-    """环形/扇形扇区 → ``(points, kinds)``，坐标仍是 arith1 表达式。"""
-    cx, cy = prim["center"]
+    """环形/扇形扇区 → ``(points, kinds)``，坐标仍是 arith1 表达式。
+
+    环形扇区从 a1 处径向线的半径中点 M 起笔：首段必须是 Line（AEDT 对
+    首段 Arc 不稳定，静态建面同样避免），随后内弧、a0 处径向线、外弧；
+    ``close_surface`` 补 O(a1)→M。两段弧都保留，收口不会把弧收成弦。
+    """
+    cx, cy = (_native_expr_str(v) for v in prim["center"])
     ri, ro = prim["inner"], prim["outer"]
     a0 = math.radians(native_eval(prim["start_deg"], {}))
     sw = math.radians(native_eval(prim["sweep_deg"], {}))
@@ -1346,6 +1714,7 @@ def _native_arc_points(prim: dict):
     z = prim["z"]
 
     def pt(radius, ang):
+        radius = _native_expr_str(radius)
         return [_native_affine_expr(cx, math.cos(ang), radius),
                 _native_affine_expr(cy, math.sin(ang), radius),
                 z]
@@ -1356,8 +1725,19 @@ def _native_arc_points(prim: dict):
         # 4 点：圆心 → 弧起点 → 弧中点 → 弧终点。最后一条直线由
         # close_surface 自动补回圆心；再列一段 Line 会缺一个点，pyaedt 拒建。
         return [[cx, cy, z]] + outer, ["Line", "Arc"]
+    ri_v, ro_v = native_eval(ri, {}), native_eval(ro, {})
     inner = [pt(ri, a1), pt(ri, am), pt(ri, a0)]
-    return outer + inner, ["Arc", "Line", "Arc"]
+    # 半径中点 M 落在 a1 径向线上；半径是数值时由 _native_affine_expr
+    # 折成单个常数项，to_aedt 才会补 um。
+    mid = pt(0.5 * (ri_v + ro_v), a1)
+    pts = [mid] + inner + outer
+    kinds = ["Line", "Arc", "Line", "Arc"]
+    need = 1 + sum(2 if k == "Arc" else 1 for k in kinds)
+    if len(pts) != need:
+        raise NativeError(
+            f"arc {prim.get('name')}: 点数 {len(pts)} != 1 + Σ(Line 1, Arc 2) "
+            f"= {need}")
+    return pts, kinds
 
 
 def _native_build_primitive(hfss, recipe: dict, prim: dict,
@@ -1410,10 +1790,10 @@ def _native_build_primitive(hfss, recipe: dict, prim: dict,
 
 
 def _native_set_variable(hfss, name: str, value_um: float) -> None:
-    """raw ChangeProperty 写本地变量；变量不存在时先 NewProps，再 ChangedProps。
+    """raw ChangeProperty 写本地变量；空设计先 NewProps，已有变量再 ChangedProps。
 
-    G2 实测 ``hfss.odesign.ChangeProperty`` 能建/改 LocalVariableTab；
-    ``modeler.oeditor.ChangeProperty`` 对 ChangedProps 会报 gRPC 错。
+    先 ChangedProps 试探会在 Message Manager 留下
+    ``Property 'arm_0' does not exist`` 的红错；新设计一律先建。
     """
     val = f"{_native_fmt_num(float(value_um))}um"
     tab = ["NAME:LocalVariableTab", ["NAME:PropServers", "LocalVariables"]]
@@ -1423,7 +1803,7 @@ def _native_set_variable(hfss, name: str, value_um: float) -> None:
         ["NAME:NewProps", ["NAME:" + name, "PropType:=", "VariableProp",
                            "UserDef:=", True, "Value:=", val]]]]
     errors = []
-    for label, arg in (("ChangedProps", changed), ("NewProps", created)):
+    for label, arg in (("NewProps", created), ("ChangedProps", changed)):
         try:
             hfss.odesign.ChangeProperty(arg)
             return
@@ -1535,6 +1915,40 @@ def _native_build_bridge(hfss, rec: dict) -> list[str]:
     return names
 
 
+def _native_build_owner_recipes(hfss, recs, inst, metals, etches,
+                                name_of) -> list[str]:
+    """在当前实例 CS 里建该 owner 的全部 local 配方，并登记 subtract/unite 表。"""
+    objects = []
+    for rec in recs:
+        obj = _native_build_recipe_group(hfss, rec)
+        chip = rec.get("chip") or inst.get("chip")
+        if rec.get("subtract"):
+            etches.setdefault(chip, []).append(
+                (obj, inst.get("etch_group") or f"etch_{chip}"))
+        else:
+            metals.setdefault(chip, []).append(obj)
+        if rec.get("member"):
+            name_of[rec["member"]] = obj
+        objects.append(obj)
+    return objects
+
+
+def build_native_bridges(hfss, netlist: dict, with_bridges: bool = True) -> int:
+    """按 ``frame=global`` 配方建臂桥并 DuplicateAlongLine，返回桥板份数。
+
+    由渲染入口在 bridges 步调用，让 PEC 与桥面自检把原生桥板一起算。
+    """
+    if not with_bridges:
+        return 0
+    plates = 0
+    for rec in native_bridge_recipes(netlist):
+        _set_wcs(hfss, "Global")
+        _native_build_bridge(hfss, rec)
+        plates += int((rec.get("duplicate") or {}).get("count") or 0)
+    _set_wcs(hfss, "Global")
+    return plates
+
+
 def build_native_recipes(hfss, netlist: dict, *, insts=None, metals=None,
                          etches=None, name_of=None, failures=None,
                          with_bridges: bool = True,
@@ -1543,7 +1957,9 @@ def build_native_recipes(hfss, netlist: dict, *, insts=None, metals=None,
 
     ``local`` 配方在实例相对 CS 里建，图元 unite 成 recipe 名（现有管线
     期望的对象名）；``global`` 配方（桥）在 Global 建并 DuplicateAlongLine。
-    返回 ``{"objects": [...], "bridge_plates": N, "variables": {...}}``。
+    ``render_netlist`` 按实例顺序逐条调用本文件的 local 辅助函数；本函数
+    保留给一次性构建与测试。返回 ``{"objects": [...], "bridge_plates": N,
+    "variables": {...}}``。
     """
     block = netlist.get("native_sweep")
     if not block:
@@ -1557,41 +1973,19 @@ def build_native_recipes(hfss, netlist: dict, *, insts=None, metals=None,
     metals = metals if metals is not None else {}
     etches = etches if etches is not None else {}
     name_of = name_of if name_of is not None else {}
-    failures = failures if failures is not None else []
     objects: list[str] = []
 
-    by_owner: dict[str, list] = {}
-    for rec in block.get("recipes") or []:
-        if rec.get("frame") == "local":
-            by_owner.setdefault(rec.get("owner"), []).append(rec)
-    for owner, recs in by_owner.items():
+    for owner, recs in native_local_recipe_map(netlist).items():
         inst = insts.get(owner)
         if inst is None:
             raise NativeError(f"native recipe: owner {owner!r} 不在 instances")
         z = float(inst.get("z_um", 0.0))
         _set_wcs(hfss, _native_instance_cs(hfss, inst, z))
-        for rec in recs:
-            obj = _native_build_recipe_group(hfss, rec)
-            chip = rec.get("chip") or inst.get("chip")
-            if rec.get("subtract"):
-                etches.setdefault(chip, []).append(
-                    (obj, inst.get("etch_group") or f"etch_{chip}"))
-            else:
-                metals.setdefault(chip, []).append(obj)
-            if rec.get("member"):
-                name_of[rec["member"]] = obj
-            objects.append(obj)
+        objects.extend(_native_build_owner_recipes(
+            hfss, recs, inst, metals, etches, name_of))
         _set_wcs(hfss, "Global")
 
-    bridge_plates = 0
-    if with_bridges:
-        for rec in block.get("recipes") or []:
-            if rec.get("frame") != "global" or not rec.get("duplicate"):
-                continue
-            _set_wcs(hfss, "Global")
-            _native_build_bridge(hfss, rec)
-            bridge_plates += int((rec.get("duplicate") or {}).get("count") or 0)
-    _set_wcs(hfss, "Global")
+    bridge_plates = build_native_bridges(hfss, netlist, with_bridges)
     return {"objects": objects, "bridge_plates": bridge_plates,
             "variables": variables}
 
@@ -1852,11 +2246,16 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
     seeds = bridges.get("seeds") or bridges.get("runs") or []
     native_build = bool((cfg or {}).get("native_build") and data.get("native_sweep"))
     native_step = None
+    native_plates = 0
     if native_build:
         covered = native_covered_bridge_segments(data)
         seeds = [s for s in seeds
                  if str(s.get("segment") or s.get("group")) not in covered]
-        recs = native_local_recipes(data) + native_bridge_recipes(data)
+        local_recs = native_local_recipes(data)
+        bridge_recs = native_bridge_recipes(data)
+        recs = local_recs + bridge_recs
+        native_plates = native_bridge_plate_count(
+            data, with_bridges=bool((cfg or {}).get("with_bridges", True)))
         variables = {}
         try:
             official, incidental = _native_vars(data)
@@ -1869,10 +2268,12 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
             "method": "primitive_recipe",
             "recipes": len(recs),
             "primitives": sum(len(r.get("primitives") or []) for r in recs),
+            "local_recipes": len(local_recs),
+            "bridge_recipes": len(bridge_recs),
             "variables": {k: f"{v:g}um" for k, v in sorted(variables.items())},
-            "bridge_plates": native_bridge_plate_count(
-                data, with_bridges=bool((cfg or {}).get("with_bridges", True))),
-            "note": "按 native_sweep 图元配方建动特征；之后仍 subtract → unite → fillet → PEC",
+            "bridge_plates": native_plates,
+            "note": "local 配方在各自实例位置就地建；global 桥配方在 bridges 步建；"
+                    "之后仍 subtract → unite → fillet → PEC",
         }
     steps = [
         {"op": "construct_segments",
@@ -1906,13 +2307,25 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
          "method": "seed_and_duplicate_along_line",
          "DuplicateAlongLine": True,
          "seeds": len(seeds),
-         "note": "每段种子桥按座数 DuplicateAlongLine，不按绝对点逐座建"},
+         "native_recipes": len(native_bridge_recipes(data)) if native_build else 0,
+         "native_plates": native_plates,
+         "note": "每段种子桥按座数 DuplicateAlongLine，不按绝对点逐座建；"
+                 "native 桥配方也在本步建，与静态桥一起赋 PEC、一起自检"},
     ]
     if native_step is not None:
         # 图元配方在 subtract 之前建；默认路径不插入该步。
         steps.insert(2, native_step)
+    bridge_step = next(s for s in steps if s.get("op") == "bridges")
+    if not native_build:
+        # 默认计划保持原样：不出现 native 键，note 也不提 native。
+        bridge_step.pop("native_recipes", None)
+        bridge_step.pop("native_plates", None)
+        bridge_step["note"] = "每段种子桥按座数 DuplicateAlongLine，不按绝对点逐座建"
     by_op = {s.get("op"): s for s in steps}
     merged_groups = merged_etch_groups(data)
+    _, merged_plan, _, _ = merged_etch_plan(
+        data, raw_etch=bool((cfg or {}).get("raw_etch")))
+    circle_sheets = [s for s in merged_plan if s.get("circle")]
     result = {
         "steps": steps,
         "geometry": {"method": "constructive", "uses_segments": True},
@@ -1929,6 +2342,13 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
             "groups": len(merged_groups),
             "surfaces": sum(len(g.get("merged_surfaces") or [])
                             for g in merged_groups if g.get("status") == "ok"),
+            "circles": len(circle_sheets),
+            "circle_sheets": [{"name": s["name"],
+                               "center": s["circle"]["center"],
+                               "radius_um": s["circle"]["radius"],
+                               "fit_max_dev_um": s["circle"]["fit_max_dev_um"],
+                               "points": s["circle"]["points"]}
+                              for s in circle_sheets],
             "raw_etch_fallback": "--raw-etch",
         },
         "with_airbox": with_airbox,
@@ -2121,11 +2541,12 @@ def _ring_points_and_arcs(ring):
     return ring, None
 
 
-def add_sheet(modeler, name: str, rings: list, z_um: float):
+def add_sheet(modeler, name: str, rings: list, z_um: float, circle=None):
     """一次创建外环和全部内孔，再执行一次批量 subtract。
 
     每个 ring 可以是点列，也可以是 ``{"points": [...], "arc_segments": [...]}``。
-    带弧的环优先用原生直线/圆弧建面；建弧失败或无弧时回退点列，几何不变。
+    ``circle``（``circle_ring_fit`` 的返回值）只在整环确认是整圆时传入：
+    优先用 raw ``CreateCircle`` 建面；失败回退原生弧，再回退点列。
     同一张 sheet 的外环和孔可以各自有/没有弧。
     """
     norm = [_ring_points_and_arcs(r) for r in rings]
@@ -2133,7 +2554,11 @@ def add_sheet(modeler, name: str, rings: list, z_um: float):
         print(f"[warn] invalid outer ring: {name}")
         return None
 
-    def _make_ring(points, arcs, obj_name):
+    def _make_ring(points, arcs, obj_name, circle_fit=None):
+        if circle_fit:
+            made = _create_circle_ring(modeler, obj_name, circle_fit, z_um)
+            if made is not None:
+                return made
         if arcs:
             made = _create_arc_ring(modeler, obj_name, arcs, z_um)
             if made is not None:
@@ -2148,11 +2573,11 @@ def add_sheet(modeler, name: str, rings: list, z_um: float):
         return modeler.create_polyline(
             pts, close_surface=True, cover_surface=True, name=obj_name)
 
-    outer = _make_ring(norm[0][0], norm[0][1], name)
+    outer = _make_ring(norm[0][0], norm[0][1], name, circle)
     if not outer:
         print(f"[warn] sheet NOT created: {name}")
         return None
-    made = outer.name
+    made = getattr(outer, "name", outer)
 
     # 内孔集中创建，最后只调用一次布尔减法，避免每个孔都触发一次 AEDT 操作。
     holes = []
@@ -2163,7 +2588,7 @@ def add_sheet(modeler, name: str, rings: list, z_um: float):
             print(f"[warn] hole {i} failed: {name} -> sheet dropped")
             _delete_quietly(modeler, holes + [made])
             return None
-        holes.append(hobj.name)
+        holes.append(getattr(hobj, "name", hobj))
     if holes:
         ok = False
         try:
@@ -2285,6 +2710,32 @@ def _ensure_line_ends(segs):
     new = segs[:li] + [a, b] + segs[li + 1:]
     k = li + 1
     return new[k:] + new[:k]
+
+
+def _create_circle_ring(modeler, name, circle, z_um):
+    """raw ``CreateCircle`` 建整圆面；失败删半成品并返回 None（由调用方回退）。"""
+    try:
+        made = _raw_create_circle(modeler, circle["center"], circle["radius"],
+                                  z_um, name)
+    except Exception as exc:                            # noqa: BLE001
+        print(f"[circle] {name}: CreateCircle 失败 ({type(exc).__name__}: {exc})，"
+              "回退弧/折线")
+        try:
+            if name in list(modeler.object_names):
+                modeler.delete([name])
+        except Exception:                               # noqa: BLE001
+            pass
+        return None
+    if not isinstance(made, str) or not made:
+        print(f"[circle] {name}: CreateCircle 返回 {made!r}，回退弧/折线")
+        return None
+    if made != name:
+        print(f"[circle] {name}: CreateCircle 返回名 {made!r} 与请求名不同")
+    else:
+        print(f"[circle] {name}: CreateCircle r={circle['radius']:.6f}um "
+              f"center=({circle['center'][0]:.6f},{circle['center'][1]:.6f}) "
+              f"z={z_um:g}um")
+    return made
 
 
 def _create_arc_ring(modeler, name, segs, z_um):
@@ -3458,6 +3909,22 @@ def _raw_create_rectangle(modeler, origin, sizes, name, material=None):
     return modeler.oeditor.CreateRectangle(arg_1, _object_attributes(name, material))
 
 
+def _raw_create_circle(modeler, center, radius, z_um, name, material=None):
+    """raw ``oeditor.CreateCircle`` 建 Z 向整圆 sheet（模型单位 µm）。
+
+    中心/半径必须带 ``um`` 字符串；传裸 float 时 AEDT 2024.2 会报
+    ``invalid parameters to CreateCircle`` / ``PK_CURVE_make_wire_body_2``。
+    """
+    def _um(value):
+        return f"{float(value):.12g}um"
+
+    arg_1 = ["NAME:CircleParameters",
+             "XCenter:=", _um(center[0]), "YCenter:=", _um(center[1]),
+             "ZCenter:=", _um(z_um), "Radius:=", _um(radius),
+             "WhichAxis:=", "Z"]
+    return modeler.oeditor.CreateCircle(arg_1, _object_attributes(name, material))
+
+
 def _raw_create_box(modeler, origin, sizes, name, material):
     arg_1 = ["NAME:BoxParameters",
              "XPosition:=", origin[0], "YPosition:=", origin[1], "ZPosition:=", origin[2],
@@ -3953,6 +4420,145 @@ def _attach_ring_arcs(rings, local_ring):
     return out
 
 
+# 整圆识别：合并负片里的 Q 面是 1024 边正多边形（Shapely buffer 的离散圆），
+# 只有所有顶点、所有边的矢高、面积都落在下面的阈值内才换成 CreateCircle。
+# 0.05 µm 与导出端弧拟合的 ARC_GATE_DEV_UM 一致，不额外放水。
+CIRCLE_FIT_TOL_UM = 0.05
+CIRCLE_MIN_POINTS = 8
+
+
+def _ring_body_points(ring):
+    """去连续重复点、去闭合点，返回可索引的浮点点列。"""
+    body = []
+    for p in ring or []:
+        x, y = float(p[0]), float(p[1])
+        if not body or abs(x - body[-1][0]) > 1e-9 or abs(y - body[-1][1]) > 1e-9:
+            body.append((x, y))
+    if len(body) > 1 and abs(body[0][0] - body[-1][0]) <= 1e-9 \
+            and abs(body[0][1] - body[-1][1]) <= 1e-9:
+        body.pop()
+    return body
+
+
+def _solve3(mat, rhs):
+    """3x3 高斯消元；奇异返回 None。"""
+    m = [list(mat[i]) + [rhs[i]] for i in range(3)]
+    for col in range(3):
+        pivot = max(range(col, 3), key=lambda r: abs(m[r][col]))
+        if abs(m[pivot][col]) < 1e-18:
+            return None
+        m[col], m[pivot] = m[pivot], m[col]
+        pv = m[col][col]
+        for j in range(col, 4):
+            m[col][j] /= pv
+        for r in range(3):
+            if r == col:
+                continue
+            f = m[r][col]
+            if f:
+                for j in range(col, 4):
+                    m[r][j] -= f * m[col][j]
+    return [m[i][3] for i in range(3)]
+
+
+def _kasa_circle(pts):
+    """Kasa 代数最小二乘圆，返回 ``(cx, cy, r)``；退化返回 None。"""
+    n = len(pts)
+    if n < 3:
+        return None
+    sx = sy = sxx = syy = sxy = sxz = syz = sz = 0.0
+    for x, y in pts:
+        z = x * x + y * y
+        sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y
+        sxz += x * z; syz += y * z; sz += z
+    sol = _solve3([[sxx, sxy, sx], [sxy, syy, sy], [sx, sy, n]],
+                  [-sxz, -syz, -sz])
+    if not sol:
+        return None
+    d, e, f = sol
+    cx, cy = -d / 2.0, -e / 2.0
+    v = cx * cx + cy * cy - f
+    if v <= 0:
+        return None
+    return cx, cy, math.sqrt(v)
+
+
+def _polygon_area(pts):
+    area = 0.0
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:] + pts[:1]):
+        area += x0 * y1 - x1 * y0
+    return 0.5 * abs(area)
+
+
+def circle_ring_fit(ring, tol_um: float = CIRCLE_FIT_TOL_UM):
+    """点列外环 → 整圆参数；不是整圆返回 None。
+
+    判据（全部满足才返回）：
+    * 至少 ``CIRCLE_MIN_POINTS`` 个点；
+    * 所有顶点到拟合圆的径向偏差 ≤ ``tol_um``；
+    * 每条弦（相邻顶点连线）中点到拟合圆的偏差 ≤ ``tol_um``，防止把粗
+      多边形（顶点都在圆上、边却是长弦）当成整圆；
+    * 面积与 ``πr²`` 的差 ≤ ``2πr·tol_um``（由同一径向容差推出的面积带）。
+
+    返回 dict：``center`` / ``radius`` / ``fit_max_dev_um`` /
+    ``edge_sagitta_um`` / ``area_rel`` / ``points``。
+    """
+    pts = _ring_body_points(ring)
+    if len(pts) < CIRCLE_MIN_POINTS:
+        return None
+    fit = _kasa_circle(pts)
+    if fit is None:
+        return None
+    cx, cy, r = fit
+    if r <= 0:
+        return None
+    dev = max(abs(math.hypot(x - cx, y - cy) - r) for x, y in pts)
+    if dev > tol_um:
+        return None
+    sag = 0.0
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:] + pts[:1]):
+        mx, my = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+        sag = max(sag, abs(math.hypot(mx - cx, my - cy) - r))
+    if sag > tol_um:
+        return None
+    area = _polygon_area(pts)
+    area_gate = 2.0 * math.pi * r * tol_um
+    if abs(area - math.pi * r * r) > area_gate:
+        return None
+    return {"center": [cx, cy], "radius": r, "fit_max_dev_um": dev,
+            "edge_sagitta_um": sag, "area_rel": area / (math.pi * r * r) - 1.0,
+            "points": len(pts)}
+
+
+def _arcs_on_circle(segs, fit, tol_um: float = CIRCLE_FIT_TOL_UM) -> bool:
+    """弧段是否全部落在拟合圆上；任一段超出容差即返回 False。"""
+    cx, cy = fit["center"]
+    r = fit["radius"]
+    for s in segs or []:
+        kind = s.get("kind") or s.get("type")
+        if kind == "line":
+            for p in (s["p0"], s["p1"]):
+                if abs(math.hypot(p[0] - cx, p[1] - cy) - r) > tol_um:
+                    return False
+            mx = 0.5 * (s["p0"][0] + s["p1"][0])
+            my = 0.5 * (s["p0"][1] + s["p1"][1])
+            if abs(math.hypot(mx - cx, my - cy) - r) > tol_um:
+                return False
+            continue
+        if abs(float(s.get("r", 0.0)) - r) > tol_um:
+            return False
+        scx, scy = s.get("c") or (0.0, 0.0)
+        if math.hypot(scx - cx, scy - cy) > tol_um:
+            return False
+        for p in (s.get("p0"), s.get("p1")):
+            if p is None or abs(math.hypot(p[0] - cx, p[1] - cy) - r) > tol_um:
+                return False
+        mid, _sweep = _arc_mid(s)
+        if abs(math.hypot(mid[0] - cx, mid[1] - cy) - r) > tol_um:
+            return False
+    return True
+
+
 NEEDLE_MAX_DEG = 5.0
 
 
@@ -4094,12 +4700,21 @@ def merged_etch_plan(netlist: dict, raw_etch: bool = False):
                 failures.append(f"merged_etch {gid}: surface {k} 外环退化")
                 ok = False
                 break
+            # 整圆（无孔、点列 + 弧段都在同一圆上）标记出来，渲染端直接用
+            # raw CreateCircle；任何一项不满足都保持原有弧/折线路径。
+            circle = None
+            if len(rings) == 1:
+                circle = circle_ring_fit(rings[0])
+                if circle is not None and surf.get("arc_segments") \
+                        and not _arcs_on_circle(surf["arc_segments"], circle):
+                    print(f"[circle] {gid} surface {k}: 弧段偏离拟合圆，回退")
+                    circle = None
             # 合并面可带导出端拟合的弧段；没有或建弧失败时 add_sheet 回落点列。
             rings = _attach_ring_arcs(rings, surf)
             name = gid if len(surfaces) == 1 else f"{gid}_{k}"
             group_sheets.append({"name": name, "member": None, "chip": chip,
                                  "z_um": z, "rings": rings, "subtract": True,
-                                 "etch_group": gid})
+                                 "etch_group": gid, "circle": circle})
         if not ok:
             continue
         sheets.extend(group_sheets)
@@ -4461,8 +5076,9 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
     """干净网表 → AEDT。不连 AEDT 时（未给 hfss 且 cfg 不要求连接）只返回构造摘要。
 
     ``native_build=True`` 是显式 opt-in：网表必须带 ``native_sweep``；配方
-    覆盖的 trace/cut sheets 与臂桥种子不再走预计算路径，改由
-    ``build_native_recipes`` 在 subtract 之前建。默认路径不变。
+    覆盖的 trace/cut sheets 与臂桥种子不再走预计算路径。local 配方在各自
+    实例的位置就地建（不排到全部静态单元/replica 之后），global 桥配方在
+    bridges 步建。默认路径不变。
 
     返回 dict：failures, unite_ok, fillet_ok, bridges_ok, 以及各类计数。
     """
@@ -4506,6 +5122,7 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                if with_bridges else [])
     native_recs = ((native_local_recipes(netlist) + native_bridge_recipes(netlist))
                    if native_build else [])
+    native_by_owner = native_local_recipe_map(netlist) if native_build else {}
     native_plates = (native_bridge_plate_count(netlist, with_bridges=with_bridges)
                      if native_build else 0)
     steps = unite_steps(netlist)
@@ -4519,6 +5136,7 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         "n_metal": sum(1 for s in sheets if not s["subtract"]),
         "n_etch": sum(1 for s in sheets if s["subtract"]) + len(merged_sheets),
         "n_merged_etch": len(merged_sheets),
+        "n_circle_sheets": sum(1 for s in merged_sheets if s.get("circle")),
         "n_etch_dropped": len(drop_names) if use_merged else 0,
         "n_replica_groups": len(replicas["groups"]),
         "n_replica_copies": 0,
@@ -4550,7 +5168,9 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         print(f"[render] 离线：{summary['n_sheets']} 张构造片，unite {len(steps)} 步，"
               f"倒角目标 {summary['fillet_targets']}，端口 {len(ports)}，"
               f"桥 {len(bridges)} 座（{summary['n_bridge_seeds']} 颗种子）"
-              f"{tail}。未连 AEDT（传 hfss= 或 cfg={{'connect': True}}）。")
+              f"{tail}；合并负片 {summary['n_merged_etch']} 张"
+              f"（圆面 {summary['n_circle_sheets']}）。"
+              "未连 AEDT（传 hfss= 或 cfg={'connect': True}）。")
         _perf_print(timings)
         return summary
 
@@ -4583,7 +5203,7 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
             gname = _draw_ground(hfss, chip, info)
             name_of[f"ground_{chip}"] = gname
         _perf_record(timings, "ground", time.perf_counter() - t, chips=len(chips))
-        # ---- 2) 实例相对 CS + 构造（卫生已在 construct_sheets 里做） ----
+        # ---- 2) 实例相对 CS + 构造（native local 配方随实例就地建） ----
         t = time.perf_counter()
         by_inst = {}
         for sh in sheets:
@@ -4592,17 +5212,35 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         replica_skip = replicas["skip"]
         replica_by_template = replicas["by_template"]
         template_drawn = {}
-        for iname, group in by_inst.items():
+        native_objects: list[str] = []
+        native_bridge_plates = 0
+        t_native_local = 0.0
+        for iname, inst in insts.items():
             if iname in replica_skip:
                 continue                       # 模板建完统一复制，见下面
-            inst = insts[iname]
+            group = by_inst.get(iname) or []
+            native_recs_here = native_by_owner.get(iname) or []
+            if not group and not native_recs_here:
+                continue
             z = float(inst.get("z_um", (chips.get(inst.get("chip")) or {}).get("z_um", 0.0)))
-            cs = _instance_cs(hfss, inst, z)
+            # native owner 在非 fresh 会话里可能已有 CS；先查名字再复用，
+            # 不拿 SetWCS 试探（缺失名字的 SetWCS 会污染会话）。
+            cs = (_native_instance_cs(hfss, inst, z) if native_recs_here
+                  else _instance_cs(hfss, inst, z))
             _set_wcs(hfss, cs)
-            drawn = _draw_sheet_list(hfss, group, metals, etches, name_of, failures)
+            drawn = (_draw_sheet_list(hfss, group, metals, etches, name_of, failures)
+                     if group else [])
+            if native_recs_here:
+                tn = time.perf_counter()
+                native_objects.extend(_native_build_owner_recipes(
+                    hfss, native_recs_here, inst, metals, etches, name_of))
+                t_native_local += time.perf_counter() - tn
             if iname in replica_by_template:
                 template_drawn[iname] = drawn
             _set_wcs(hfss, "Global")
+        if native_build:
+            _perf_record(timings, "native", t_native_local,
+                         objects=len(native_objects))
         # 模板实例建完后，在 Global 里沿 +x 复制；复制失败只对缺的成员回退。
         replicated = 0
         for tname, drawn in template_drawn.items():
@@ -4651,24 +5289,6 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
             print(f"[replica] {grp['group']}: 模板 {tname}，{len(members)} 个成员"
                   f"（回退 {len(missing)} 个）", flush=True)
         summary["n_replica_copies"] = replicated
-        # ---- 原生图元配方：在 subtract 之前建动特征 ----
-        native_bridge_plates = 0
-        if native_build:
-            t = time.perf_counter()
-            native_out = build_native_recipes(
-                hfss, netlist, insts=insts, metals=metals, etches=etches,
-                name_of=name_of, failures=failures, with_bridges=with_bridges,
-                apply_variables=False)
-            native_bridge_plates = int(native_out.get("bridge_plates") or 0)
-            _perf_record(timings, "native", time.perf_counter() - t,
-                         objects=len(native_out.get("objects") or []),
-                         bridge_plates=native_bridge_plates)
-            if native_bridge_plates != native_plates:
-                raise NativeError(
-                    f"native bridge plates {native_bridge_plates} != "
-                    f"expected {native_plates}")
-            print(f"[native] 建配方对象 {len(native_out.get('objects') or [])} 个，"
-                  f"桥板 {native_bridge_plates} 座", flush=True)
         # 合并负片是全局坐标面，按组自带的 z 在 Global 建一张 sheet。
         if merged_sheets:
             _set_wcs(hfss, "Global")
@@ -4676,7 +5296,8 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                 if sh["chip"] not in chips:
                     failures.append(f"construct {sh['name']}: chip 不在网表")
                     continue
-                made = add_sheet(hfss.modeler, sh["name"], sh["rings"], sh["z_um"])
+                made = add_sheet(hfss.modeler, sh["name"], sh["rings"], sh["z_um"],
+                                 circle=sh.get("circle"))
                 if not made:
                     failures.append(f"construct {sh['name']}")
                     continue
@@ -4691,7 +5312,8 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                      sheets=len(sheets) + len(merged_sheets),
                      replicas=replicated, arcs=n_arc_sheets)
         print(f"[render] 构造 {len(sheets) + len(merged_sheets)} 张"
-              f"（合并负片 {len(merged_sheets)}，复制 {replicated} 张，"
+              f"（合并负片 {len(merged_sheets)}，圆面 {summary['n_circle_sheets']}，"
+              f"复制 {replicated} 张，"
               f"弧面 {n_arc_sheets} 张），"
               f"用时 {time.perf_counter() - t0:.1f}s", flush=True)
         # ---- 3) 减负片：地 − (负片 ∪ 金属)，再删负片 ----
@@ -4795,9 +5417,18 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         # ---- 7) 种子桥 + DuplicateAlongLine ----
         t = time.perf_counter()
         built = 0
+        if native_build and with_bridges:
+            # 原生桥配方在本步建，和静态种子桥一起赋 PEC、一起自检。
+            native_bridge_plates = build_native_bridges(hfss, netlist)
+            if native_bridge_plates != native_plates:
+                raise NativeError(
+                    f"native bridge plates {native_bridge_plates} != "
+                    f"expected {native_plates}")
+        if native_build:
+            print(f"[native] 建配方对象 {len(native_objects)} 个，"
+                  f"桥板 {native_bridge_plates} 座", flush=True)
         if with_bridges and (bridges or native_bridge_plates):
-            # native_bridge_plates 已按配方建好；build_bridges 只建剩余静态
-            # 种子，但 PEC/自检把两批桥板一起算。
+            # build_bridges 只建剩余静态种子；PEC/自检把两批桥板一起算。
             built = build_bridges(hfss, {"bridges": bridges}, cfg, failures,
                                   native_plates=native_bridge_plates)
         bridges_ok = (built == len(bridges)) if with_bridges else None
@@ -4912,21 +5543,27 @@ def _merge_kept_etches(hfss, chip, items, failures) -> list:
         groups.setdefault(group or f"etch_{chip}", []).append(name)
     out = []
     for key, members in sorted(groups.items()):
-        obj = members[0]
-        if len(members) > 1:
+        # 组名对象已经在 members 里时，用它当 unite 的 blank，结果直接保留
+        # 组名；否则 unite 后再改名。不要拿别的对象改名到已存在的组名，
+        # AEDT 会把它变成 etch_..._2，etch_keep 就指向不存在的旧名。
+        ordered = ([key] + [m for m in members if m != key]
+                   if key in members else list(members))
+        obj = ordered[0]
+        if len(ordered) > 1:
             try:
-                ok = hfss.modeler.unite(list(members))
+                ok = hfss.modeler.unite(ordered)
             except Exception as exc:                        # noqa: BLE001
                 ok = False
                 failures.append(f"unite etches {key}: {type(exc).__name__}: {exc}")
             if not ok:
                 failures.append(f"unite etches {key}: 失败")
                 continue
-        try:
-            hfss.modeler[obj].name = key
-            obj = key
-        except Exception:                                   # noqa: BLE001
-            pass                                            # 改名失败不影响几何
+        if obj != key:
+            try:
+                hfss.modeler[obj].name = key
+                obj = key
+            except Exception:                               # noqa: BLE001
+                pass                                        # 改名失败不影响几何
         out.append(obj)
     return out
 

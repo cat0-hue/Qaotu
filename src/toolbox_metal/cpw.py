@@ -312,10 +312,62 @@ def _res_check_supported(res: dict):
         raise NotImplementedError(f"{res.get('name')}: ground_short=False 未支持")
 
 
+def _coupling_segment(segs):
+    cpl = next((s for s in segs or [] if s.get("role") == "coupling"), None)
+    if cpl is None:
+        raise ValueError("谐振器段配方缺 role=coupling 的耦合段")
+    return cpl
+
+
+def is_x_mirrored_segments(segs) -> bool:
+    """构造段是否已被水平镜像（耦合段方向 -x）。"""
+    cpl = _coupling_segment(segs)
+    return float(cpl["x1_local_um"]) < float(cpl["x0_local_um"])
+
+
+def mirror_local_segments_x(segs):
+    """段配方 ``x -> -x``（只动局部 x 坐标）。"""
+    out = []
+    for seg in segs or []:
+        item = dict(seg)
+        for key in ("x0_local_um", "x1_local_um"):
+            if key in item:
+                item[key] = -float(item[key])
+        out.append(item)
+    return out
+
+
+def _mirror_prims_x(prims):
+    """线+弧路径 ``x -> -x``：圆心/端点取反，角度 a -> pi-a，绕向反转。"""
+    out = []
+    for sg in prims:
+        if sg["type"] == "line":
+            out.append(_L((-sg["p0"][0], sg["p0"][1]),
+                          (-sg["p1"][0], sg["p1"][1])))
+        else:
+            out.append(_A((-sg["c"][0], sg["c"][1]), sg["r"],
+                          math.pi - sg["a0"], math.pi - sg["a1"],
+                          not sg["ccw"]))
+    return out
+
+
 def resonator_segments(res: dict, etch: bool):
     """MeanderHanger 局部几何：金属 = 中心线 ±w/2 平头；
-    缝 = 金属外扩 g 圆角（开路端），短接端在 x0 处平切（只留落在总线缝里的 1/4 圆）。"""
+    缝 = 金属外扩 g 圆角（开路端），短接端在 x0 处平切（只留落在总线缝里的 1/4 圆）。
+
+    构造式样假定短接端在 -x、总线朝 +y。水平镜像后这两个约定不再同时
+    成立（路径左法向翻到背向总线），所以先把段配方镜像回规范朝向，构造
+    完再把线+弧整体 ``x -> -x``；结果就是规范几何的严格镜像。
+    """
     _res_check_supported(res)
+    flip = is_x_mirrored_segments(res.get("segments") or [])
+    if flip:
+        res = dict(res, segments=mirror_local_segments_x(res.get("segments")))
+    segs = _resonator_segments_canonical(res, etch)
+    return _mirror_prims_x(segs) if flip else segs
+
+
+def _resonator_segments_canonical(res: dict, etch: bool):
     w, g = float(res["trace_width_um"]), float(res["trace_gap_um"])
     prims = fillet_polyline(resonator_centerline_points(res), float(res["fillet_um"]))
     S, E = _seg_start(prims[0]), _seg_end(prims[-1])
@@ -368,9 +420,20 @@ def resonator_feature_points(res: dict, classes=None):
     """谐振器特征点：短接端 2 点 + 第一转弯 23° 尖角 1 点（实例局部坐标）。
 
     ``classes`` 给出时只算其中声明的类（与旧渲染端按 ``splice.fillet.classes``
-    过滤一致）；``None`` 表示全部。
+    过滤一致）；``None`` 表示全部。水平镜像时先镜像回规范朝向计算，再把
+    点 ``x -> -x``，与几何构造同一套约定。
     """
     _res_check_supported(res)
+    flip = is_x_mirrored_segments(res.get("segments") or [])
+    if flip:
+        res = dict(res, segments=mirror_local_segments_x(res.get("segments")))
+    out = _resonator_feature_points_canonical(res, classes)
+    if flip:
+        out = [(cls, (-p[0], p[1])) for cls, p in out]
+    return out
+
+
+def _resonator_feature_points_canonical(res: dict, classes=None):
     segs = res["segments"]
     cpl = next(s for s in segs if s.get("role") == "coupling")
     w, g = float(res["trace_width_um"]), float(res["trace_gap_um"])

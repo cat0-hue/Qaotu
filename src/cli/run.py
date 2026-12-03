@@ -89,12 +89,26 @@ def cmd_assemble(args) -> int:
         res_lengths = spec.RES_LENGTHS
     cls = ([x.strip() for x in args.coupling_lengths.split(",")]
            if args.coupling_lengths else spec.COUPLING_LENGTHS)
+    mirror_kw = {}
+    if getattr(args, "unit_mirror", None) is not None:
+        mirror_units = None
+        if getattr(args, "mirror_units", None):
+            try:
+                mirror_units = [int(x) for x in args.mirror_units.split(",")
+                                if x.strip()]
+            except ValueError:
+                print(f"[参数] --mirror-units 需要逗号分隔的整数，"
+                      f"收到 {args.mirror_units!r}")
+                return 2
+        mirror_kw = dict(unit_mirror=args.unit_mirror,
+                         mirror_units=mirror_units)
     design = build_array(args.units, unit_pitch=args.pitch, freqs=freqs,
                          coupling_lengths=cls, res_lengths=res_lengths,
                          bus_width=spec.BUS_WIDTH, bus_gap=spec.BUS_GAP,
                          pf_opts=dict(spec.PF_OPTS),
                          res_length_shorten=spec.RES_LENGTH_SHORTEN,
-                         res_end_extension=spec.RES_END_EXTENSION)
+                         res_end_extension=spec.RES_END_EXTENSION,
+                         **mirror_kw)
     for i in range(args.units):
         r = design.components[f"u{i}_res"]
         u = design.components[f"u{i}_unit"]
@@ -114,6 +128,10 @@ def cmd_export(args) -> int:
             print(f"[参数] {exc}")
             return 2
     if design != "u10":
+        if getattr(args, "unit_mirror", None) is not None or getattr(
+                args, "mirror_units", None):
+            print("[参数] --unit-mirror/--mirror-units 只用于 u10 默认设计")
+            return 2
         if getattr(args, "native_sweep", False):
             print("[参数] --native-sweep 第一版只支持 u10 默认设计")
             return 2
@@ -150,7 +168,11 @@ def cmd_export(args) -> int:
                 overrides, n=args.n, lbus=args.lbus, l_stub=args.l_stub)
         data = hooks[design](**kwargs)
         if plan_from is not None:
-            export_ir.merge_plan_bundle(data, plan_from)
+            try:
+                export_ir.merge_plan_bundle(data, plan_from)
+            except ValueError as exc:
+                print(f"[参数] {exc}")
+                return 2
             print(f"[plan] 复用锚点 {args.plan_from} 指纹 "
                   f"{(data['bridges'].get('plan') or {}).get('fingerprint', '')}")
         out = (Path(args.out) if args.out
@@ -185,6 +207,10 @@ def cmd_export(args) -> int:
         argv += ["--anchor-gap", args.anchor_gap]
     if getattr(args, "no_anchor", False):
         argv += ["--no-anchor"]
+    if getattr(args, "unit_mirror", None) is not None:
+        argv += ["--unit-mirror", args.unit_mirror]
+        if getattr(args, "mirror_units", None):
+            argv += ["--mirror-units", args.mirror_units]
     if args.bridges:
         argv += ["--bridges"]
     if getattr(args, "no_cache", False):
@@ -200,9 +226,15 @@ def cmd_export(args) -> int:
         argv += ["--contract-v2"]
     if getattr(args, "native_sweep", False):
         argv += ["--native-sweep", "--native-axis", args.native_axis,
-                 "--native-unit", str(args.native_unit),
-                 "--native-lo", str(args.native_lo),
-                 "--native-hi", str(args.native_hi)]
+                 "--native-unit", str(args.native_unit)]
+        if args.native_span is not None:
+            argv += ["--native-span", str(args.native_span)]
+        if args.native_steps != 5:
+            argv += ["--native-steps", str(args.native_steps)]
+        if args.native_lo is not None:
+            argv += ["--native-lo", str(args.native_lo)]
+        if args.native_hi is not None:
+            argv += ["--native-hi", str(args.native_hi)]
         if args.native_anchor is not None:
             argv += ["--native-anchor", str(args.native_anchor)]
     return export_ir.main(argv)
@@ -268,6 +300,10 @@ def main(argv=None) -> int:
     p2.add_argument("--coupling-lengths", default=None)
     p2.add_argument("--lengths", default=None,
                     help="逗号分隔的每单元腔长；缺省用 spec.RES_LENGTHS")
+    p2.add_argument("--unit-mirror", choices=("x",), default=None,
+                    help="opt-in 整单元镜像（x）")
+    p2.add_argument("--mirror-units", default=None,
+                    help="整单元镜像的单元号，逗号分隔；缺省全部")
 
     p3 = sub.add_parser("export", help="③ 导出 JSON")
     p3.add_argument("--design", choices=("u10", "sample", "swapped",
@@ -296,6 +332,10 @@ def main(argv=None) -> int:
                     help="基准比特第一转弯到最近支节的间距，如 4000um")
     p3.add_argument("--no-anchor", action="store_true",
                     help="关闭 spec 的 PF_FIRST_UNIT 基准")
+    p3.add_argument("--unit-mirror", choices=("x",), default=None,
+                    help="opt-in 整单元镜像：x=关于该单元 Q 圆心竖线镜像所有成员")
+    p3.add_argument("--mirror-units", default=None,
+                    help="整单元镜像的单元号，逗号分隔；缺省全部")
     p3.add_argument("--bridges", action="store_true", default=spec.BRIDGES)
     p3.add_argument("--bridge-mode", choices=("exact", "template"),
                     default=spec.BRIDGE_MODE,
@@ -318,14 +358,18 @@ def main(argv=None) -> int:
     p3.add_argument("--native-axis", choices=("arm", "res_length"),
                     default="arm",
                     help="原生轴：arm=臂长 arm_i；res_length=腔长 res_length_i")
-    p3.add_argument("--native-unit", type=int, default=0,
-                    help="原生轴对应的单元号，默认 0")
+    p3.add_argument("--native-unit", default="0",
+                    help="原生轴对应的单元号，默认 0；all=全部单元各一条轴")
     p3.add_argument("--native-lo", type=float, default=None,
                     help="原生轴下界（µm）")
     p3.add_argument("--native-hi", type=float, default=None,
                     help="原生轴上界（µm）")
+    p3.add_argument("--native-span", type=float, default=None,
+                    help="每个单元各自的包络半宽（µm），即 anchor±span")
+    p3.add_argument("--native-steps", type=int, default=5, choices=(3, 5),
+                    help="每个轴的样本数：5=两端+中点+锚点，3=两端+锚点")
     p3.add_argument("--native-anchor", type=float, default=None,
-                    help="原生轴锚点（µm）；缺省取当前设计值")
+                    help="原生轴锚点（µm）；只用于单单元")
     p3.add_argument("--out", default=None,
                     help="缺省 out/u<units>_netlist.json")
 

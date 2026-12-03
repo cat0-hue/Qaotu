@@ -7,6 +7,9 @@
 > 本工程默认不使用 AEDT design variables；网表用实例局部坐标 + 派生参数，
 > 绝对坐标由渲染端计算。原生扫参是显式 opt-in：`export --native-sweep`
 > 才会写 `variables` / `native_sweep`，默认导出仍是 `variables: {}`。
+> `--native-unit all --native-span <µm>` 为 u0..u9 各写一条 `arm_i` /
+> `res_length_i` 轴，样本按各单元自己的锚点生成；`--native-steps 3|5`
+> 控制每轴样本数（3 = 两端 + 锚点）。
 
 ## 1. 工程变量总表
 
@@ -14,6 +17,8 @@
 |:--|:--|--:|:--:|:--|
 | 阵列 | `UNITS` | 10 | 个 | Q 盘数量 |
 | 阵列 | `PITCH_MM` | 2.262742 | mm | 相邻 Q 盘圆心距离（1.6√2） |
+| 阵列 | `UNIT_MIRROR` | None | — | opt-in 整单元镜像；None 关闭，`"x"` 关于 Q 圆心竖线镜像 |
+| 阵列 | `MIRROR_UNITS` | None | — | 整单元镜像的单元号列表；None = 全部 |
 | 阵列 | `BUS_WIDTH` | 10 | µm | 总线中心导体宽度 |
 | 阵列 | `BUS_GAP` | 5 | µm | 总线两侧缝隙 |
 | 衬底 | `SUBSTRATE_THICKNESS` / `H_UM` | 500 | µm | 与既有 HFSS（Pi_all / 工程 B）一致；C_chip / Q_chip 的 size_z 同步为此值。不是 Metal 默认 280 µm |
@@ -97,11 +102,95 @@
 | 端口 | 2 |
 | SHA256 | `3456f924bc1e5c1ad2fe553dab96c2565ddf23d5c43beee6385576b41ac08b4a` |
 
+## 3.1 全单元原生扫参（opt-in）
+
+默认导出不写 `variables` / `native_sweep`；下面参数只在显式
+`--native-sweep` 时生效。
+
+| 参数 | 说明 |
+|:--|:--|
+| `--native-unit all` | 为 u0..u9 各生成一条轴；`N` 仍是单单元 |
+| `--native-axis arm` | 轴名 `arm_i`；`res_length` 对应 `res_length_i` |
+| `--native-span <µm>` | 每个单元各自的包络半宽，即 `anchor±span`；与 `--native-lo/--native-hi` 互斥 |
+| `--native-steps 3\|5` | 每轴样本数，默认 5；3 = 两端 + 锚点 |
+| `--native-anchor <µm>` | 仅单单元使用；all 模式按各单元自己的臂长/腔长 |
+
+导出（10 个 arm 轴，不连 AEDT）：
+
+```bat
+.venv\Scripts\python.exe -m Qaotu.src.cli.run export --units 10 ^
+    --native-sweep --native-axis arm --native-unit all ^
+    --native-span 10 --native-steps 3 ^
+    --out projects\Qaotu\src\out\_verify\scratch\native-all\u10_native_all.json
+```
+
+- 每个单元的 trace/cut/臂桥配方只引用本单元的变量；臂桥份数固定
+  （u0..u9 各 17 座，共 170）。
+- 渲染端 `build --native-build` 按实例顺序建全部 `u*_res`，跳过配方
+  覆盖的 trace/cut sheets 与 40 颗臂桥种子；失败即停。
+- `L_c` 轴仍拒绝；`build_block` / `validate` / `check_native` 共用同一门禁，
+  块内 `policy.l_c_allowed=false`（`NATIVE_L_C_ALLOWED=False`）；G3 未开放。
+  实测验与“只动 `uN_res`、不动 Cbit/Flip/Moat/合并负片”的结论见
+  `docs/netlist-path/18-lc-audit.md`。
+
+## 3.2 桥离线检查（区间 / 原生）
+
+- `build_hfss.py --check-plan` 从 `bridges.seeds` 重算 bus/stub/arm/total
+  座数与 `plan.fingerprint`，空 seeds 拒绝；`bridges.seeds` 与
+  `splice.seed_cs` 必须逐条一致。
+- `--check-native` 重算 `native_sweep.fingerprint`，空 `bridges.seeds`
+  拒绝；桥配方必须有 2 个桥墩 box。
+- 两条检查都按整座桥 footprint 复查窗口/运行段：x/y、板宽 `b`、桥墩
+  `c/d`；`b` 覆盖宿主槽宽、桥墩内沿不进入走线。
+- 默认导出不变：`version: 1`、`variables: {}`、57 颗种子 / 571 座、
+  三份交付网表 sha256 与上表一致。
+
+## 3.2 单单元镜像（opt-in）
+
+默认导出不启用；下面参数只在显式 `--unit-mirror x --mirror-units` 时生效。
+镜像在导出端只应用一次：选定单元的谐振器 / Cbit / FlipUnit / Moat 作为
+刚体关于该单元 Q 圆心竖线反射，端口 / 特征 / 禁区 / 桥跨度 / replica
+帧同步变换。旧 `mirror=True` 的 FlipUnit 镜像仍在默认路径，但改走同一
+通用路径（`keep_frame`），三份交付网表不变。
+
+| 参数 | 说明 |
+|:--|:--|
+| `--unit-mirror x` | 开启整单元镜像 |
+| `--mirror-units 1` | 只镜像 u1；逗号分隔可给多个，缺省全部 |
+| `spec.UNIT_MIRROR` / `MIRROR_UNITS` | 等价的参数层默认值，默认 None |
+
+导出（10 比特、只镜像 u1，不连 AEDT）：
+
+```bat
+.venv\Scripts\python.exe -m Qaotu.src.cli.run export --units 10 ^
+    --unit-mirror x --mirror-units 1 ^
+    --out projects\Qaotu\src\out\_verify\scratch\mirror-transform\u1_mirror.json
+```
+
+交付物：`src/out/_verify/scratch/mirror-transform/u1_mirror.json`
+
+| 项目 | 值 |
+|:--|:--|
+| 文件大小 (B) | 7,300,144 |
+| sha256 | `3290d14f1a271660f393c95b3fd517766cc343265553027e93ab2de4c2f3dbb5` |
+| 实例 / 构造段 | 41 / 58 |
+| 桥种子 / 桥座 | 57 / 569 |
+| 端口 / 倒角目标 | 2 / 82 |
+| 离线 `--check` / `--dry-run` | 通过（100 张构造片、25 步 unite） |
+
+相对默认 u10，镜像只改了 u1：`u1_res` 耦合中心
+`-9201.936 → -7891.936 µm`，`u1_unit` 朝向 `405° → -405°`，
+`u1_cbit / u1_unit / u1_moat` 的 Q 圆心不变；u1 内部
+`res ↔ cbit` 距离仍 706.576 µm。桥座 571 → 569 是 u1 耦合禁区
+移到 Q 圆心另一侧后，总线自由区间少两颗桥座。
+
+镜像布局的视觉与连接需内网建模确认；离线只证明几何/合同。
+
 ## 4. 建模脚本
 
 | 文件 | 大小 (B) | SHA256 |
 |:--|--:|:--|
-| `build_hfss.py` | 235,953 | `63ecce052896cc391a85ee5720e7b1d2f0069598e6da1603d31247dfd67177d5` |
+| `build_hfss.py` | 265,244 | `869dfcd86c7a7efb3b0819c7a0d304f394c018623e73778413715b69f2c28ee9` |
 | `check_model.py` | 8,427 | `C296319E32A95C24A691F7ACA8578FD3F3B6F017B63A4B6BEEECBD571449C3B9` |
 
 正式建模参数：

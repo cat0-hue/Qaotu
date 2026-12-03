@@ -1760,8 +1760,17 @@ def export_netlist(design=None, *, bridges: bool = True,
     n_units = len(units)
 
     def _make(name, comp, decl, unit):
-        meta_of[name] = decl
+        from ..toolbox_metal import frame_transform as FT
+        tf = FT.from_meta(decl)
         c = _contribution(design, name, comp, decl, unit)
+        if tf is not None:
+            # frame transform 只在导出时应用一次：贡献层的局部/世界几何
+            # 同时烘焙，下游 sheets / features / ports / bridges 全部消费
+            # 烘焙后的实例，渲染端不再二次镜像。
+            c = FT.mirror_contribution(c, tf)
+            decl = FT.mirror_decl_geometry(decl, tf)
+            decls[name] = decl
+        meta_of[name] = decl
         contribs.append(c)
         inst = to_instance(c, decl)
         # 构造段实例立即挂图元配方；声明式段器件直接用自己的 sheets。
@@ -2074,7 +2083,10 @@ def check_netlist_contract(data: dict) -> list[str]:
     # 原生扫参不占用 E 规则号：它是 opt-in 的 N 系列合同，只在块存在时校验。
     if "native_sweep" in data:
         from ..toolbox_metal import native_sweep as NS
+        from . import feature_recompute as FR
         bad.extend(NS.validate(data.get("native_sweep"), data))
+        # 锚点 features 必须能从实例参数重算；非锚点样本重算不得崩溃。
+        bad.extend(FR.check_native_features(data))
     return bad
 
 

@@ -30,7 +30,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+from Qaotu.src import spec
 from Qaotu.src.exporters import export_ir
+from Qaotu.src.exporters import feature_recompute as FR
 from Qaotu.src.tests.arch_hooks import load_build_hfss, run_as_script
 from Qaotu.src.toolbox_metal import native_sweep as NS
 
@@ -79,6 +81,226 @@ def _fixture():
     NS.attach(anchor, built)
     _FIXTURE = (anchor, built, samples)
     return _FIXTURE
+
+
+# ---------------------------------------------------------------- 10 单元
+# u10 交付网表是真实锚点；样本按每个单元自己的锚点做仿射平移。
+# 不重跑 50 次完整导出（每次 ~30 s），只保留块结构/渲染必需的字段，
+# 让 10 单元门禁在秒级跑完。
+_U10_TOP = ("format", "version", "meta", "units", "variables", "ports",
+            "features", "chips", "hygiene", "replica_groups", "derived",
+            "splice", "merged_etches", "connections", "segments",
+            "declarations")
+_U10_FULL = None
+_U10_BUILT = None
+
+
+def _u10_inst(netlist):
+    return {i["name"]: i for i in netlist["instances"]
+            if i.get("name", "").endswith("_res")}
+
+
+def _u10_compact(full, units):
+    keep = {f"u{u}_res" for u in units}
+    anchor = {k: full[k] for k in _U10_TOP if k in full}
+    anchor["instances"] = [
+        copy.deepcopy({k: v for k, v in inst.items() if k != "sheets"})
+        for inst in full["instances"] if inst.get("name") in keep]
+    anchor["bridges"] = copy.deepcopy(full["bridges"])
+    return anchor
+
+
+def _u10_sample(full, unit, delta):
+    """目标单元整体 x 平移 delta（局部直段 + 桥种子同步）。"""
+    base = next(i for i in full["instances"]
+                if i["name"] == f"u{unit}_res")
+    inst = copy.deepcopy({k: v for k, v in base.items() if k != "sheets"})
+    inst["arm_length_um"] = float(inst["arm_length_um"]) + delta
+    for seg in inst.get("segments") or []:
+        for key in ("x0_local_um", "x1_local_um"):
+            if key in seg:
+                seg[key] = float(seg[key]) + delta
+    sample = {k: full[k] for k in _U10_TOP if k in full}
+    sample["instances"] = [inst]
+    sample["bridges"] = copy.deepcopy(full["bridges"])
+    for sd in sample["bridges"].get("seeds") or []:
+        if sd.get("unit") == unit:
+            sd["seed"] = dict(sd.get("seed") or {})
+            sd["seed"]["s0_um"] = float(sd["seed"]["s0_um"]) + delta
+    return sample
+
+
+def _u10_multi_fixture():
+    """10 个 arm 轴的原生块（真实 u10 锚点 + 仿射样本）。"""
+    global _U10_FULL, _U10_BUILT
+    if _U10_BUILT is not None:
+        return _U10_FULL, _U10_BUILT[0], _U10_BUILT[1]
+    full = json.loads((OUT / "u10_netlist.json").read_text(encoding="utf-8"))
+    anchor = _u10_compact(full, range(10))
+    axes = []
+    samples = {}
+    for u in range(10):
+        inst = _u10_inst(anchor)[f"u{u}_res"]
+        arm = float(inst["arm_length_um"])
+        param = f"arm_{u}"
+        samples[param] = [(arm + d, _u10_sample(full, u, d))
+                          for d in (-20.0, 0.0, 20.0)]
+        axes.append({"param": param, "kind": "arm", "unit": u,
+                     "lo_um": arm - 20.0, "hi_um": arm + 20.0,
+                     "anchor_um": arm})
+    built = NS.build_block(anchor, samples, axes)
+    NS.attach(anchor, built)
+    NS.attach(full, built)
+    _U10_FULL = full
+    _U10_BUILT = (anchor, built)
+    return full, anchor, built
+
+
+def test_multi_unit_block_structure():
+    _, anchor, built = _u10_multi_fixture()
+    block = built["native_sweep"]
+    assert NS.validate(block, anchor) == []
+    assert [a["param"] for a in block["axes"]] == \
+        [f"arm_{u}" for u in range(10)]
+    assert set(built["variables"]["official"]) == \
+        {f"arm_{u}" for u in range(10)}
+    assert block["seats"] == {"unit": 170, "total": 571}
+
+    names = [r["name"] for r in block["recipes"]]
+    prim_total = 0
+    for u in range(10):
+        expected = ([f"trace_u{u}_res", f"cut_u{u}_res"]
+                    + [f"AB_res_run{r}_u{u}" for r in range(4)])
+        assert names[6 * u:6 * u + 6] == expected, names[6 * u:6 * u + 6]
+        recs = [r for r in block["recipes"] if r.get("owner") == f"u{u}_res"]
+        local = [r for r in recs if r.get("frame") == "local"]
+        bridges = [r for r in recs if r.get("frame") == "global"]
+        assert [r["name"] for r in local] == expected[:2]
+        assert [r["name"] for r in bridges] == expected[2:]
+        assert all(len(b["primitives"]) == 3 for b in bridges)
+        assert [int(b["duplicate"]["count"]) for b in bridges] == [4, 3, 4, 6]
+        assert sum(int(b["duplicate"]["count"]) for b in bridges) == 17
+        # 每单元图元/桥份数一致；表达式只引用本单元变量。
+        used = set()
+        prims_here = 0
+        for rec in recs:
+            prims_here += len(rec["primitives"])
+            for prim in rec["primitives"]:
+                for path in NS._prim_paths(prim):
+                    value = NS._get_path(prim, path)
+                    if isinstance(value, str):
+                        used |= NS.expr_variables(value)
+        assert used == {f"arm_{u}"}, (u, used)
+        assert prims_here == 44, (u, prims_here)
+        prim_total += prims_here
+    assert prim_total == 440
+    assert block["param_count"] == 2660
+    assert block["expr_count"] == 440
+
+    # 每个轴锚点等于该单元自己的臂长，包络随单元移动。
+    anchors = [a["anchor_um"] for a in block["axes"]]
+    assert len(set(anchors)) == 10
+
+
+def test_multi_unit_res_length_axes_structure():
+    """res_length_0..9 与 arm_0..9 同构：每轴只引用本单元变量。"""
+    full = json.loads((OUT / "u10_netlist.json").read_text(encoding="utf-8"))
+    anchor = _u10_compact(full, range(10))
+    axes = []
+    samples = {}
+    for u in range(10):
+        res0 = spec._to_mm(spec.RES_LENGTHS[u]) * 1e3
+        param = f"res_length_{u}"
+        # Δarm = Δres / n_arms (4)；仿射样本用同一组几何平移。
+        samples[param] = [(res0 + 4.0 * d, _u10_sample(full, u, d))
+                          for d in (-8.0, 0.0, 8.0)]
+        axes.append({"param": param, "kind": "res_length", "unit": u,
+                     "lo_um": res0 - 32.0, "hi_um": res0 + 32.0,
+                     "anchor_um": res0})
+    built = NS.build_block(anchor, samples, axes)
+    NS.attach(anchor, built)
+    block = built["native_sweep"]
+    assert NS.validate(block, anchor) == []
+    assert [a["param"] for a in block["axes"]] == \
+        [f"res_length_{u}" for u in range(10)]
+    for u in range(10):
+        recs = [r for r in block["recipes"]
+                if r.get("owner") == f"u{u}_res"]
+        used = set()
+        for rec in recs:
+            for prim in rec["primitives"]:
+                for path in NS._prim_paths(prim):
+                    value = NS._get_path(prim, path)
+                    if isinstance(value, str):
+                        used |= NS.expr_variables(value)
+        assert used == {f"res_length_{u}"}, (u, used)
+
+
+def test_multi_unit_native_dry_run_cli():
+    full, _, _ = _u10_multi_fixture()
+    with tempfile.TemporaryDirectory(prefix="qaotu-native-all-") as td:
+        path = Path(td) / "u10_native_all.json"
+        export_ir._write_json(full, path)
+
+        r = _run_build(path, "--check-native")
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "[native] ok:" in r.stdout
+        assert "轴 10" in r.stdout
+
+        r = _run_build(path, "--dry-run", "--native-build", "--bridges")
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "[native] 桥配方份数 170" in r.stdout
+        assert "原生配方 60 个 / 图元 440 / 桥板 170" in r.stdout
+        for u in range(10):
+            assert f"[native] trace_u{u}_res:" in r.stdout
+            assert f"[native] AB_res_run0_u{u}:" in r.stdout
+        assert "桥 401 座" in r.stdout
+
+
+def test_cli_native_unit_all_samples_per_unit():
+    """真实导出链路：all 模式每个单元有自己的锚点/包络。"""
+    with tempfile.TemporaryDirectory(prefix="qaotu-native-all-cli-") as td:
+        out = Path(td) / "u2_native_all.json"
+        rc = export_ir.main([
+            "--units", "2", "--lengths", "4.247899,4.221098",
+            "--coupling-lengths", "200um,200um",
+            "--native-sweep", "--native-axis", "arm",
+            "--native-unit", "all", "--native-span", "10",
+            "--native-steps", "3",
+            "--out", str(out)])
+        assert rc == 0
+        data = json.loads(out.read_text(encoding="utf-8"))
+        axes = data["native_sweep"]["axes"]
+        assert [a["param"] for a in axes] == ["arm_0", "arm_1"]
+        assert axes[0]["anchor_um"] != axes[1]["anchor_um"]
+        for ax in axes:
+            assert ax["lo_um"] < ax["anchor_um"] < ax["hi_um"]
+            assert abs(0.5 * (ax["lo_um"] + ax["hi_um"])
+                       - ax["anchor_um"]) < 1e-9
+            assert ax["samples"][0] <= ax["anchor_um"] <= ax["samples"][-1]
+        assert NS.validate(data["native_sweep"], data) == []
+        for u, ax in enumerate(axes):
+            recs = [r for r in data["native_sweep"]["recipes"]
+                    if r.get("owner") == f"u{u}_res"]
+            used = set()
+            for rec in recs:
+                for prim in rec["primitives"]:
+                    for path in NS._prim_paths(prim):
+                        value = NS._get_path(prim, path)
+                        if isinstance(value, str):
+                            used |= NS.expr_variables(value)
+            assert used == {ax["param"]}, (u, used)
+
+
+def test_cli_native_all_argument_guards():
+    base = ["--units", "2", "--lengths", "4.247899,4.221098",
+            "--coupling-lengths", "200um,200um",
+            "--native-sweep", "--native-unit", "all"]
+    assert export_ir.main(base) == 2
+    assert export_ir.main(base + ["--native-span", "1",
+                                  "--native-lo", "0"]) == 2
+    assert export_ir.main(base + ["--native-span", "1",
+                                  "--native-anchor", "800"]) == 2
 
 
 # ---------------------------------------------------------------- 文法
@@ -296,6 +518,50 @@ def test_recipe_geometry_matches_sheets_at_anchor():
         assert sym <= 1.0, f"{rec_name}: 配方与 sheets 对称差 {sym:.6f} µm²"
 
 
+def test_arm_samples_keep_features_at_anchor():
+    """真实导出对照：arm ±25 µm 的 5 个样本，features 与锚点逐字节相同。
+
+    短接端在耦合段近端、23° 在第一转弯，二者都在臂端上游；Cbit/PF 不动。
+    这里用导出端产物互相比较，再用特征重算离线层复核（不读写死 xy）。
+    """
+    anchor, _, samples = _fixture()
+    ref = anchor["features"]
+    assert len(ref) == 21
+    for value, net in samples:
+        assert net["features"] == ref, value
+        assert FR.feature_drift_errors(net) == [], value
+
+
+def test_native_cut_tip_matches_fillet_feature():
+    """native cut 的 23° 尖角落在 features.tip_23deg 上，误差 < 1 nm。"""
+    from shapely.geometry import Point, Polygon
+    from shapely.ops import unary_union
+    from Qaotu.src.toolbox_metal import cpw
+    netlist, built, _ = _fixture()
+    block = built["native_sweep"]
+    values = {"arm_0": block["axes"][0]["anchor_um"]}
+    inst = next(i for i in netlist["instances"] if i["name"] == "u0_res")
+    sheets = {s["name"]: s for s in inst["sheets"]}
+    rec = next(r for r in block["recipes"] if r["name"] == "cut_u0_res")
+    native = unary_union([
+        _primitive_polygon(p, values, n=4096) for p in rec["primitives"]
+        if p["type"] in ("rectangle", "arc")])
+    static = Polygon(cpw.segments_to_ring(
+        sheets["cut_u0_res"]["segments"], sagitta_um=1e-6))
+    feature = next(f for f in netlist["features"]
+                   if f["class"] == "tip_23deg" and f["owner"] == "u0_res")
+    # features 是世界坐标；反变换回实例局部再比。
+    th = math.radians(-float(inst.get("orientation_deg", 0.0)))
+    wx = float(feature["xy"][0]) - float(inst.get("pos_x_um", 0.0))
+    wy = float(feature["xy"][1]) - float(inst.get("pos_y_um", 0.0))
+    target = Point(wx * math.cos(th) - wy * math.sin(th),
+                   wx * math.sin(th) + wy * math.cos(th))
+    assert native.boundary.distance(target) < 1e-3, \
+        f"native cut 尖角离目标 {native.boundary.distance(target):.6g} µm"
+    assert static.boundary.distance(target) < 1e-3, \
+        f"静态 cut 尖角离目标 {static.boundary.distance(target):.6g} µm"
+
+
 def test_build_block_rejects_bad_axes():
     netlist, _, samples = _fixture()
     axis = {"param": "L_c", "kind": "arm", "unit": 0,
@@ -406,6 +672,67 @@ def test_render_check_native_rejects_bad_blocks():
     assert bh._apply_native_variables(static)["native"] is False
 
 
+def test_check_native_rejects_empty_seeds_and_fingerprint():
+    """空 bridges.seeds 与 native_sweep 指纹不符都必须红（O-B2）。"""
+    netlist, _, _ = _fixture()
+    bh = load_build_hfss()
+
+    def empty_seeds(d):
+        d["bridges"]["seeds"] = []
+
+    def bad_fp(d):
+        d["native_sweep"]["fingerprint"] = "sha256:deadbeef"
+
+    for name, fn in (("空 seeds", empty_seeds), ("指纹不符", bad_fp)):
+        errs = bh.check_native(_mutate(netlist, fn))
+        assert errs, f"{name} 应被 check_native 拒绝"
+    assert any("seeds" in e for e in bh.check_native(_mutate(netlist, empty_seeds)))
+    assert any("fingerprint" in e for e in bh.check_native(_mutate(netlist, bad_fp)))
+
+
+def test_check_native_full_footprint_negative():
+    """y / b / c / d 与桥墩位置任一越界都必须红（O-B1）。"""
+    netlist, _, _ = _fixture()
+    bh = load_build_hfss()
+    key = next(str(s["size_key"]) for s in netlist["bridges"]["seeds"]
+               if s.get("unit") is not None and int(s.get("n") or 0) > 0)
+
+    def bad_y(d):
+        sd = next(s for s in d["bridges"]["seeds"]
+                  if s.get("unit") is not None and s.get("seed"))
+        sd["seed"]["y_um"] += 5000.0
+
+    def bad_b(d):
+        d["bridges"]["sizes"][key]["b"] = 10.0
+
+    def bad_c(d):
+        d["bridges"]["sizes"][key]["c"] = 100.0
+
+    def bad_d(d):
+        d["bridges"]["sizes"][key]["d"] = 100.0
+
+    def bad_post(d):
+        rec = next(r for r in d["native_sweep"]["recipes"]
+                   if r.get("frame") == "global" and r.get("duplicate"))
+        plate = rec["primitives"][0]
+        box = next(p for p in rec["primitives"] if p.get("type") == "box")
+        # 把下桥墩抬进顶板中心线，直段落 footprint。
+        box["origin"][1] = (f"({plate['origin'][1]}) + "
+                            f"{0.5 * float(plate['size'][1]):g}")
+
+    expect = {
+        "y 移到 5 mm 外": (bad_y, ("y off run centerline", "anchor y")),
+        "板宽 b 过小": (bad_b, ("plate size", "装不下")),
+        "桥墩 c 过大": (bad_c, ("post size", "装不下")),
+        "桥墩 d 过大": (bad_d, ("post size", "超过顶板")),
+        "桥墩进入走线": (bad_post, ("post outside plate", "post overlaps trace")),
+    }
+    for name, (fn, needles) in expect.items():
+        errs = bh.check_native(_mutate(netlist, fn))
+        assert errs, f"{name} 应被 check_native 拒绝"
+        assert any(any(n in e for n in needles) for e in errs), (name, errs[:4])
+
+
 # ---------------------------------------------------------------- parity
 def test_export_render_parity():
     bh = load_build_hfss()
@@ -485,6 +812,107 @@ def test_check_native_and_dry_run_cli():
         r = _run_build(static_path, "--check-native")
         assert r.returncode == 0, r.stdout + r.stderr
         assert "没有 native_sweep" in r.stdout
+
+
+def _policy_kind(errs) -> set[str]:
+    """把三份实现的 L_c 报错归到同一套分类。"""
+    text = " | ".join(str(e) for e in errs)
+    kinds = set()
+    if "forbidden by default" in text:
+        kinds.add("default")
+    if "l_c.allowed=true" in text:
+        kinds.add("missing_allowed")
+    if "l_c.validated_by" in text:
+        kinds.add("missing_validated_by")
+    if ("invalid axis name" in text or "非法" in text
+            or "必须形如" in text):
+        kinds.add("unsupported")
+    return kinds
+
+
+def test_l_c_policy_three_way_parity():
+    """build_block / validate / check_native 对 L_c 走同一门禁。
+
+    默认拒绝；``NATIVE_L_C_ALLOWED`` 为真时仍要求 ``l_c.allowed`` 与
+    ``l_c.validated_by``；条件齐全后三处都落到“轴名不受支持”，而不是
+    某一份实现静默放行。不打开 L_c 几何。
+    """
+    netlist, _, samples = _fixture()
+    bh = load_build_hfss()
+    good_block = copy.deepcopy(netlist["native_sweep"])
+    assert good_block["policy"]["l_c_allowed"] is False
+
+    def build_axis(extra=None):
+        axis = {"param": "L_c", "kind": "arm", "unit": 0,
+                "lo_um": 190.0, "hi_um": 240.0, "anchor_um": 200.0}
+        if extra:
+            axis.update(extra)
+        return axis
+
+    def build_errors(axis):
+        try:
+            NS.build_block(copy.deepcopy(netlist), {"L_c": samples}, [axis])
+        except NS.NativeError as exc:
+            return [str(exc)]
+        raise AssertionError("build_block 应拒绝 L_c 轴")
+
+    def validate_errors(block):
+        return NS.validate(copy.deepcopy(block), copy.deepcopy(netlist))
+
+    def render_errors(block):
+        data = copy.deepcopy(netlist)
+        data["native_sweep"] = copy.deepcopy(block)
+        return bh.check_native(data)
+
+    def mutate_block(axis_extra, policy):
+        block = copy.deepcopy(good_block)
+        ax = block["axes"][0]
+        ax["param"] = "L_c"
+        ax["kind"] = "arm"
+        ax.update(axis_extra)
+        block["policy"]["l_c_allowed"] = policy
+        return block
+
+    cases = [
+        # (案例名, axis 附加字段, spec 开关, 块策略, 期望分类)
+        ("默认", None, False, False, {"default"}),
+        ("缺 l_c.allowed", None, True, True, {"missing_allowed"}),
+        ("缺 validated_by",
+         {"l_c": {"allowed": True}}, True, True, {"missing_validated_by"}),
+        ("条件齐全但轴不支持",
+         {"l_c": {"allowed": True, "validated_by": "O-L1"}},
+         True, True, {"unsupported"}),
+    ]
+    old = spec.NATIVE_L_C_ALLOWED
+    try:
+        for name, extra, flag, policy, want in cases:
+            spec.NATIVE_L_C_ALLOWED = flag
+            axis = build_axis(extra)
+            block = mutate_block(extra or {}, policy)
+            got = [build_errors(axis), validate_errors(block),
+                   render_errors(block)]
+            kinds = [_policy_kind(g) for g in got]
+            for impl, kind in zip(("build_block", "validate", "check_native"),
+                                  kinds):
+                assert kind == want, f"{name}: {impl} 分类 {kind} != {want}"
+            if want == {"default"}:
+                assert any("NATIVE_L_C_ALLOWED=False" in e for e in got[0])
+    finally:
+        spec.NATIVE_L_C_ALLOWED = old
+
+    # 两份自包含实现的门禁逐字一致（含放行时的 None）。
+    for axis in ({"param": "L_c"}, build_axis(),
+                 build_axis({"l_c": {"allowed": True}}),
+                 build_axis({"l_c": {"allowed": True, "validated_by": "O-L1"}})):
+        for allowed in (False, True):
+            assert (NS.l_c_policy_error("L_c", axis, allowed)
+                    == bh.native_l_c_policy_error("L_c", axis, allowed))
+
+    # 默认块（非 L_c）在三处都通过。
+    spec.NATIVE_L_C_ALLOWED = old
+    assert NS.validate(copy.deepcopy(netlist["native_sweep"]),
+                       copy.deepcopy(netlist)) == []
+    assert bh.check_native(copy.deepcopy(netlist)) == []
 
 
 if __name__ == "__main__":
