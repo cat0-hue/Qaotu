@@ -9,6 +9,7 @@ P1 ``merge_etches``：把已经序列化、已离散的轮廓负片做一次精�
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -1738,6 +1739,7 @@ def export_netlist(design=None, *, bridges: bool = True,
                    native_edge_um=None,
                    flip_primitives: bool = spec.FLIP_PRIMITIVES,
                    allow_lc: bool = False, multi_samples=None,
+                   native_skip_bridges: bool = False,
                    **kwargs) -> dict:
     """从已摆好的设计序列化干净网表。不执行建模操作。
 
@@ -1921,10 +1923,20 @@ def export_netlist(design=None, *, bridges: bool = True,
                                                    meta_of)
     if native_axes:
         from ..toolbox_metal import native_sweep as NS
-        built = NS.build_block(data, native_samples or {}, native_axes,
+        block_net = data
+        if native_skip_bridges:
+            block_net = copy.deepcopy(data)
+            block_net["bridges"] = dict(block_net.get("bridges") or {})
+            block_net["bridges"]["seeds"] = []
+        built = NS.build_block(block_net, native_samples or {}, native_axes,
                                bridge_edge_um=native_edge_um,
                                allow_lc=allow_lc,
                                multi_samples=multi_samples)
+        if native_skip_bridges:
+            total = sum(int(sd.get("n") or 0)
+                        for sd in (data.get("bridges") or {}).get("seeds") or []
+                        if isinstance(sd, dict))
+            built["seats"] = {"total": total, "unit": None}
         NS.attach(data, built)
         lc_axes = [a for a in native_axes
                    if str(a.get("kind")) == "cl" or

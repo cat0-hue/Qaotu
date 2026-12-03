@@ -326,10 +326,16 @@ def main(argv=None) -> int:
     ap.add_argument("--native-experimental-lc", dest="native_experimental_lc",
                     action="store_true",
                     help="显式允许实验 cl 轴（默认仍拒绝）")
+    ap.add_argument("--native-cl-only", dest="native_cl_only",
+                    action="store_true",
+                    help="实验 cl 轴只生成 cl_i，不附带 res_length_i 轴")
+    ap.add_argument("--native-skip-bridges", dest="native_skip_bridges",
+                    action="store_true",
+                    help="cl 原生扫参不把臂桥写进配方；桥保持锚点静态")
     ap.add_argument("--native-res-span", dest="native_res_span", type=float,
                     default=100.0,
                     help="实验 cl 轴同时生成的 res_length_i 半宽（µm），默认 100；"
-                         "仅 --native-axis cl 使用")
+                         "仅 --native-axis cl 且未给 --native-cl-only 时使用")
     ap.add_argument("--native-unit", default="0",
                     help="原生轴对应的单元号，默认 0；all=全部单元各一条轴")
     ap.add_argument("--native-lo", type=float, default=None,
@@ -497,6 +503,11 @@ def main(argv=None) -> int:
                                   use_cache=not args.no_cache,
                                   contract_v2=args.contract_v2)
 
+        def _export_nb(d):
+            return export_netlist(d, bridges=False, bridge_mode=args.bridge_mode,
+                                  use_cache=not args.no_cache,
+                                  contract_v2=args.contract_v2)
+
         multi_samples = None
         if is_lc:
             # 实验 10 单元 L_c：每单元 cl_i（190–240，锚点当前值）与
@@ -521,14 +532,17 @@ def main(argv=None) -> int:
             if args.native_span is not None and not float(args.native_span) > 0:
                 print(f"[参数] --native-span 必须为正，收到 {args.native_span}")
                 return 2
+            cl_only = bool(getattr(args, "native_cl_only", False))
+            skip_bridges = bool(getattr(args, "native_skip_bridges", False))
             res_span = float(args.native_res_span)
-            if not res_span > 0:
+            if not cl_only and not res_span > 0:
                 print(f"[参数] --native-res-span 必须为正，收到 {res_span}")
                 return 2
 
-            anchor_net = _export(design)
+            anchor_net = _export_nb(design) if skip_bridges else _export(design)
             native_axes = []
             multi_samples = {}
+            native_samples = {}
             for u in targets:
                 comp = design.components[f"u{u}_res"]
                 anchor_arm = float(design.parse_value(
@@ -548,6 +562,38 @@ def main(argv=None) -> int:
                     print(f"[参数] u{u} cl 轴需要 lo < anchor < hi，收到 "
                           f"[{cl_lo},{anchor_cl},{cl_hi}]")
                     return 2
+                if cl_only:
+                    samples = []
+                    for cl in (cl_lo, anchor_cl, cl_hi):
+                        if abs(cl - anchor_cl) <= 1e-12:
+                            net = anchor_net
+                        else:
+                            cls2 = list(cls)
+                            cls2[u] = f"{cl:g}um"
+                            d = build_array(
+                                args.units, unit_pitch=args.pitch,
+                                freqs=None, coupling_lengths=cls2,
+                                res_lengths=res_lengths,
+                                bus_width=spec.BUS_WIDTH,
+                                bus_gap=spec.BUS_GAP, pf_opts=pf_opts,
+                                res_length_shorten=spec.RES_LENGTH_SHORTEN,
+                                res_end_extension=spec.RES_END_EXTENSION,
+                                **_anchor_kw)
+                            c = d.components[f"u{u}_res"]
+                            target_arm = (anchor_arm
+                                          - (cl - anchor_cl) / n_arms)
+                            c.options["arm_length"] = (
+                                f"{target_arm / 1000.0:.12f}mm")
+                            c.rebuild()
+                            net = (_export_nb(d) if skip_bridges
+                                   else _export(d))
+                        samples.append((round(float(cl), 9), net))
+                    native_samples[f"cl_{u}"] = samples
+                    native_axes.append({
+                        "param": f"cl_{u}", "kind": "cl", "unit": u,
+                        "lo_um": round(cl_lo, 9), "hi_um": round(cl_hi, 9),
+                        "anchor_um": anchor_cl})
+                    continue
                 res_lo, res_hi = anchor_res - res_span, anchor_res + res_span
                 center_cl = 0.5 * (cl_lo + cl_hi)
                 grid = [(cl_lo, res_lo), (cl_lo, res_hi),
@@ -590,7 +636,8 @@ def main(argv=None) -> int:
                 multi_samples[str(u)] = {
                     "params": [f"cl_{u}", f"res_length_{u}"],
                     "samples": pairs}
-            native_samples = {}
+            if not cl_only:
+                native_samples = {}
         else:
             if args.native_span is not None:
                 if args.native_lo is not None or args.native_hi is not None:
@@ -681,7 +728,8 @@ def main(argv=None) -> int:
                           native_samples=native_samples,
                           multi_samples=multi_samples,
                           allow_lc=bool(is_lc and args.native_sweep),
-                          flip_primitives=args.flip_primitives)
+                          flip_primitives=args.flip_primitives,
+                          native_skip_bridges=skip_bridges)
     if native_axes:
         blk = data.get("native_sweep") or {}
         prims = sum(len(r["primitives"]) for r in blk.get("recipes") or [])
