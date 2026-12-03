@@ -9,8 +9,9 @@
 * 验收线：最大偏差 ≤ 0.05 µm，``cbit_gap_CD`` 特征点差 ≤ 0.01 µm；
   不过则 ``select_source`` 明确回退轮廓；
 * ``build_hfss.py --cbit-etch-primitives`` 是显式 opt-in：每颗 Cbit 在实例
-  CS 建 1 圆 + 2 矩形 + 4 凹角补片、unite 成一个 subtract 工具，注册同一
-  ``etch_group``；默认路径不调用，三份交付网表哈希与 571 座桥按新设计固定；
+  CS 把圆（真弧）+ bar + 脖子合成 1 条闭合轮廓、建 1 张 subtract 面（不再
+  3 sheet + unite），注册同一 ``etch_group``；默认路径不调用，三份交付网表
+  哈希与 571 座桥按新设计固定；
 * 假 AEDT 记录 CreateCircle / polyline / unite，并验证建面或 unite 失败时
   整组回退到现有合并轮廓。
 
@@ -452,38 +453,40 @@ def test_bar_circle_features_are_exported():
     assert len(nl["features"]) == 122, len(nl["features"])
 
 
-def test_etch_polyline_circle_keeps_bar_corners_blendable():
-    """蚀刻图元的折线圆在 bar/圆交点两侧留 2.2° 弦，邻边够 1.5 µm fillet。
+def test_etch_contour_is_one_closed_loop():
+    """蚀刻工具是一条闭合轮廓（圆真弧 + bar + 脖子），不再 3 sheet + unite。
 
-    - 交点落在折线顶点上（压在 bar 直边上）会让 AEDT unite 的 T 接失败；
-    - 交点离某顶点太近（r2 的 0.7 µm 邻弦）会让 fillet 报
-      cant_blend_vertex（1.5/tan(99.8/2)=1.26 µm）。
-    这里交点落在弦中段：邻边 ≈2.3 µm，弦高 ≈0.044 µm。
+    bar/圆交点、C/D 交点都是**真弧端点**，邻接弧段很长，1.5 µm fillet 的
+    1.26 µm 切点长度有余量；AEDT unite 吃掉输入的问题也不会再触发。
     """
     bh = load_build_hfss()
     prims = CR.etch_primitives()
+    segs = bh._cbit_etch_contour_segments(prims)
+    cpw.check_closed_segments(segs)
+    arcs = [s for s in segs if s["type"] == "arc"]
+    lines = [s for s in segs if s["type"] == "line"]
+    assert len(arcs) == 7 and len(lines) == 9, (len(arcs), len(lines))
+    # bar/圆 4 个交点都在圆弧端点上；圆弧 sweep 足够长。
     disk, bar = prims[0], prims[1]
-    cross_pts = bh._cbit_bar_circle_intersections(disk, bar, float(disk["r"]))
-    pts = bh._cbit_polyline_circle((0.0, 0.0), 60.0, avoid_points=cross_pts)
-    assert len(pts) > 120
-    # 没有顶点正好落在 bar 边 y=11 上（留出弦，避免 T 接）。
-    assert all(abs(p[1] - 11.0) > 0.5 for p in pts)
-    # 每条与 y=11 相交的弦：交点到两端都 > 1.26；交点离真圆 <0.05。
-    checked = 0
-    for k in range(len(pts)):
-        a, b = pts[k], pts[(k + 1) % len(pts)]
-        if (a[1] - 11.0) * (b[1] - 11.0) <= 0 and abs(a[1] - b[1]) > 1e-12:
-            t = (11.0 - a[1]) / (b[1] - a[1])
-            x = a[0] + (b[0] - a[0]) * t
-            crossing = (x, 11.0)
-            assert math.dist(crossing, a) > 1.26, (a, b)
-            assert math.dist(crossing, b) > 1.26, (a, b)
-            assert abs(math.hypot(*crossing) - 60.0) <= 0.05, crossing
-            checked += 1
-    assert checked == 2, checked
-    # 与组件/feature 目标 (±58.983, ±11) 差 ≤0.05。
-    assert min(math.dist(cross_pts[0], (sx * 58.98304841223451, sy * 11.0))
-               for sx in (1, -1) for sy in (1, -1)) < 1e-9
+    R = float(disk["r"])
+    hy = 0.5 * float(bar["size"][1])
+    xi = math.sqrt(R * R - hy * hy)
+    corners = {(sx * xi, sy * hy) for sx in (1, -1) for sy in (1, -1)}
+    for corner in corners:
+        hits = [s for s in arcs
+                if math.dist((s["c"][0] + s["r"] * math.cos(s["a0"]),
+                              s["c"][1] + s["r"] * math.sin(s["a0"])), corner) < 1e-9
+                or math.dist((s["c"][0] + s["r"] * math.cos(s["a1"]),
+                              s["c"][1] + s["r"] * math.sin(s["a1"])), corner) < 1e-9]
+        assert hits, corner
+        sweep = max(abs(s["a1"] - s["a0"]) for s in hits)
+        assert sweep * hits[0]["r"] > 2.0, (corner, sweep)
+    # 轮廓与配方并集几何一致（≤0.05 µm）。
+    ring = cpw.segments_to_ring(segs, sagitta_um=1e-5)
+    poly = Polygon(ring)
+    assert poly.is_valid and not poly.interiors
+    metrics = _compare(poly, _recipe_polygon(prims))
+    assert metrics["max_deviation_um"] <= CR.MAX_DEVIATION_UM, metrics
 
 
 def test_default_delivery_untouched():
@@ -581,7 +584,7 @@ def test_dry_run_plan_exposes_cbit_step_only_when_enabled():
     nl = _netlist()
     plan = bh.render_plan(nl, cfg={"cbit_etch_primitives": True})
     step = plan["cbit_etch"]
-    assert step["instances"] == 10 and step["primitives"] == 30
+    assert step["instances"] == 10 and step["primitives"] == 10
     assert step["etch_group"] == "etch_C_chip"
     ops = [s["op"] for s in plan["steps"]]
     assert ops.index("cbit_etch_primitives") < ops.index("subtract_etches")
@@ -804,18 +807,18 @@ def test_fake_aedt_builds_one_primitive_group_per_cbit():
     assert summary["failures"] == [], summary["failures"]
     assert summary["cbit_etch_recipe"] is True
     assert summary["n_cbit_recipe_instances"] == 10
-    assert summary["n_cbit_recipe_primitives"] == 30
+    assert summary["n_cbit_recipe_primitives"] == 10
 
     for i in range(10):
         base = f"etch_u{i}_cbit"
         base_polys = [n for kind, n in modeler.history
                       if kind == "polyline" and n == base]
-        rects = [n for kind, n in modeler.history
+        prims = [n for kind, n in modeler.history
                  if kind == "polyline" and n.startswith(base + "__")]
         unites = [c for c in modeler.unite_calls if c and c[0] == base]
         assert len(base_polys) == 1, (i, base_polys)
-        assert len(rects) == 2, (i, rects)
-        assert len(unites) == 1 and len(unites[0]) == 3, (i, unites)
+        assert not prims, (i, prims)
+        assert not unites, (i, unites)
 
     # C 组合并面不再建；Cbit 的 10 个工具进 C_chip 的 subtract 列表。
     assert not [n for kind, n in modeler.history
@@ -838,18 +841,6 @@ def test_fake_aedt_falls_back_when_etch_polyline_fails():
                 if kind == "polyline" and n.startswith("etch_C_chip")]
     assert c_sheets, "回退时没有建 C 组合并轮廓"
     # 没有残留半成品图元。
-    assert not [n for n in modeler.objs if "__" in n and n.startswith("etch_u")]
-
-
-def test_fake_aedt_falls_back_when_unite_fails():
-    modeler = _FakeModeler()
-    modeler.unite_fail_prefixes = ("etch_u0_cbit",)
-    summary = _live_render(modeler)
-    assert summary["failures"] == [], summary["failures"]
-    assert summary["cbit_etch_recipe"] is False
-    c_sheets = [n for kind, n in modeler.history
-                if kind == "polyline" and n.startswith("etch_C_chip")]
-    assert c_sheets, "unite 失败后没有建 C 组合并轮廓"
     assert not [n for n in modeler.objs if "__" in n and n.startswith("etch_u")]
 
 
@@ -904,19 +895,6 @@ def test_fake_aedt_pad_falls_back_when_unite_fails():
     pads = [n for n in modeler.objs if n.startswith("pad_u") and "__" not in n]
     assert len(pads) == 10, sorted(modeler.objs)
     assert not [n for n in modeler.objs if n.startswith("pad_u") and "__" in n]
-
-
-def test_fake_aedt_accepts_unite_renamed_result():
-    """pyaedt unite 返回 False/新名字时，按存活对象接受合并结果，不误回退。"""
-    modeler = _FakeModeler()
-    modeler.unite_rename_prefixes = ("etch_u0_cbit",)
-    summary = _live_render(modeler)
-    assert summary["failures"] == [], summary["failures"]
-    assert summary["cbit_etch_recipe"] is True
-    assert summary["n_cbit_recipe_instances"] == 10
-    # 合并结果用了新名字；工具在 subtract 后按默认路径被清理，查 subtract 列表。
-    assert "etch_u0_cbit_united" in modeler.subtract_tools["ground_C_chip"]
-    assert not [n for n in modeler.objs if n.startswith("etch_u0_cbit__")]
 
 
 def test_keep_etch_merges_cbit_tools_into_group_name():

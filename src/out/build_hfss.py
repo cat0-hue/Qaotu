@@ -1953,14 +1953,15 @@ def render_plan(data: dict, with_airbox: bool = False, cfg: dict | None = None) 
     if cbit_plan["use"]:
         cbit_step = {
             "op": "cbit_etch_primitives",
-            "method": "circle_polyline_and_rounded_rectangles",
+            "method": "single_closed_contour",
             "instances": len(cbit_plan["instances"]),
-            "primitives": sum(len(it["prims"]) for it in cbit_plan["instances"]),
+            "primitives": len(cbit_plan["instances"]),
             "etch_group": cbit_plan["group"],
             "max_deviation_um": cbit_plan["max_deviation_um"],
             "feature_delta_um": cbit_plan["feature_delta_um"],
-            "note": "每颗 Cbit 1 个 32 段折线圆 + 2 矩形在实例 CS 建、unite 成 "
-                    "一个 subtract 工具；验收或建面失败整组回退合并轮廓",
+            "note": "每颗 Cbit 把圆（真弧）+ 2 矩形边界合成 1 条闭合 polyline，"
+                    "在实例 CS 建 1 张 subtract 面（不 unite）；验收或建面失败"
+                    "整组回退合并轮廓",
         }
     pad_plan = cbit_pad_recipe_plan(
         data, enabled=bool((cfg or {}).get("cbit_pad_primitives")))
@@ -4462,14 +4463,9 @@ def merged_etch_plan(netlist: dict, raw_etch: bool = False):
 # =====================================================================
 
 CBIT_RECIPE_MAX_DEVIATION_UM = 0.05
-#: 蚀刻图元的圆用 32 段/象限折线，与 qlibrary/cbit.py 的圆盘离散一致。
-#: 不用 raw CreateCircle：真圆与 bar 直边的交点离 AEDT 圆弧采样点太近，
-#: unite 后一侧 bar/圆凹角会并成 180° 相切，post-unite fillet 选不到角。
-CBIT_ETCH_CIRCLE_QUAD_SEGS = 32
-#: 在每个 bar/圆交点两侧各留 2.2° 的弦，交点落在弦中段（不落在折线顶点上）。
-#: 弦高 r(1-cos 2.2°)≈0.044 µm < 0.05；交点邻边 r·sin 2.2°≈2.30 µm >
-#: 1.5/tan(99.8/2)=1.26 µm。顶点不压在 bar 直边上，unite 不会因 T 接失败。
-CBIT_ETCH_CHORD_GAP_DEG = 2.2
+#: 蚀刻图元不再用 3 个 sheet + unite：AEDT unite 会在某些 AEDT 版本把输入
+#: 对象全部吃掉且不留结果。改为直接把 etch 并集边界写成一条闭合 polyline
+#: （圆用真弧、bar 端 1.5 弧、脖子直角），建 1 张面。
 CBIT_RECIPE_MAX_FEATURE_DELTA_UM = 0.01
 
 #: 与 qlibrary/cbit.py 的默认几何一致（单位 µm）。网表只带 r_pad/gap/
@@ -5040,108 +5036,74 @@ def _cbit_delete_created(modeler, names) -> None:
             pass
 
 
-def _cbit_polyline_circle(center, radius, quad_segs: int = CBIT_ETCH_CIRCLE_QUAD_SEGS,
-                          avoid_points=None,
-                          gap_deg: float = CBIT_ETCH_CHORD_GAP_DEG):
-    """闭合折线圆；在每个 ``avoid_points`` 方向两侧各留 ±gap_deg 的弦。
+def _cbit_etch_contour_segments(prims: list[dict]) -> list[dict]:
+    """etch 并集边界 → 一条闭合的直线/圆弧段。
 
-    交点是 bar 直边与圆的交点。若把交点直接做成折线顶点（压在 bar 边上），
-    AEDT unite 会因 T 接失败；若交点在两个相邻折线顶点之间且离某个顶点太近，
-    邻弦只有约 0.7 µm，1.5 µm fillet 的切点长度 1.26 µm 超出邻边。这里把
-    ``avoid_points`` 方向 ±gap_deg 内的顶点删掉并补两侧端点，让交点落在
-    弦中段：邻弦 ≈2.30 µm，弦高 ≈0.044 µm。
+    不再建 3 个 sheet 再 unite（AEDT 会吃掉输入且不留结果）。边界直接由
+    圆（真弧）、bar 直边/1.5 端弧、脖子直边组成；bar/圆交点是**真弧端点**，
+    邻接弧段很长，post-unite fillet 的 1.26 µm 切点长度有余量。
     """
-    n = 4 * int(quad_segs)
-    cx, cy = float(center[0]), float(center[1])
-    r = float(radius)
-    step = 360.0 / n
-    angles = [k * step for k in range(n)]
-    for px, py in avoid_points or ():
-        th = math.degrees(math.atan2(float(py) - cy, float(px) - cx)) % 360.0
-        def _dist(a):
-            d = abs(a - th) % 360.0
-            return min(d, 360.0 - d)
-        angles = [a for a in angles if _dist(a) > gap_deg]
-        angles += [(th - gap_deg) % 360.0, (th + gap_deg) % 360.0]
-    angles = sorted({round(a, 12) for a in angles})
-    return [(cx + r * math.cos(math.radians(a)),
-             cy + r * math.sin(math.radians(a))) for a in angles]
+    disk, bar, neck = prims[0], prims[1], prims[2]
+    R = float(disk["r"])
+    length, width = (float(v) for v in bar["size"])
+    fr = float(bar["corner_radius"])
+    nc = neck["center"]
+    nw = float(neck["size"][0])
+    nh = float(neck["size"][1])
+    hx, hy = 0.5 * length, 0.5 * width
+    ex, ey = hx - fr, hy - fr
+    xi = math.sqrt(max(R * R - hy * hy, 0.0))
+    hw = 0.5 * nw
+    y_cd = -math.sqrt(max(R * R - hw * hw, 0.0))
+    y_edge = float(nc[1]) - 0.5 * nh
+    if not (0.0 < hy < R and 0.0 < hw < xi and y_edge < y_cd < -hy):
+        raise ValueError("Cbit etch 轮廓参数退化")
 
-
-def _cbit_bar_circle_intersections(disk: dict, bar: dict, outer_r: float):
-    """bar 边与蚀刻圆的 4 个交点（实例局部坐标）。"""
-    edge = 0.5 * float(bar["size"][1])
-    if edge >= outer_r:
-        return []
-    cx = math.sqrt(outer_r * outer_r - edge * edge)
-    return [(sx * cx, sy * edge) for sx in (1, -1) for sy in (1, -1)]
+    segs = [
+        _cbit_line((-(ex if fr > 0 else hx), hy), (-xi, hy)),
+        _cbit_arc_between((0.0, 0.0), R, (-xi, hy), (xi, hy)),
+        _cbit_line((xi, hy), (ex if fr > 0 else hx, hy)),
+    ]
+    if fr > 0:
+        segs += [
+            _cbit_arc_between((ex, ey), fr, (ex, hy), (hx, ey)),
+            _cbit_line((hx, ey), (hx, -ey)),
+            _cbit_arc_between((ex, -ey), fr, (hx, -ey), (ex, -hy)),
+        ]
+    else:
+        segs.append(_cbit_line((hx, hy), (hx, -hy)))
+    segs += [
+        _cbit_line((ex if fr > 0 else hx, -hy), (xi, -hy)),
+        _cbit_arc_between((0.0, 0.0), R, (xi, -hy), (hw, y_cd)),
+        _cbit_line((hw, y_cd), (hw, y_edge)),
+        _cbit_line((hw, y_edge), (-hw, y_edge)),
+        _cbit_line((-hw, y_edge), (-hw, y_cd)),
+        _cbit_arc_between((0.0, 0.0), R, (-hw, y_cd), (-xi, -hy)),
+        _cbit_line((-xi, -hy), (-(ex if fr > 0 else hx), -hy)),
+    ]
+    if fr > 0:
+        segs += [
+            _cbit_arc_between((-ex, -ey), fr, (-ex, -hy), (-hx, -ey)),
+            _cbit_line((-hx, -ey), (-hx, ey)),
+            _cbit_arc_between((-ex, ey), fr, (-hx, ey), (-ex, hy)),
+        ]
+    else:
+        segs.append(_cbit_line((-hx, -hy), (-hx, hy)))
+    return segs
 
 
 def _build_cbit_etch_recipe(hfss, inst: dict, prims: list[dict]) -> str:
-    """在实例 CS 里建 1 折线圆 + 2 矩形并 unite，返回工具对象名。
-
-    圆用 32 段/象限折线（与组件一致），不用 raw CreateCircle；见
-    ``CBIT_ETCH_CIRCLE_QUAD_SEGS``。任一图元建不出或 unite 后残留，删掉
-    本次已建对象并抛 CbitRecipeError。
-    """
+    """建 1 条闭合 etch 轮廓（圆真弧 + bar + 脖子），不 unite。"""
     modeler = hfss.modeler
     base = f"etch_{inst['name']}"
-    created: list[str] = []
     try:
-        disk = prims[0]
-        avoid = _cbit_bar_circle_intersections(disk, prims[1], float(disk["r"]))
-        pts = _cbit_polyline_circle(disk["center"], disk["r"],
-                                    avoid_points=avoid)
-        ring = [_cbit_line(pts[k], pts[(k + 1) % len(pts)])
-                for k in range(len(pts))]
-        made = _create_arc_ring(modeler, base, ring, 0.0)
-        if made is None:
-            raise CbitRecipeError(f"{inst['name']}: 折线圆建面失败")
-        created.append(made)
-        for prim in prims[1:]:
-            name = f"{base}__{prim['name']}"
-            made = _create_arc_ring(
-                modeler, name, _cbit_primitive_segments(prim), 0.0)
-            if made is None:
-                raise CbitRecipeError(
-                    f"{inst['name']}: 图元 {prim['name']} 建面失败")
-            created.append(made)
-        before = set(_all_object_names(hfss))
-        try:
-            ok = modeler.unite(created)
-        except Exception as exc:                        # noqa: BLE001
-            raise CbitRecipeError(
-                f"{inst['name']}: unite 异常 {type(exc).__name__}: {exc}") from exc
-        alive = set(_all_object_names(hfss))
-        leftovers = [n for n in created[1:] if n in alive]
-        survivors = [n for n in created if n in alive]
-        new_names = sorted(alive - before)
-        # pyaedt 的 unite 返回值和/或结果对象名在不同 AEDT 版本下不一致：
-        # 成功时可能是 True/None，结果也可能不沿用第一个对象的名字。以对象
-        # 存活关系判断，而不是只信返回值。
-        result = None
-        if not leftovers:
-            if created[0] in alive:
-                result = created[0]
-            elif len(survivors) == 1:
-                result = survivors[0]
-            elif not survivors and len(new_names) == 1:
-                result = new_names[0]
-        if result is None:
-            raise CbitRecipeError(
-                f"{inst['name']}: unite 失败，残留 {leftovers[:3]}，"
-                f"存活 {survivors[:3]}，新对象 {new_names[:3]}")
-        if not ok:
-            print(f"[cbit] {inst['name']}: unite 返回 {ok!r}，按合并结果 "
-                  f"{result} 继续", flush=True)
-        return result
-    except CbitRecipeError:
-        _cbit_delete_created(modeler, created)
-        raise
-    except Exception as exc:                            # noqa: BLE001
-        _cbit_delete_created(modeler, created)
-        raise CbitRecipeError(
-            f"{inst['name']}: {type(exc).__name__}: {exc}") from exc
+        segs = _cbit_etch_contour_segments(prims)
+    except ValueError as exc:
+        raise CbitRecipeError(f"{inst['name']}: {exc}") from exc
+    made = _create_arc_ring(modeler, base, segs, 0.0)
+    if made is None:
+        raise CbitRecipeError(f"{inst['name']}: 蚀刻轮廓建面失败")
+    return made
 
 
 def _build_cbit_pad_recipe(hfss, inst: dict, prims: list[dict]) -> str:
@@ -5667,7 +5629,7 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
             n_cbit_recipe_instances=(len(cbit_plan["instances"])
                                      if cbit_plan["use"] else 0),
             n_cbit_recipe_primitives=(
-                sum(len(it["prims"]) for it in cbit_plan["instances"])
+                len(cbit_plan["instances"])
                 if cbit_plan["use"] else 0))
     if cfg.get("cbit_pad_primitives"):
         summary.update(
@@ -5696,7 +5658,7 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                     f"{summary['n_native_bridge_plates']}")
         if cbit_plan["use"]:
             tail += (f"；Cbit 图元 {len(cbit_plan['instances'])} 颗 / "
-                     f"{sum(len(it['prims']) for it in cbit_plan['instances'])} 个"
+                     f"{len(cbit_plan['instances'])} 个轮廓"
                      f"（组 {cbit_plan['group']}）")
         if cfg.get("cbit_pad_primitives") and pad_plan["use"]:
             tail += (f"；Cbit 金属 {len(pad_plan['instances'])} 颗 / "
@@ -5902,9 +5864,10 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                 for obj in cbit_created:
                     etches.setdefault(cbit_plan["chip"], []).append(
                         (obj, cbit_plan["group"]))
-                print(f"[cbit] {len(cbit_created)} 颗 Cbit：圆 + 2 圆角矩形 "
-                      f"unite 成 1 个工具，etch_group={cbit_plan['group']}；"
-                      f"验收偏差 {cbit_plan['max_deviation_um']:.6g}µm，"
+                print(f"[cbit] {len(cbit_created)} 颗 Cbit：1 条闭合 etch 轮廓 "
+                      f"（圆真弧 + bar + 脖子）建 1 张面，etch_group="
+                      f"{cbit_plan['group']}；验收偏差 "
+                      f"{cbit_plan['max_deviation_um']:.6g}µm，"
                       f"特征点 {cbit_plan['feature_delta_um']:.3g}µm",
                       flush=True)
         # 合并负片是全局坐标面，按组自带的 z 在 Global 建一张 sheet。
@@ -6377,8 +6340,8 @@ def main(argv=None) -> int:
                     help="忽略 merged_etches，按原始负片路径构造（A/B 对照/兜底）")
     ap.add_argument("--cbit-etch-primitives", dest="cbit_etch_primitives",
                     action="store_true",
-                    help="opt-in：Cbit 蚀刻改用原生图元（32 段折线圆 + 2 矩形）"
-                         "建，取代 180 点合并轮廓；验收或建面失败整组回退")
+                    help="opt-in：Cbit 蚀刻改用 1 条闭合轮廓（圆真弧 + bar + "
+                         "脖子）建 1 张面，取代 180 点合并轮廓；建面失败整组回退")
     ap.add_argument("--cbit-pad-primitives", dest="cbit_pad_primitives",
                     action="store_true",
                     help="opt-in：Cbit 金属 pad 改用图元（圆 + 2 矩形 + 6 凹角"

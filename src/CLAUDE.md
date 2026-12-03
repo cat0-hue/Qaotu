@@ -73,13 +73,12 @@ python check_model.py
 - Fillet policy: fillet is declared as feature classes in the netlist `splice.fillet`; the renderer applies it after unite. PF A/B, Cbit A/B and the 4 Cbit bar/圆凹角 stay geometry-side only where marked `already_radiused`; the bar/圆凹角是 `cbit_bar_circle_concave`，unite 后由 HFSS 倒。
 - Cbit 蚀刻图元配方在 `toolbox_metal/cbit_pad_recipe.py`（原型）与
   `out/build_hfss.py`（自包含副本）：`build --cbit-etch-primitives` 才启用，
-  默认仍是 180 点合并轮廓。每颗 Cbit 1 个 32 段/象限折线圆（不用 raw
-  `CreateCircle`，避免真圆交点与 AEDT 弧采样点重合把一侧凹角并成 180°）+
-  2 矩形（横臂 1.5 圆角、脖子直角，polyline）unite 成一个 subtract 工具，注册同一
-  `etch_group`。bar 与圆 4 个凹角保持尖角，由特征类 `cbit_bar_circle_concave`
-  在 unite 后倒 1.5 µm（u10 共 40 个，features 122）。验收线最大偏差
-  ≤0.05 µm、`cbit_gap_CD` 特征点差 ≤0.01 µm；参数漂移或建面/unite 失败整组
-  回退并打印 `[cbit]` 原因。测试见 `tests/test_cbit_pad_recipe.py`。
+  默认仍是 180 点合并轮廓。每颗 Cbit 把圆（真弧）+ bar + 脖子合成
+  **1 条闭合轮廓**、建 1 张 subtract 面（不再 3 sheet + unite，AEDT unite
+  会把输入吃掉）；注册同一 `etch_group`。bar 与圆 4 个凹角保持尖角，由特征类
+  `cbit_bar_circle_concave` 在 unite 后倒 1.5 µm（u10 共 40 个，features 122）。
+  验收线最大偏差 ≤0.05 µm、`cbit_gap_CD` 特征点差 ≤0.01 µm；参数漂移或
+  建面失败整组回退并打印 `[cbit]` 原因。测试见 `tests/test_cbit_pad_recipe.py`。
 - Cbit 金属 pad 图元（`--cbit-pad-primitives`，默认关）：圆 `r_pad` + 横臂
   `250×12` 圆角 1.5 + 脖子 `10×20`（顶部压进圆盘）+ 4 个 bar/圆凹角 + 2 个
   A/B 凹角补片，unite 成 `pad_<inst>` 进 metals，`cbit_pad_ground` 成员名不变；
