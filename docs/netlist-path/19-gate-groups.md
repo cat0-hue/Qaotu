@@ -40,7 +40,7 @@
 | `src/qlibrary/` | `representation`、`replica`、`geometry`、`delivery` |
 | `src/qlibrary/cbit.py` | `etch`、`representation`、`replica`、`geometry`、`delivery` |
 | `src/qlibrary/qubit_moat.py` | `merged`、`representation`、`replica`、`geometry`、`delivery` |
-| `src/designs/` | `geometry`、`representation`、`replica`、`delivery` |
+| `src/designs/` | `geometry`、`representation`、`replica`、`flip`、`delivery` |
 | `src/exporters/netlist.py` | `contract`、`representation`、`replica`、`splice`、`bridge`、`flip`、`delivery` |
 | `src/exporters/export_ir.py` | `contract`、`representation`、`replica`、`frame`、`flip`、`delivery` |
 | `src/exporters/contribution.py` | `splice`、`flip`、`delivery` |

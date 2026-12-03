@@ -61,9 +61,13 @@ def test_u1_mirror_ten_unit_contract():
     unit0 = by_name["u0_unit"]
     unit1 = by_name["u1_unit"]
     assert unit0["orientation_deg"] == 405.0
-    assert unit1["orientation_deg"] == -405.0
+    # 默认 mirror=True 时，整单元镜像与旧 FlipUnit 镜像复合（同轴），
+    # unit 回到规范局部几何；谐振器/Cbit/Moat 仍镜像。
+    assert unit1["orientation_deg"] == 405.0
+    assert unit1["local_contours"] != unit0["local_contours"]
     assert design.components["u0_unit"].metadata["qaotu"]["frame"]["representation"] == "keep_frame"
-    for name in ("u1_res", "u1_cbit", "u1_unit", "u1_moat"):
+    assert "frame" not in design.components["u1_unit"].metadata["qaotu"]
+    for name in ("u1_res", "u1_cbit", "u1_moat"):
         assert design.components[name].metadata["qaotu"]["frame"]["representation"] == "frame"
     assert "frame" not in design.components["u0_res"].metadata["qaotu"]
     groups = data.get("replica_groups") or []
