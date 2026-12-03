@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """并行跑 Qaotu 离线套件。
 
-套件本身就是独立进程，彼此只读网表/源码，可以并行。默认跑全部 32 个；
+套件本身就是独立进程，彼此只读网表/源码，可以并行。默认跑全部 34 个；
 ``--quick`` 只跑合同、计划、回归、合并负片、守卫、复制组、只建 PF、
-布桥缓存、特征点重算、GUI 面板、变更说明和测试注册这 23 个。
+布桥缓存、特征点重算、GUI 面板、变更说明、frame transform 和测试注册这 24 个。
 
 用法（仓库任意目录）::
 
@@ -46,6 +46,7 @@ QUICK = [
     "test_hygiene_parity",
     "test_bare_out",
     "test_contribution",
+    "test_frame_transform",
     "test_pf_only",
     "test_feature_recompute",
     "test_gui_panel",
@@ -62,6 +63,7 @@ SLOW = [
     "test_native_sweep",
     "test_native_live_build",
     "test_cbit_pad_recipe",
+    "test_mirror_delivery",
 ]
 
 
@@ -90,7 +92,7 @@ def main(argv=None) -> int:
             pass
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--quick", action="store_true",
-                    help="只跑 23 个快套件（合同/计划/回归/合并负片/守卫/只建 PF/布桥缓存/特征点重算/GUI/变更说明/注册表）")
+                    help="只跑 24 个快套件（合同/计划/回归/合并负片/守卫/只建 PF/布桥缓存/特征点重算/GUI/变更说明/frame transform/注册表）")
     ap.add_argument("--jobs", type=int, default=0,
                     help="并行进程数；默认 min(4, CPU 数)")
     ap.add_argument("--only", nargs="*", default=None,

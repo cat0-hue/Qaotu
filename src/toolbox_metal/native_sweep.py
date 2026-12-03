@@ -573,20 +573,34 @@ def recipes_for(netlist: dict, unit: int) -> list[dict]:
 
     谐振器金属/缝的直段与 90° 弯、该单元的臂桥；PF、端口、Cbit/Flip/Moat、
     合并负片都是静态，不在这里重复声明。
+
+    水平镜像的单元先把段配方镜像回规范朝向生成线+弧，再对每个图元做
+    ``x -> -x``（rectangle/box 原点、arc 起角/扫角、polyline 点）；桥配方
+    用的是已镜像的世界种子，不再翻转。
     """
+    from .cpw import is_x_mirrored_segments, mirror_local_segments_x
+    from .frame_transform import mirror_native_primitive
+
     inst = _arm_instance(netlist, unit)
+    flip = is_x_mirrored_segments(inst.get("segments") or [])
+    if flip:
+        inst = dict(inst, segments=mirror_local_segments_x(inst.get("segments")))
     name = inst["name"]
     w = float(inst["trace_width_um"])
     g = float(inst["trace_gap_um"])
     fillet = float(inst["fillet_um"])
     chip = inst.get("chip", "C_chip")
+    metal_prims = _resonator_prims(inst, 0.5 * w, fillet, f"trace_{name}")
+    cut_prims = _resonator_prims(inst, 0.5 * w + g, fillet, f"cut_{name}")
+    cut_prims += _cut_caps(inst, 0.5 * w, g, f"cut_{name}")
+    if flip:
+        metal_prims = [mirror_native_primitive(p) for p in metal_prims]
+        cut_prims = [mirror_native_primitive(p) for p in cut_prims]
     metal = {
         "owner": name, "name": f"trace_{name}", "member": name,
         "chip": chip, "subtract": False, "frame": "local",
-        "primitives": _resonator_prims(inst, 0.5 * w, fillet, f"trace_{name}"),
+        "primitives": metal_prims,
     }
-    cut_prims = _resonator_prims(inst, 0.5 * w + g, fillet, f"cut_{name}")
-    cut_prims += _cut_caps(inst, 0.5 * w, g, f"cut_{name}")
     cut = {
         "owner": name, "name": f"cut_{name}", "member": None,
         "chip": chip, "subtract": True, "frame": "local",

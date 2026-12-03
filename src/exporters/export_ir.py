@@ -276,6 +276,10 @@ def main(argv=None) -> int:
     ap.add_argument("--n", type=int, default=None, help="支节根数 2/4")
     ap.add_argument("--units", type=int, default=spec.UNITS, help="比特数（Q 盘圆心个数）")
     ap.add_argument("--pitch", default=spec.PITCH, help="相邻 Q 盘圆心距离")
+    ap.add_argument("--unit-mirror", choices=("x",), default=None,
+                    help="opt-in 整单元镜像：x=关于该单元 Q 圆心竖线镜像所有成员")
+    ap.add_argument("--mirror-units", default=None,
+                    help="整单元镜像的单元号，逗号分隔；缺省全部")
     ap.add_argument("--lbus", default=None,
                     help="PF 上排支节接点之间的总线长度（显式值）")
     ap.add_argument("--l-stub", default=None)
@@ -335,6 +339,23 @@ def main(argv=None) -> int:
     ap.add_argument("--netlist", nargs="?", const="AUTO", default=None,
                     help="已退役：网表是唯一输出，本参数被忽略")
     args = ap.parse_args(argv)
+
+    mirror_units = None
+    if args.mirror_units:
+        try:
+            mirror_units = [int(x.strip()) for x in args.mirror_units.split(",")
+                            if x.strip()]
+        except ValueError:
+            print(f"[参数] --mirror-units 需要逗号分隔的整数，"
+                  f"收到 {args.mirror_units!r}")
+            return 2
+    _mirror_kw = {}
+    if args.unit_mirror is not None:
+        _mirror_kw = dict(unit_mirror=args.unit_mirror,
+                          mirror_units=mirror_units)
+    elif mirror_units is not None:
+        print("[参数] --mirror-units 需要同时给 --unit-mirror x")
+        return 2
 
     plan_range = None
     if args.coupling_range:
@@ -412,7 +433,7 @@ def main(argv=None) -> int:
                          pf_opts=pf_opts,
                          res_length_shorten=spec.RES_LENGTH_SHORTEN,
                          res_end_extension=spec.RES_END_EXTENSION,
-                         **_anchor_kw)
+                         **_anchor_kw, **_mirror_kw)
     bad = validate_contract(design, args.units)
     if bad:
         print("[契约检查] 导出依赖不满足：")
@@ -466,7 +487,7 @@ def main(argv=None) -> int:
                                pf_opts=pf_opts,
                                res_length_shorten=spec.RES_LENGTH_SHORTEN,
                                res_end_extension=spec.RES_END_EXTENSION,
-                               **_anchor_kw)
+                               **_anchor_kw, **_mirror_kw)
 
         native_axes = []
         native_samples = {}

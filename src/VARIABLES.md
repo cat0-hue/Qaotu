@@ -17,6 +17,8 @@
 |:--|:--|--:|:--:|:--|
 | 阵列 | `UNITS` | 10 | 个 | Q 盘数量 |
 | 阵列 | `PITCH_MM` | 2.262742 | mm | 相邻 Q 盘圆心距离（1.6√2） |
+| 阵列 | `UNIT_MIRROR` | None | — | opt-in 整单元镜像；None 关闭，`"x"` 关于 Q 圆心竖线镜像 |
+| 阵列 | `MIRROR_UNITS` | None | — | 整单元镜像的单元号列表；None = 全部 |
 | 阵列 | `BUS_WIDTH` | 10 | µm | 总线中心导体宽度 |
 | 阵列 | `BUS_GAP` | 5 | µm | 总线两侧缝隙 |
 | 衬底 | `SUBSTRATE_THICKNESS` / `H_UM` | 500 | µm | 与既有 HFSS（Pi_all / 工程 B）一致；C_chip / Q_chip 的 size_z 同步为此值。不是 Metal 默认 280 µm |
@@ -142,6 +144,47 @@
   `c/d`；`b` 覆盖宿主槽宽、桥墩内沿不进入走线。
 - 默认导出不变：`version: 1`、`variables: {}`、57 颗种子 / 571 座、
   三份交付网表 sha256 与上表一致。
+
+## 3.2 单单元镜像（opt-in）
+
+默认导出不启用；下面参数只在显式 `--unit-mirror x --mirror-units` 时生效。
+镜像在导出端只应用一次：选定单元的谐振器 / Cbit / FlipUnit / Moat 作为
+刚体关于该单元 Q 圆心竖线反射，端口 / 特征 / 禁区 / 桥跨度 / replica
+帧同步变换。旧 `mirror=True` 的 FlipUnit 镜像仍在默认路径，但改走同一
+通用路径（`keep_frame`），三份交付网表不变。
+
+| 参数 | 说明 |
+|:--|:--|
+| `--unit-mirror x` | 开启整单元镜像 |
+| `--mirror-units 1` | 只镜像 u1；逗号分隔可给多个，缺省全部 |
+| `spec.UNIT_MIRROR` / `MIRROR_UNITS` | 等价的参数层默认值，默认 None |
+
+导出（10 比特、只镜像 u1，不连 AEDT）：
+
+```bat
+.venv\Scripts\python.exe -m Qaotu.src.cli.run export --units 10 ^
+    --unit-mirror x --mirror-units 1 ^
+    --out projects\Qaotu\src\out\_verify\scratch\mirror-transform\u1_mirror.json
+```
+
+交付物：`src/out/_verify/scratch/mirror-transform/u1_mirror.json`
+
+| 项目 | 值 |
+|:--|:--|
+| 文件大小 (B) | 7,300,144 |
+| sha256 | `3290d14f1a271660f393c95b3fd517766cc343265553027e93ab2de4c2f3dbb5` |
+| 实例 / 构造段 | 41 / 58 |
+| 桥种子 / 桥座 | 57 / 569 |
+| 端口 / 倒角目标 | 2 / 82 |
+| 离线 `--check` / `--dry-run` | 通过（100 张构造片、25 步 unite） |
+
+相对默认 u10，镜像只改了 u1：`u1_res` 耦合中心
+`-9201.936 → -7891.936 µm`，`u1_unit` 朝向 `405° → -405°`，
+`u1_cbit / u1_unit / u1_moat` 的 Q 圆心不变；u1 内部
+`res ↔ cbit` 距离仍 706.576 µm。桥座 571 → 569 是 u1 耦合禁区
+移到 Q 圆心另一侧后，总线自由区间少两颗桥座。
+
+镜像布局的视觉与连接需内网建模确认；离线只证明几何/合同。
 
 ## 4. 建模脚本
 

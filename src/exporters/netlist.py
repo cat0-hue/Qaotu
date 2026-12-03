@@ -1760,8 +1760,17 @@ def export_netlist(design=None, *, bridges: bool = True,
     n_units = len(units)
 
     def _make(name, comp, decl, unit):
-        meta_of[name] = decl
+        from ..toolbox_metal import frame_transform as FT
+        tf = FT.from_meta(decl)
         c = _contribution(design, name, comp, decl, unit)
+        if tf is not None:
+            # frame transform 只在导出时应用一次：贡献层的局部/世界几何
+            # 同时烘焙，下游 sheets / features / ports / bridges 全部消费
+            # 烘焙后的实例，渲染端不再二次镜像。
+            c = FT.mirror_contribution(c, tf)
+            decl = FT.mirror_decl_geometry(decl, tf)
+            decls[name] = decl
+        meta_of[name] = decl
         contribs.append(c)
         inst = to_instance(c, decl)
         # 构造段实例立即挂图元配方；声明式段器件直接用自己的 sheets。

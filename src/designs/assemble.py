@@ -26,6 +26,7 @@ from ..qlibrary.qubit_moat import QubitMoat
 from .. import spec
 from ..toolbox_python.constants import BASE_CHIP, FLIP_CHIP, FLIP_GAP, SUBSTRATE_THICKNESS
 from ..toolbox_metal.design_resonator import freq_for_length
+from ..toolbox_metal.frame_transform import FrameTransform
 from ..toolbox_metal.place_by_pin import place_by_pin
 from ..toolbox_metal.resonator_tools import (_tune_resonator, _tune_resonator_length,
                                   mirror_component_x)
@@ -109,6 +110,62 @@ def _declare_ports(comp, design, pins) -> None:
     comp.metadata["qaotu"]["ports"] = ports
 
 
+def _set_frame(comp, transform: FrameTransform) -> None:
+    """把实例级 frame transform 写进声明；默认导出不序列化，仅导出端消费。"""
+    meta = comp.metadata.setdefault("qaotu", {})
+    meta["frame"] = transform.to_meta()
+
+
+def _world_bbox_x_um(design, name: str) -> float:
+    """组件世界几何包围盒中心的 x（µm）；与旧 ``mirror_component_x`` 同一口径。"""
+    comp = design.components[name]
+    xs = []
+    for _kind, df in design.qgeometry.tables.items():
+        if not len(df):
+            continue
+        mask = df["component"] == comp.id
+        for geom in df.loc[mask, "geometry"]:
+            xs.extend([geom.bounds[0], geom.bounds[2]])
+    if not xs:
+        raise ValueError(f"{name}: 没有几何，无法确定镜像轴")
+    return 0.5 * (min(xs) + max(xs)) * 1e3
+
+
+def _resolve_unit_mirror(n_units: int, unit_mirror, mirror_units,
+                         mirror) -> set[int]:
+    """把 opt-in 镜像参数归一成要整单元镜像的编号集合。
+
+    ``unit_mirror=None``（默认）关闭；``"x"`` 开启，``mirror_units`` 选单元
+    （缺省全部）。``mirror='legacy'`` 与整单元镜像重叠时报错，避免二次镜像。
+    """
+    if unit_mirror is _USE_SPEC:
+        unit_mirror = getattr(spec, "UNIT_MIRROR", None)
+    if mirror_units is _USE_SPEC:
+        mirror_units = getattr(spec, "MIRROR_UNITS", None)
+    if unit_mirror is None:
+        if mirror_units:
+            raise ValueError("mirror_units 需要同时给 unit_mirror='x'")
+        return set()
+    if unit_mirror != "x":
+        raise ValueError(f"unit_mirror 只支持 None 或 'x'，实际 {unit_mirror!r}")
+    if mirror_units is None:
+        units = set(range(n_units))
+    else:
+        units = set()
+        for raw in mirror_units:
+            if isinstance(raw, bool) or not isinstance(raw, int):
+                raise ValueError(f"mirror_units 须是整数编号，实际 {raw!r}")
+            if not 0 <= raw < n_units:
+                raise ValueError(
+                    f"mirror_units 含越界单元 {raw}（有效 0..{n_units - 1}）")
+            units.add(raw)
+    if mirror == "legacy" and units:
+        raise ValueError(
+            "mirror='legacy' 与 unit_mirror 重叠会二次镜像；"
+            "请用 mirror=True（通用路径）或 mirror=False")
+    return units
+
+
 def fit_chips(design, margin: str = "0.4mm", gap: str = "0.15mm",
               min_size: str = "2.0mm", square: bool = False) -> dict:
     """让每片芯片的尺寸/中心跟着内容走。
@@ -174,7 +231,9 @@ def build_array(n_units: int | None = None,
                 bus_gap: str | None = None,
                 gap: str = FLIP_GAP,
                 flip_rotation: float = 540.0,
-                mirror: bool = True,
+                mirror: bool | str = True,
+                unit_mirror=_USE_SPEC,
+                mirror_units=_USE_SPEC,
                 pf_opts: dict | None = None,
                 pf_l_bus: str | None = None,
                 res_length_shorten: str | None = None,
@@ -188,6 +247,15 @@ def build_array(n_units: int | None = None,
     ``PF_FIRST_UNIT`` / ``PF_FIRST_TURN_GAP``；都为 ``None`` 时沿用
     “最后一颗 + ``PF_LAST_TURN_GAP``” 的旧规则。显式传 ``None`` 可关闭
     spec 里的基准设置。
+
+    ``mirror``：旧 FlipUnit 镜像。``True``（默认）把意图写进声明，
+    由导出端通用 frame transform 应用（默认网表逐字节不变）；
+    ``"legacy"`` 直接调用旧 ``mirror_component_x``（兼容开关）。
+
+    ``unit_mirror`` / ``mirror_units``：新 opt-in 整单元镜像。默认关闭；
+    ``unit_mirror="x"`` 把选定单元的所有成员（谐振器 / Cbit / FlipUnit /
+    Moat）作为一个刚体关于该单元 Q 圆心竖线镜像，``mirror_units`` 给编号
+    列表（缺省全部）。默认值读 ``spec.UNIT_MIRROR`` / ``spec.MIRROR_UNITS``。
     """
     if n_units is None:
         n_units = int(spec.UNITS)
@@ -215,6 +283,10 @@ def build_array(n_units: int | None = None,
             coupling_lengths = _spec_cl
     if n_units < 1:
         raise ValueError("n_units 至少为 1")
+    if mirror not in (True, False, "legacy"):
+        raise ValueError(f"mirror 须为 True/False/'legacy'，实际 {mirror!r}")
+    _mirror_set = _resolve_unit_mirror(n_units, unit_mirror, mirror_units,
+                                       mirror)
 
     design = DesignFlipChip({}, overwrite_enabled=True)
     _declare_design(design)
@@ -461,10 +533,28 @@ def build_array(n_units: int | None = None,
               f"{(_x_turn_anchor + _shift) * 1e3:.1f} µm，"
               f"到最近支节 {_gap_anchor * 1e3:.1f} µm（{_anchor_source}）")
 
-    # 镜像必须在所有 rebuild 之后（平移会 rebuild）
-    if mirror:
+    # 镜像必须在所有 rebuild / 平移之后：只写 frame 意图，导出端应用一次。
+    # ① opt-in 整单元镜像：关于该单元 Q 圆心竖线，四个成员同一刚体变换。
+    for i in sorted(_mirror_set):
+        _axis_um = float(design.parse_value(
+            design.components[f"u{i}_unit"].options.pos_x)) * 1e3
+        _tf = FrameTransform("mirror_x", _axis_um, "frame")
+        for _nm in (f"u{i}_res", f"u{i}_cbit", f"u{i}_unit", f"u{i}_moat"):
+            _set_frame(design.components[_nm], _tf)
+    # ② 旧 FlipUnit 镜像：默认走通用路径（keep_frame 表示，网表逐字节不变）；
+    #    mirror="legacy" 才直接改 qgeometry（兼容开关）。已整单元镜像的单元
+    #    跳过，避免二次镜像。
+    if mirror in (True, "legacy"):
         for i in range(n_units):
-            mirror_component_x(design, f"u{i}_unit")
+            if i in _mirror_set:
+                continue
+            _name = f"u{i}_unit"
+            if mirror == "legacy":
+                mirror_component_x(design, _name)
+            else:
+                _axis_um = _world_bbox_x_um(design, _name)
+                _set_frame(design.components[_name],
+                           FrameTransform("mirror_x", _axis_um, "keep_frame"))
 
     spans = []
     for i in range(n_units):
@@ -632,6 +722,7 @@ def build_transmon_swap() -> DesignFlipChip:
     design = build_u10()
     old = design.components["u0_unit"]
     unit = int(old.metadata["qaotu"]["unit"])
+    old_frame = old.metadata["qaotu"].get("frame")
     placement = dict(pos_x=old.options.pos_x,
                      pos_y=old.options.pos_y,
                      orientation=old.options.orientation,
@@ -641,6 +732,9 @@ def build_transmon_swap() -> DesignFlipChip:
                      arm_length="120um", arm_gap="20um")
     star = TransmonStar(design, "u0_star", options=star_opts)
     _declare(star, "flip_unit", unit)
+    if old_frame is not None:
+        # 整单元镜像等 frame 意图随替换保留，避免新组件漏掉同一个变换。
+        star.metadata["qaotu"]["frame"] = dict(old_frame)
     print("[swap] u0_unit → u0_star（TransmonStar，声明 unit=0 的 flip_unit）")
 
     fit_chips(design)
