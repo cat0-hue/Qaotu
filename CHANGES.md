@@ -1,5 +1,42 @@
 # 变更说明
 
+## 2026-12-03 特征点重算离线层（O-F1/F2/F3）
+
+- 新增 `src/exporters/feature_recompute.py`：从实例参数/几何重算网表
+  `features`，不读已写死的绝对 `xy`。
+  - `recompute_features(netlist, axis, value_um)` 支持 `arm_i` /
+    `res_length_i`；`res_length` 的臂长按 `Δarm = Δres/n_arms` 派生，
+    锚点腔长取 `native_sweep.axes[].anchor_um` 或显式参数。`L_c`/耦合轴
+    仍直接报错。
+  - `feature_drift_errors` 逐项对照重算值与网表写死值（≤1e-6 µm），
+    手改 `xy`/owner 会报出具体下标。
+  - `check_native_features`：`native_sweep` 存在时校验锚点一致、包络两端
+    重算不崩溃且特征类计数不变；旧网表（无 `native_sweep`）直接通过。
+  - `movement_table` / `compare_features` 输出每类特征的最大位移。
+- `exporters/netlist.py` 的 `check_netlist_contract` 在 `native_sweep`
+  存在时追加 `check_native_features`。默认导出没有该块，路径与字节不变。
+- 实测：默认 u10 的 82 点锚点重算残差 0（逐项 ≤1e-6 µm）。`arm_i` /
+  `res_length_i` 包络内 7 类特征全部不动（各 10 个单元、每轴两端）：
+
+  | class | n | max Δx | max Δy |
+  |:--|--:|--:|--:|
+  | `res_shorted_end_ground` | 20 | 0 | 0 |
+  | `cbit_gap_CD` | 20 | 0 | 0 |
+  | `tip_23deg` | 10 | 0 | 0 |
+  | `stub_tip_ground` | 8 | 0 | 0 |
+  | `stub_tip_metal` | 8 | 0 | 0 |
+  | `stub_base_gap_CD` | 8 | 0 | 0 |
+  | `pf_metal_AB` | 8 | 0 | 0 |
+
+  原因：短接端在耦合段近端、23° 在第一转弯缝外沿，二者都在臂端上游；
+  Cbit/PF 不随谐振器臂长移动。
+- 测试：新增 `tests/test_feature_recompute.py`（10 例），已登记
+  `run_all.QUICK`；`tests/test_native_sweep.py` 增加真实导出对照
+  （arm ±25 µm 的 5 个样本 features 与锚点逐字节相同）。覆盖锚点一致性、
+  类计数、几何驱动、轴两端、手改检出、`native_sweep` 门禁、`L_c` 拒绝、
+  输入不被修改。
+- 未做：实时渲染重算/重倒角、`L_c` 条件轴、G2/G3 内网验证。
+
 ## 2026-12-02 原生扫参：CreateCircle 参数补单位
 
 - `_raw_create_circle` 的 `XCenter/YCenter/ZCenter/Radius` 改为带 `um` 的
