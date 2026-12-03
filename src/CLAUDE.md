@@ -77,6 +77,7 @@ python check_model.py
   的锚点与当前设计拓扑不一致（4 支节/2 支节、单元数不同）会被
   `design_fingerprint` 拒绝。默认导出仍是 `version: 1`、三份哈希、571 座。
 - Cbit 蚀刻图元配方原型在 `toolbox_metal/cbit_pad_recipe.py`：圆 + 两个圆角矩形，**opt-in**，未接入导出/渲染；离线验收见 `tests/test_cbit_pad_recipe.py`（最大偏差 ≤0.05 µm、`cbit_gap_CD` 特征点差 ≤0.01 µm，不过回退现有 528 点轮廓）。
+- **`L_c` policy:** `build_block` (`toolbox_metal/native_sweep.py`), `validate` (same file) and `build_hfss.check_native` share one gate: default reject (`spec.NATIVE_L_C_ALLOWED=False`); a conditional axis needs `l_c.allowed=true` + non-empty `l_c.validated_by`. `build_block` writes `native_sweep.policy.l_c_allowed`; the renderer copy is self-contained and reads only that field. Keep the two gate functions byte-identical; `tests/test_native_sweep.py::test_l_c_policy_three_way_parity` guards all three. Gate-passing still does not mean the `L_c` axis is supported—axis-name/geometry checks remain separate.
 - `build_hfss.py` fillet order is fixed: construct → hygiene → subtract → unite → fillet → PEC → ports → bridges.
 - AOCI does not cover `qiskit-metal-main`; use `ARCHITECTURE.md` and the source, not `aoci.code.txt`, for Qaotu state.
 - Keep generated logs/PNGs and `out/*netlist*.json` out of git unless they are the checked-in deliverable.

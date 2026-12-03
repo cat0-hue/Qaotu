@@ -126,7 +126,10 @@
   （u0..u9 各 17 座，共 170）。
 - 渲染端 `build --native-build` 按实例顺序建全部 `u*_res`，跳过配方
   覆盖的 trace/cut sheets 与 40 颗臂桥种子；失败即停。
-- `L_c` 轴仍拒绝；G3 未开放。
+- `L_c` 轴仍拒绝；`build_block` / `validate` / `check_native` 共用同一门禁，
+  块内 `policy.l_c_allowed=false`（`NATIVE_L_C_ALLOWED=False`）；G3 未开放。
+  实测验与“只动 `uN_res`、不动 Cbit/Flip/Moat/合并负片”的结论见
+  `docs/netlist-path/18-lc-audit.md`。
 
 ## 3.2 桥离线检查（区间 / 原生）
 
@@ -144,7 +147,7 @@
 
 | 文件 | 大小 (B) | SHA256 |
 |:--|--:|:--|
-| `build_hfss.py` | 263,906 | `b2fe4a5a435528806da48799aceb435c2914f4a5dc5e318fd597141d6073a4fe` |
+| `build_hfss.py` | 265,244 | `869dfcd86c7a7efb3b0819c7a0d304f394c018623e73778413715b69f2c28ee9` |
 | `check_model.py` | 8,427 | `C296319E32A95C24A691F7ACA8578FD3F3B6F017B63A4B6BEEECBD571449C3B9` |
 
 正式建模参数：

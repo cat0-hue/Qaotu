@@ -54,6 +54,23 @@
   seed_cs、y/b/c/d 越界、template 缺单元、plan-from 设计不一致；
   `tests/test_native_sweep.py` 覆盖空 seeds、指纹、y/b/c/d 与桥墩越界。
 - 默认导出/渲染不变：三份交付网表哈希与 571 座不变。
+## 2026-12-03 `L_c` 实测验与三处原生策略统一
+
+- 真实导出 u0 的 `cl=190/200/240`（其余单元 200）并做逐项 diff：
+  `L_c` 只平移 `u0_res` 的实例原点、trace/cut 段和
+  `res_shorted_end_ground`；Cbit/Flip/Moat 的实例位置、`local_contours`、
+  `chips`、`ports` 与全部 11 组 `merged_etches` 逐字节不变；`tip_23deg`
+  不动。doc 15 §3.2/§7 的“平移 Cbit/Flip/Moat、移动合并组”偏大。
+  对照导出十个单元同时 240：总线 177→175、总座 569；只改 u0 时仍是 571。
+- `build_block`、`validate`、`build_hfss.check_native` 改为同一门禁：
+  默认拒绝；`NATIVE_L_C_ALLOWED` 为真且轴带 `l_c.allowed=true` 与非空
+  `l_c.validated_by` 才放行门禁。`build_block` 在 `native_sweep` 块写
+  `policy.l_c_allowed`（默认 `false`）。放行门禁不等于支持 `L_c` 轴，
+  三处随后都按轴名不受支持拒绝。
+- 新增 `tests/test_native_sweep.py::test_l_c_policy_three_way_parity`，
+  四类输入在三处得到同一分类；套件仍 18 项全过。
+- `L_c` 未开放；默认导出、三份交付哈希与 571 座不变。审计细节见
+  `docs/netlist-path/18-lc-audit.md`。
 
 ## 2026-12-02 原生扫参：CreateCircle 参数补单位
 
