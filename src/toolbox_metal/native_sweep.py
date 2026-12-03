@@ -66,6 +66,36 @@ AXIS_PARAM_RE = re.compile(r"^(arm|res_length)_(\d+)$")
 COUPLING_NAME_RE = re.compile(
     r"(coupling|clength|\bcl\b|l_c(oup)?|coupling_length)", re.I)
 
+
+def l_c_policy_error(param: str, axis: dict, allowed: bool) -> str | None:
+    """``L_c``/耦合轴的统一门禁；非耦合轴返回 ``None``。
+
+    ``build_block`` / ``validate`` / ``build_hfss.check_native`` 共用同一
+    判定：默认拒绝；只有 ``NATIVE_L_C_ALLOWED`` 为真且轴上带
+    ``l_c.allowed=true`` 与非空 ``l_c.validated_by`` 时才放行门禁。
+    放行门禁不等于 v2.0 支持该轴——轴名/几何支持仍是独立的检查。
+    """
+    if not COUPLING_NAME_RE.search(param) or AXIS_PARAM_RE.match(param):
+        return None
+    if not allowed:
+        return (f"{param}: L_c axis forbidden by default "
+                "(NATIVE_L_C_ALLOWED=False)")
+    cond = axis.get("l_c") if isinstance(axis, dict) else None
+    if not isinstance(cond, dict) or cond.get("allowed") is not True:
+        return f"{param}: L_c conditional axis requires l_c.allowed=true"
+    if not str(cond.get("validated_by") or "").strip():
+        return (f"{param}: L_c conditional axis requires non-empty "
+                "l_c.validated_by")
+    return None
+
+
+def _l_c_allowed(block: dict) -> bool:
+    """导出端判定：spec 开关与块内策略声明都必须为真。"""
+    policy = block.get("policy") if isinstance(block, dict) else None
+    return bool(spec.NATIVE_L_C_ALLOWED
+                and isinstance(policy, dict)
+                and policy.get("l_c_allowed") is True)
+
 _TOKEN_RE = re.compile(
     r"\s*(?:(\d+(?:\.\d+)?)|([A-Za-z_][A-Za-z0-9_]*)|([-+*/()]))")
 _PREC = {"+": 1, "-": 1, "*": 2, "/": 2}
@@ -708,12 +738,13 @@ def build_block(anchor: dict, samples: dict, axes: list[dict],
 
     for axis in axes:
         param = str(axis.get("param") or "")
+        policy_err = l_c_policy_error(param, axis, spec.NATIVE_L_C_ALLOWED)
+        if policy_err:
+            errors.append(policy_err)
+            continue
         m = AXIS_PARAM_RE.match(param)
         if not m:
-            if COUPLING_NAME_RE.search(param):
-                errors.append(f"轴 {param!r} 是 L_c/耦合轴，v1 禁止原生")
-            else:
-                errors.append(f"轴名 {param!r} 必须形如 arm_i / res_length_i")
+            errors.append(f"轴名 {param!r} 必须形如 arm_i / res_length_i")
             continue
         kind, unit_s = m.group(1), int(m.group(2))
         unit = int(axis.get("unit", unit_s))
@@ -887,6 +918,7 @@ def build_block(anchor: dict, samples: dict, axes: list[dict],
         "seats": {"unit": unit_seats, "total": total_seats},
         "bridge_edge_um": round(edge, 6),
         "audit": {k: _digest(anchor_inv.get(k)) for k in INVARIANTS},
+        "policy": {"l_c_allowed": bool(spec.NATIVE_L_C_ALLOWED)},
         "outside": "reexport",
     }
     block["fingerprint"] = fingerprint(block)
@@ -1123,6 +1155,10 @@ def validate(block: dict, netlist: dict) -> list[str]:
             errs.append("axis 不是对象")
             continue
         param = str(ax.get("param") or "")
+        policy_err = l_c_policy_error(param, ax, _l_c_allowed(block))
+        if policy_err:
+            errs.append(policy_err)
+            continue
         m = AXIS_PARAM_RE.match(param)
         if not m:
             errs.append(f"轴名 {param!r} 非法")
@@ -1157,8 +1193,6 @@ def validate(block: dict, netlist: dict) -> list[str]:
             errs.append(f"轴 {param}: affine_ok 必须为 true")
         if float(ax.get("max_residual_um", 1e9)) > AFFINE_TOL_UM:
             errs.append(f"轴 {param}: 拟合残差超限")
-        if COUPLING_NAME_RE.search(param) and not spec.NATIVE_L_C_ALLOWED:
-            errs.append(f"轴 {param}: L_c 原生默认禁止")
         axis_ranges[param] = {"lo_um": lo, "hi_um": hi}
 
     # 端口/特征仍是数值（N15/N16）。

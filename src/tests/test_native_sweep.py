@@ -738,5 +738,106 @@ def test_check_native_and_dry_run_cli():
         assert "没有 native_sweep" in r.stdout
 
 
+def _policy_kind(errs) -> set[str]:
+    """把三份实现的 L_c 报错归到同一套分类。"""
+    text = " | ".join(str(e) for e in errs)
+    kinds = set()
+    if "forbidden by default" in text:
+        kinds.add("default")
+    if "l_c.allowed=true" in text:
+        kinds.add("missing_allowed")
+    if "l_c.validated_by" in text:
+        kinds.add("missing_validated_by")
+    if ("invalid axis name" in text or "非法" in text
+            or "必须形如" in text):
+        kinds.add("unsupported")
+    return kinds
+
+
+def test_l_c_policy_three_way_parity():
+    """build_block / validate / check_native 对 L_c 走同一门禁。
+
+    默认拒绝；``NATIVE_L_C_ALLOWED`` 为真时仍要求 ``l_c.allowed`` 与
+    ``l_c.validated_by``；条件齐全后三处都落到“轴名不受支持”，而不是
+    某一份实现静默放行。不打开 L_c 几何。
+    """
+    netlist, _, samples = _fixture()
+    bh = load_build_hfss()
+    good_block = copy.deepcopy(netlist["native_sweep"])
+    assert good_block["policy"]["l_c_allowed"] is False
+
+    def build_axis(extra=None):
+        axis = {"param": "L_c", "kind": "arm", "unit": 0,
+                "lo_um": 190.0, "hi_um": 240.0, "anchor_um": 200.0}
+        if extra:
+            axis.update(extra)
+        return axis
+
+    def build_errors(axis):
+        try:
+            NS.build_block(copy.deepcopy(netlist), {"L_c": samples}, [axis])
+        except NS.NativeError as exc:
+            return [str(exc)]
+        raise AssertionError("build_block 应拒绝 L_c 轴")
+
+    def validate_errors(block):
+        return NS.validate(copy.deepcopy(block), copy.deepcopy(netlist))
+
+    def render_errors(block):
+        data = copy.deepcopy(netlist)
+        data["native_sweep"] = copy.deepcopy(block)
+        return bh.check_native(data)
+
+    def mutate_block(axis_extra, policy):
+        block = copy.deepcopy(good_block)
+        ax = block["axes"][0]
+        ax["param"] = "L_c"
+        ax["kind"] = "arm"
+        ax.update(axis_extra)
+        block["policy"]["l_c_allowed"] = policy
+        return block
+
+    cases = [
+        # (案例名, axis 附加字段, spec 开关, 块策略, 期望分类)
+        ("默认", None, False, False, {"default"}),
+        ("缺 l_c.allowed", None, True, True, {"missing_allowed"}),
+        ("缺 validated_by",
+         {"l_c": {"allowed": True}}, True, True, {"missing_validated_by"}),
+        ("条件齐全但轴不支持",
+         {"l_c": {"allowed": True, "validated_by": "O-L1"}},
+         True, True, {"unsupported"}),
+    ]
+    old = spec.NATIVE_L_C_ALLOWED
+    try:
+        for name, extra, flag, policy, want in cases:
+            spec.NATIVE_L_C_ALLOWED = flag
+            axis = build_axis(extra)
+            block = mutate_block(extra or {}, policy)
+            got = [build_errors(axis), validate_errors(block),
+                   render_errors(block)]
+            kinds = [_policy_kind(g) for g in got]
+            for impl, kind in zip(("build_block", "validate", "check_native"),
+                                  kinds):
+                assert kind == want, f"{name}: {impl} 分类 {kind} != {want}"
+            if want == {"default"}:
+                assert any("NATIVE_L_C_ALLOWED=False" in e for e in got[0])
+    finally:
+        spec.NATIVE_L_C_ALLOWED = old
+
+    # 两份自包含实现的门禁逐字一致（含放行时的 None）。
+    for axis in ({"param": "L_c"}, build_axis(),
+                 build_axis({"l_c": {"allowed": True}}),
+                 build_axis({"l_c": {"allowed": True, "validated_by": "O-L1"}})):
+        for allowed in (False, True):
+            assert (NS.l_c_policy_error("L_c", axis, allowed)
+                    == bh.native_l_c_policy_error("L_c", axis, allowed))
+
+    # 默认块（非 L_c）在三处都通过。
+    spec.NATIVE_L_C_ALLOWED = old
+    assert NS.validate(copy.deepcopy(netlist["native_sweep"]),
+                       copy.deepcopy(netlist)) == []
+    assert bh.check_native(copy.deepcopy(netlist)) == []
+
+
 if __name__ == "__main__":
     run_as_script(globals())

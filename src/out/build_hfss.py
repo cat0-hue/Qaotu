@@ -587,6 +587,32 @@ NATIVE_AXIS_RE = re.compile(r"^(arm|res_length)_(\d+)$")
 NATIVE_COUPLING_RE = re.compile(
     r"(coupling|clength|\bcl\b|l_c(oup)?|coupling_length)", re.I)
 
+
+def native_l_c_policy_error(param: str, axis: dict, allowed: bool) -> str | None:
+    """``L_c``/耦合轴门禁，与 ``toolbox_metal.native_sweep`` 逐字一致。
+
+    默认拒绝；``NATIVE_L_C_ALLOWED`` 与块内 ``policy.l_c_allowed`` 都为真，
+    且轴带 ``l_c.allowed=true`` / 非空 ``l_c.validated_by`` 时才放行门禁。
+    放行门禁不代表 v2.0 支持该轴，轴名/几何检查仍在后面。
+    """
+    if not NATIVE_COUPLING_RE.search(param) or NATIVE_AXIS_RE.match(param):
+        return None
+    if not allowed:
+        return (f"{param}: L_c axis forbidden by default "
+                "(NATIVE_L_C_ALLOWED=False)")
+    cond = axis.get("l_c") if isinstance(axis, dict) else None
+    if not isinstance(cond, dict) or cond.get("allowed") is not True:
+        return f"{param}: L_c conditional axis requires l_c.allowed=true"
+    if not str(cond.get("validated_by") or "").strip():
+        return (f"{param}: L_c conditional axis requires non-empty "
+                "l_c.validated_by")
+    return None
+
+
+def _native_l_c_allowed(block: dict) -> bool:
+    policy = block.get("policy") if isinstance(block, dict) else None
+    return bool(isinstance(policy, dict) and policy.get("l_c_allowed") is True)
+
 #: 固定操作枚举：图元类型 → AEDT Draw 操作。
 NATIVE_DRAW_OPS = {
     "rectangle": "CreateRectangle",
@@ -1075,6 +1101,11 @@ def check_native(netlist: dict) -> list:
             errs.append("axis is not an object")
             continue
         param = str(ax.get("param") or "")
+        policy_err = native_l_c_policy_error(
+            param, ax, _native_l_c_allowed(block))
+        if policy_err:
+            errs.append(policy_err)
+            continue
         m = NATIVE_AXIS_RE.match(param)
         if not m:
             errs.append(f"invalid axis name {param!r}")
@@ -1108,8 +1139,6 @@ def check_native(netlist: dict) -> list:
             errs.append(f"{param}: affine_ok must be true")
         if float(ax.get("max_residual_um", 1e9)) > NATIVE_AFFINE_TOL_UM:
             errs.append(f"{param}: residual too large")
-        if NATIVE_COUPLING_RE.search(param):
-            errs.append(f"{param}: L_c axis is forbidden")
         axis_ranges[param] = {"lo_um": lo, "hi_um": hi}
 
     for p in netlist.get("ports") or []:
