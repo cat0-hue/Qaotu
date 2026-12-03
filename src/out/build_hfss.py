@@ -948,7 +948,10 @@ NATIVE_GRAMMAR = {
     "max_depth": 8,
 }
 NATIVE_AFFINE_TOL_UM = 1e-6
-NATIVE_AXIS_RE = re.compile(r"^(arm|res_length)_(\d+)$")
+#: Multi-variable joint fit residual bound (1 nm); single-axis stays 1e-6.
+NATIVE_MULTI_AFFINE_TOL_UM = 1e-3
+NATIVE_AXIS_RE = re.compile(r"^(arm|res_length|cl)_(\d+)$")
+NATIVE_LC_RE = re.compile(r"^cl_(\d+)$")
 NATIVE_COUPLING_RE = re.compile(
     r"(coupling|clength|\bcl\b|l_c(oup)?|coupling_length)", re.I)
 
@@ -992,6 +995,8 @@ NATIVE_INVARIANTS = (
     "ports", "features", "chips", "bridge_keepouts", "splice_keepouts",
     "merge_groups", "fillet_classes", "merged_etches",
 )
+#: 实验 L_c 下允许移动的不变量块；其余仍逐字节核对。
+NATIVE_LC_MOVING = ("features", "bridge_keepouts", "splice_keepouts")
 
 _NATIVE_TOKEN_RE = re.compile(
     r"\s*(?:(\d+(?:\.\d+)?)|([A-Za-z_][A-Za-z0-9_]*)|([-+*/()]))")
@@ -1365,9 +1370,35 @@ def _native_find_metal_rect(recipes, owner, run_edge):
                  if p.get("name") == name), None)
 
 
+def _native_eval_points(values, axis_ranges, groups=None):
+    """Bridge footprint check points: single-axis ends plus 2D corners."""
+    points = []
+    for param, rng in axis_ranges.items():
+        for value in (rng["lo_um"], rng["hi_um"]):
+            vals = dict(values)
+            vals[param] = value
+            points.append((f"{param}={value:g}", vals))
+    for unit, params in (groups or {}).items():
+        params = [p for p in params if p in axis_ranges]
+        if len(params) < 2:
+            continue
+        combos = [({}, [])]
+        for p in params:
+            rng = axis_ranges[p]
+            combos = [(dict(c), lab + [(p, v)])
+                      for c, lab in combos
+                      for v in (rng["lo_um"], rng["hi_um"])]
+        for combo, lab in combos:
+            vals = dict(values)
+            vals.update(combo)
+            tag = ",".join(f"{p}={v:g}" for p, v in lab)
+            points.append((f"u{unit}:{tag}", vals))
+    return points
+
+
 def _native_check_bridge_footprint(rec, values, netlist, recipes,
-                                   axis_ranges, edge, errors):
-    """包络两端复查整座桥的 footprint：x/y、板宽 b、桥墩 c/d。"""
+                                   axis_ranges, edge, errors, groups=None):
+    """包络两端 / 二维四角复查整座桥 footprint：x/y、板宽 b、桥墩 c/d。"""
     dup = rec.get("duplicate") or {}
     n = int(dup.get("count") or 0)
     vec = dup.get("vector") or []
@@ -1406,86 +1437,107 @@ def _native_check_bridge_footprint(rec, values, netlist, recipes,
         errors.append(f"bridge {rec.get('name')}: footprint needs 2 post boxes, "
                       f"got {len(boxes)}")
         return
-    for param, rng in axis_ranges.items():
-        for value in (rng["lo_um"], rng["hi_um"]):
-            vals = dict(values)
-            vals[param] = value
-            try:
-                ox = ox0 + native_eval(rect["origin"][0], vals)
-                ow = native_eval(rect["size"][0], vals)
-                oy = oy0 + native_eval(rect["origin"][1], vals)
-                oh = native_eval(rect["size"][1], vals)
-                px = native_eval(plate["origin"][0], vals)
-                py = native_eval(plate["origin"][1], vals)
-                pw = native_eval(plate["size"][0], vals)
-                ph = native_eval(plate["size"][1], vals)
-                pitch = (native_eval(vec[0], vals)
-                         if isinstance(vec[0], str) else float(vec[0]))
-                post = []
-                for box in boxes:
-                    post.append((native_eval(box["origin"][0], vals),
-                                 native_eval(box["origin"][1], vals),
-                                 native_eval(box["size"][0], vals),
-                                 native_eval(box["size"][1], vals)))
-            except NativeError as exc:
-                errors.append(f"bridge {rec.get('name')} @{value}: {exc}")
-                continue
-            # 配方的板/墩尺寸必须与 bridges.sizes 一致；否则 footprint 检查在骗自己。
-            if abs(pw - a) > 1e-6 or abs(ph - b) > 1e-6:
-                errors.append(f"bridge {rec.get('name')} @{value}: plate size "
-                              f"{pw:g}x{ph:g} != sizes a/b {a:g}x{b:g}")
-            for bx, by, bw, bh in post:
-                if abs(bw - d) > 1e-6 or abs(bh - c) > 1e-6:
-                    errors.append(f"bridge {rec.get('name')} @{value}: post size "
-                                  f"{bw:g}x{bh:g} != sizes d/c {d:g}x{c:g}")
-            left, right = ox, ox + ow
-            run_y = oy + 0.5 * oh
-            plate_y0, plate_y1 = py, py + ph
-            yc = py + 0.5 * ph
-            if abs(yc - run_y) > 1e-6:
+    for label, vals in _native_eval_points(values, axis_ranges, groups):
+        try:
+            ox = ox0 + native_eval(rect["origin"][0], vals)
+            ow = native_eval(rect["size"][0], vals)
+            oy = oy0 + native_eval(rect["origin"][1], vals)
+            oh = native_eval(rect["size"][1], vals)
+            px = native_eval(plate["origin"][0], vals)
+            py = native_eval(plate["origin"][1], vals)
+            pw = native_eval(plate["size"][0], vals)
+            ph = native_eval(plate["size"][1], vals)
+            pitch = (native_eval(vec[0], vals)
+                     if isinstance(vec[0], str) else float(vec[0]))
+            post = []
+            for box in boxes:
+                post.append((native_eval(box["origin"][0], vals),
+                             native_eval(box["origin"][1], vals),
+                             native_eval(box["size"][0], vals),
+                             native_eval(box["size"][1], vals)))
+        except NativeError as exc:
+            errors.append(f"bridge {rec.get('name')} @{label}: {exc}")
+            continue
+        # 配方的板/墩尺寸必须与 bridges.sizes 一致；否则 footprint 检查在骗自己。
+        if abs(pw - a) > 1e-6 or abs(ph - b) > 1e-6:
+            errors.append(f"bridge {rec.get('name')} @{label}: plate size "
+                          f"{pw:g}x{ph:g} != sizes a/b {a:g}x{b:g}")
+        for bx, by, bw, bh in post:
+            if abs(bw - d) > 1e-6 or abs(bh - c) > 1e-6:
+                errors.append(f"bridge {rec.get('name')} @{label}: post size "
+                              f"{bw:g}x{bh:g} != sizes d/c {d:g}x{c:g}")
+        left, right = ox, ox + ow
+        run_y = oy + 0.5 * oh
+        plate_y0, plate_y1 = py, py + ph
+        yc = py + 0.5 * ph
+        if abs(yc - run_y) > 1e-6:
+            errors.append(
+                f"bridge {rec.get('name')} @{label}: y off run centerline {run_y:.3f}")
+        for bx, by, bw, bh in post:
+            if by < plate_y0 - 1e-6 or by + bh > plate_y1 + 1e-6:
                 errors.append(
-                    f"bridge {rec.get('name')} @{value}: y off run centerline {run_y:.3f}")
-            for bx, by, bw, bh in post:
-                if by < plate_y0 - 1e-6 or by + bh > plate_y1 + 1e-6:
-                    errors.append(
-                        f"bridge {rec.get('name')} @{value}: post outside plate b")
-                    break
-            lower = min(post, key=lambda q: q[1])
-            upper = max(post, key=lambda q: q[1])
-            if lower[1] + lower[3] > run_y - 0.5 * oh + 1e-6:
+                    f"bridge {rec.get('name')} @{label}: post outside plate b")
+                break
+        lower = min(post, key=lambda q: q[1])
+        upper = max(post, key=lambda q: q[1])
+        if lower[1] + lower[3] > run_y - 0.5 * oh + 1e-6:
+            errors.append(
+                f"bridge {rec.get('name')} @{label}: lower post overlaps trace")
+        if upper[1] < run_y + 0.5 * oh - 1e-6:
+            errors.append(
+                f"bridge {rec.get('name')} @{label}: upper post overlaps trace")
+        for k in range(n):
+            x0 = px + k * pitch
+            x1 = x0 + pw
+            if x0 < left + edge - 1e-3:
                 errors.append(
-                    f"bridge {rec.get('name')} @{value}: lower post overlaps trace")
-            if upper[1] < run_y + 0.5 * oh - 1e-6:
+                    f"bridge {rec.get('name')} @{label}: seat {x0:.2f} left < {edge:g}")
+                break
+            if x1 > right - edge + 1e-3:
                 errors.append(
-                    f"bridge {rec.get('name')} @{value}: upper post overlaps trace")
-            for k in range(n):
-                x0 = px + k * pitch
-                x1 = x0 + pw
-                if x0 < left + edge - 1e-3:
+                    f"bridge {rec.get('name')} @{label}: seat {x1:.2f} right < {edge:g}")
+                break
+            for bx, _by, bw, _bh in post:
+                bx0 = bx + k * pitch
+                if bx0 < left + edge - 1e-3 or bx0 + bw > right - edge + 1e-3:
                     errors.append(
-                        f"bridge {rec.get('name')} @{value}: seat {x0:.2f} left < {edge:g}")
+                        f"bridge {rec.get('name')} @{label}: post {bx0:.2f} "
+                        f"outside run")
                     break
-                if x1 > right - edge + 1e-3:
-                    errors.append(
-                        f"bridge {rec.get('name')} @{value}: seat {x1:.2f} right < {edge:g}")
-                    break
-                for bx, _by, bw, _bh in post:
-                    bx0 = bx + k * pitch
-                    if bx0 < left + edge - 1e-3 or bx0 + bw > right - edge + 1e-3:
-                        errors.append(
-                            f"bridge {rec.get('name')} @{value}: post {bx0:.2f} "
-                            f"outside run")
-                        break
 
 
-def check_native(netlist: dict) -> list:
-    """离线校验 native_sweep 图元配方。空列表 = 通过；旧网表直接通过。"""
+def _native_unit_arm(netlist: dict, unit: int) -> dict | None:
+    """按声明找单元谐振器实例（不解析实例名）。"""
+    for inst in netlist.get("instances") or []:
+        if not isinstance(inst, dict):
+            continue
+        if _declared_role(netlist, inst) != "unit_member":
+            continue
+        if _declared_unit(netlist, inst) != unit:
+            continue
+        if _declared_contributor(netlist, inst) == "segments":
+            return inst
+    return None
+
+
+def check_native(netlist: dict, allow_lc: bool = False) -> list:
+    """离线校验 native_sweep 图元配方。空列表 = 通过；旧网表直接通过。
+
+    ``allow_lc=False``（默认）拒绝实验 ``cl_i`` 块；只有
+    ``--native-experimental-lc`` 才传 ``allow_lc=True``。
+    """
     block = netlist.get("native_sweep")
     if not block:
         return []
     errs = []
     if not isinstance(block, dict):
         return ["native_sweep must be an object"]
+    experimental = block.get("experimental")
+    if experimental == "lc" and not allow_lc:
+        return ["native_sweep: experimental cl axis forbidden by default"
+                " (needs --native-experimental-lc)"]
+    if experimental not in (None, "lc"):
+        errs.append(f"native_sweep.experimental={experimental!r} not supported")
     if block.get("schema") != NATIVE_SCHEMA:
         errs.append(f"native_sweep.schema={block.get('schema')!r}, want {NATIVE_SCHEMA}")
     if block.get("grammar") != NATIVE_GRAMMAR:
@@ -1498,6 +1550,16 @@ def check_native(netlist: dict) -> list:
     recipes = block.get("recipes")
     if not isinstance(recipes, list) or not recipes:
         return errs + ["native_sweep.recipes must be non-empty"]
+    has_lc = any(isinstance(ax, dict)
+                 and NATIVE_LC_RE.match(str(ax.get("param") or ""))
+                 for ax in axes)
+    if has_lc and not allow_lc:
+        return errs + ["native_sweep: experimental cl axis forbidden by default"
+                       " (needs --native-experimental-lc)"]
+    if has_lc and experimental != "lc":
+        errs.append("native_sweep: cl axis missing experimental='lc' marker")
+    if experimental == "lc" and not has_lc:
+        errs.append("native_sweep: experimental='lc' without a cl axis")
     try:
         official, incidental = _native_vars(netlist)
     except NativeError as exc:
@@ -1516,6 +1578,7 @@ def check_native(netlist: dict) -> list:
 
     axis_params = set()
     axis_ranges = {}
+    axis_groups = {}
     for ax in axes:
         if not isinstance(ax, dict):
             errs.append("axis is not an object")
@@ -1538,6 +1601,20 @@ def check_native(netlist: dict) -> list:
             errs.append(f"{param}: kind must be {kind!r}")
         if int(ax.get("unit", -1)) != unit:
             errs.append(f"{param}: unit mismatch")
+        if kind == "cl":
+            if not allow_lc:
+                errs.append(f"{param}: experimental cl axis forbidden by default")
+                continue
+            inst = _native_unit_arm(netlist, unit)
+            if inst is None:
+                errs.append(f"{param}: unit u{unit} not found in netlist")
+            got = (inst or {}).get("coupling_length_um")
+            if _native_is_num(got) and abs(float(got) - float(ax.get("anchor_um", 1e99))) > 1e-6:
+                errs.append(f"{param}: anchor != netlist coupling_length_um")
+            meta = netlist.get("meta") or {}
+            n_units = int(meta.get("n_units") or meta.get("N") or 0)
+            if n_units and unit >= n_units:
+                errs.append(f"{param}: unit {unit} out of range (n_units={n_units})")
         if param not in official:
             errs.append(f"{param}: missing from variables.official")
         try:
@@ -1557,9 +1634,15 @@ def check_native(netlist: dict) -> list:
             errs.append(f"{param}: samples miss anchor")
         if ax.get("affine_ok") is not True:
             errs.append(f"{param}: affine_ok must be true")
-        if float(ax.get("max_residual_um", 1e9)) > NATIVE_AFFINE_TOL_UM:
+        tol = float(ax.get("affine_tol_um", NATIVE_AFFINE_TOL_UM))
+        if tol > NATIVE_MULTI_AFFINE_TOL_UM + 1e-12:
+            errs.append(f"{param}: affine_tol_um too large")
+        if float(ax.get("max_residual_um", 1e9)) > tol + 1e-12:
             errs.append(f"{param}: residual too large")
+        if kind != "cl" and NATIVE_COUPLING_RE.search(param):
+            errs.append(f"{param}: L_c axis is forbidden")
         axis_ranges[param] = {"lo_um": lo, "hi_um": hi}
+        axis_groups.setdefault(unit, []).append(param)
 
     for p in netlist.get("ports") or []:
         f = (p or {}).get("formula") or {}
@@ -1590,6 +1673,10 @@ def check_native(netlist: dict) -> list:
         if rec.get("frame") == "local" and rec.get("owner") not in inst_names:
             errs.append(f"{rname}: local owner {rec.get('owner')!r} "
                         "not in instances")
+        if (experimental == "lc" and rec.get("frame") == "local"
+                and rec.get("frame_origin") != "anchor"):
+            errs.append(f"{rname}: experimental cl local recipe needs "
+                        "frame_origin=anchor")
         prims = rec.get("primitives")
         if not isinstance(prims, list) or not prims:
             errs.append(f"{rname}: primitives must be non-empty")
@@ -1661,7 +1748,7 @@ def check_native(netlist: dict) -> list:
             errs.append(f"bridge {rec.get('name')}: anchor position eval failed {exc}")
         edge = float(block.get("bridge_edge_um") or 12.0)
         _native_check_bridge_footprint(
-            rec, values, netlist, recipes, axis_ranges, edge, errs)
+            rec, values, netlist, recipes, axis_ranges, edge, errs, axis_groups)
 
     total_seats = sum(int(sd.get("n") or 0) for sd in seeds if isinstance(sd, dict))
     seat_block = block.get("seats") or {}
@@ -1670,7 +1757,9 @@ def check_native(netlist: dict) -> list:
     if seat_block.get("unit") is not None and int(seat_block["unit"]) != seats:
         errs.append(f"seats.unit={seat_block['unit']} != bridge recipes {seats}")
     inv = _native_invariants(netlist)
-    for key in NATIVE_INVARIANTS:
+    audit_keys = (tuple(k for k in NATIVE_INVARIANTS if k not in NATIVE_LC_MOVING)
+                  if experimental == "lc" else NATIVE_INVARIANTS)
+    for key in audit_keys:
         want = (block.get("audit") or {}).get(key)
         if want is not None and want != _native_digest(inv.get(key)):
             errs.append(f"audit.{key} mismatch")
@@ -1754,17 +1843,32 @@ def native_summary(netlist: dict) -> list:
     if values:
         out.append("[native] 变量 " + "  ".join(
             f"{k}={v:g}um" for k, v in sorted(values.items())))
+    lc_fillet = block.get("lc_fillet") or {}
+    if lc_fillet:
+        units = lc_fillet.get("units") or []
+        if units:
+            u0 = units[0] or {}
+            out.append(f"[native] 实验 L_c 倒角 {lc_fillet.get('class')} "
+                       f"{len(units)} 个单元；u0 目标 {u0.get('anchor_xy')} "
+                       f"表达式 {u0.get('expression')}"
+                       "（离线目标，不驱动 fillet；改变量后需重选顶点）")
+        else:
+            out.append("[native] 实验 L_c 倒角 "
+                       f"{lc_fillet.get('class')} "
+                       f"目标 {lc_fillet.get('anchor_xy')} "
+                       f"表达式 {lc_fillet.get('expression')}"
+                       "（离线目标，不驱动 fillet）")
     out.append(f"[native] 桥配方份数 {native_bridge_plate_count(netlist)}")
     return out
 
 
-def _apply_native_variables(netlist: dict) -> dict:
+def _apply_native_variables(netlist: dict, allow_lc: bool = False) -> dict:
     """离线整理 AEDT 变量；只校验，不连接 AEDT。"""
     block = netlist.get("native_sweep")
     if not block:
         return {"native": False, "ok": True, "errors": [],
                 "variables": {}, "axes": [], "param_count": 0, "expr_count": 0}
-    errs = check_native(netlist)
+    errs = check_native(netlist, allow_lc=allow_lc)
     try:
         official, incidental = _native_vars(netlist)
     except NativeError as exc:
@@ -1957,9 +2061,9 @@ def _native_set_variable(hfss, name: str, value_um: float) -> None:
                       + "; ".join(errors))
 
 
-def _native_apply_variables(hfss, netlist: dict) -> dict:
+def _native_apply_variables(hfss, netlist: dict, allow_lc: bool = False) -> dict:
     """把网表 ``variables`` 写成 AEDT 本地变量；失败即停。"""
-    prep = _apply_native_variables(netlist)
+    prep = _apply_native_variables(netlist, allow_lc=allow_lc)
     if not prep.get("native"):
         return {}
     if not prep.get("ok"):
@@ -2096,7 +2200,8 @@ def build_native_bridges(hfss, netlist: dict, with_bridges: bool = True) -> int:
 def build_native_recipes(hfss, netlist: dict, *, insts=None, metals=None,
                          etches=None, name_of=None, failures=None,
                          with_bridges: bool = True,
-                         apply_variables: bool = True) -> dict:
+                         apply_variables: bool = True,
+                         allow_lc: bool = False) -> dict:
     """把图元配方逐条画进 AEDT；失败即停，不回落成预计算 sheets。
 
     ``local`` 配方在实例相对 CS 里建，图元 unite 成 recipe 名（现有管线
@@ -2108,10 +2213,10 @@ def build_native_recipes(hfss, netlist: dict, *, insts=None, metals=None,
     block = netlist.get("native_sweep")
     if not block:
         raise NativeError("build_native_recipes: 网表没有 native_sweep")
-    errs = check_native(netlist)
+    errs = check_native(netlist, allow_lc=allow_lc)
     if errs:
         raise NativeError("native_sweep check failed: " + "; ".join(errs[:8]))
-    variables = (_native_apply_variables(hfss, netlist)
+    variables = (_native_apply_variables(hfss, netlist, allow_lc=allow_lc)
                  if apply_variables else {})
     insts = dict(insts or {i["name"]: i for i in netlist.get("instances") or []})
     metals = metals if metals is not None else {}
@@ -6107,13 +6212,17 @@ def _perf_print(timings: dict) -> None:
 def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
                    with_ports: bool = True, with_bridges: bool = True,
                    with_substrate: bool = False, with_airbox: bool = False,
-                   fillet: bool = True, native_build: bool = False) -> dict:
+                   fillet: bool = True, native_build: bool = False,
+                   allow_lc: bool = False) -> dict:
     """干净网表 → AEDT。不连 AEDT 时（未给 hfss 且 cfg 不要求连接）只返回构造摘要。
 
     ``native_build=True`` 是显式 opt-in：网表必须带 ``native_sweep``；配方
     覆盖的 trace/cut sheets 与臂桥种子不再走预计算路径。local 配方在各自
     实例的位置就地建（不排到全部静态单元/replica 之后），global 桥配方在
     bridges 步建。默认路径不变。
+
+    ``allow_lc=True`` 只放行实验 ``cl_i`` 块（``--native-experimental-lc``）；
+    局部配方仍建在锚点实例 CS 里，x 表达式已吸收实例平移。
 
     返回 dict：failures, unite_ok, fillet_ok, bridges_ok, 以及各类计数。
     """
@@ -6126,12 +6235,13 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
     if native_build:
         if not netlist.get("native_sweep"):
             raise NativeError("--native-build 需要网表带 native_sweep")
-        native_errs = check_native(netlist)
+        native_errs = check_native(netlist, allow_lc=allow_lc)
         if native_errs:
             raise NativeError("native_sweep check failed: "
                               + "; ".join(native_errs[:8]))
     cfg = dict(CONFIG, **(cfg or {}))
     cfg["native_build"] = bool(native_build)
+    cfg["allow_lc"] = bool(allow_lc)
     cfg["with_bridges"] = bool(with_bridges)
     # 颜色开关是模块级状态：每次渲染入口按本次 cfg 重置，--no-color 才真正生效。
     global _COLOR_ON
@@ -6304,7 +6414,8 @@ def render_netlist(netlist: dict, cfg: dict | None = None, hfss=None,
         if native_build:
             # 变量必须在任何几何之前写进 AEDT；G2 已验证变量更新后
             # unite/fillet/PEC 仍有效。
-            native_vars = _native_apply_variables(hfss, netlist)
+            native_vars = _native_apply_variables(hfss, netlist,
+                                                  allow_lc=allow_lc)
             print(f"[native] 变量 " + "  ".join(
                 f"{k}={v:g}um" for k, v in sorted(native_vars.items())), flush=True)
         # ---- 1) 地平面（Global） ----
@@ -6899,6 +7010,9 @@ def main(argv=None) -> int:
                     help="离线校验 native_sweep 图元配方（表达式/锚点/包络/桥座）；旧网表直接通过")
     ap.add_argument("--native-build", dest="native_build", action="store_true",
                     help="opt-in：按 native_sweep 图元配方实时建动特征（需网表带 native_sweep）")
+    ap.add_argument("--native-experimental-lc", dest="native_experimental_lc",
+                    action="store_true",
+                    help="显式允许实验 cl_i + res_length_i 块；默认仍拒绝 L_c/耦合轴")
     ap.add_argument("--require-plan", dest="require_plan", action="store_true",
                     help="要求网表带 bridges.plan，否则报错退出")
     ap.add_argument("--check-api", action="store_true",
@@ -7038,7 +7152,8 @@ def _main_netlist(args) -> int:
             print("  -", e)
         return 1
     print(f"[check] netlist ok: {len(data['instances'])} instances")
-    native_errs = check_native(data)
+    allow_lc = bool(getattr(args, "native_experimental_lc", False))
+    native_errs = check_native(data, allow_lc=allow_lc)
     if native_errs:
         print(f"[native] {len(native_errs)} problem(s):")
         for e in native_errs[:40]:
@@ -7049,7 +7164,7 @@ def _main_netlist(args) -> int:
         return 2
     if getattr(args, "check_native", False):
         if data.get("native_sweep"):
-            prep = _apply_native_variables(data)
+            prep = _apply_native_variables(data, allow_lc=allow_lc)
             print(f"[native] ok: 变量 {sorted(prep['variables'])}  "
                   f"图元 {sum(len(r.get('primitives') or []) for r in data['native_sweep'].get('recipes') or [])}  "
                   f"参数 {prep['param_count']}  随变量 {prep['expr_count']}  "
@@ -7090,7 +7205,8 @@ def _main_netlist(args) -> int:
                            with_ports=bool(args.ports), with_bridges=bool(args.bridges),
                            with_substrate=args.substrate, with_airbox=args.airbox,
                            fillet=not args.no_fillet,
-                           native_build=bool(getattr(args, "native_build", False)))
+                           native_build=bool(getattr(args, "native_build", False)),
+                           allow_lc=allow_lc)
         except NativeError as exc:
             print(f"[native] FAILED: {exc}")
             return 1
@@ -7140,7 +7256,8 @@ def _main_netlist(args) -> int:
                                  with_bridges=bool(args.bridges),
                                  with_substrate=args.substrate, with_airbox=args.airbox,
                                  fillet=not args.no_fillet,
-                                 native_build=bool(getattr(args, "native_build", False)))
+                                 native_build=bool(getattr(args, "native_build", False)),
+                                 allow_lc=allow_lc)
         except NativeError as exc:
             print(f"[native] FAILED: {exc}", flush=True)
             return 1

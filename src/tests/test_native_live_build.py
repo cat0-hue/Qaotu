@@ -153,7 +153,7 @@ class _FakeOeditor:
         flat = repr(arg)
         if "NAME:LocalVariableTab" in flat:
             if "NAME:NewProps" in flat:
-                m = re.search(r"NAME:(arm_\d+|res_length_\d+)", flat)
+                m = re.search(r"NAME:(arm_\d+|res_length_\d+|cl_\d+)", flat)
                 var = m.group(1) if m else "arm_0"
                 if var in self.variables:
                     raise RuntimeError("variable already exists")
@@ -180,6 +180,7 @@ class _FakeModeler:
         self.bad_wcs_calls: list[str] = []
         self.unite_ok = True
         self.events: list[tuple] = []
+        self.rect_calls: list[tuple] = []
         self.oeditor = _FakeOeditor(self)
 
     def register(self, name):
@@ -256,7 +257,7 @@ class _FakeHfss:
         self.odesign = _FakeDesign(self.modeler)
 
 
-def _fake_build(bh, netlist, unite_ok=True):
+def _fake_build(bh, netlist, unite_ok=True, allow_lc=False):
     hfss = _FakeHfss()
     hfss.modeler.unite_ok = unite_ok
     metals: dict = {}
@@ -267,6 +268,8 @@ def _fake_build(bh, netlist, unite_ok=True):
 
     def rect(modeler, origin, sizes, name, material=None):
         modeler.register(name)
+        modeler.last_rect = (name, list(origin), list(sizes))
+        modeler.rect_calls.append((name, list(origin), list(sizes)))
         return name
 
     def box(modeler, origin, sizes, name, material):
@@ -277,7 +280,8 @@ def _fake_build(bh, netlist, unite_ok=True):
     try:
         out = bh.build_native_recipes(
             hfss, netlist, metals=metals, etches=etches,
-            name_of=name_of, failures=failures, with_bridges=True)
+            name_of=name_of, failures=failures, with_bridges=True,
+            allow_lc=allow_lc)
     finally:
         bh._raw_create_rectangle, bh._raw_create_box = old_rect, old_box
     return hfss, out, metals, etches, name_of, failures
@@ -505,6 +509,32 @@ def test_fake_build_all_ten_units_in_instance_order():
         assert f"AB_res_run3_u{u}_plate_5" in hfss.modeler.objects
     assert set(hfss.modeler.oeditor.variables) == {f"arm_{u}"
                                                    for u in range(10)}
+
+
+def test_fake_build_experimental_lc():
+    """实验 cl_0：变量写入、锚点实例 CS、局部图元带 cl_0 表达式、臂桥 17 份。"""
+    netlist, built, _ = NT._lc_fixture()
+    bh = load_build_hfss()
+    hfss, out, metals, etches, name_of, failures = _fake_build(
+        bh, netlist, allow_lc=True)
+    assert not failures, failures
+    assert out["variables"] == {"cl_0": 200.0}
+    assert set(hfss.modeler.oeditor.variables) == {"cl_0"}
+    assert "CS_u0_res" in hfss.modeler.coordinate_systems
+    assert hfss.modeler.create_calls == ["CS_u0_res"]
+    assert name_of["u0_res"] == "trace_u0_res"
+    assert "trace_u0_res" in metals["C_chip"]
+    assert any(name == "cut_u0_res" for name, _ in etches["C_chip"])
+    assert out["bridge_plates"] == 17
+    # 至少一个矩形参数是 cl_0 表达式（trace/cut/桥板），不是常量锚点。
+    assert any("cl_0" in str(origin) for _, origin, _ in hfss.modeler.rect_calls)
+    # 默认（allow_lc=False）必须拒绝。
+    try:
+        bh.build_native_recipes(_FakeHfss(), netlist, with_bridges=True)
+    except bh.NativeError:
+        pass
+    else:
+        raise AssertionError("默认 native build 应拒绝实验 cl 块")
 
 
 def test_fake_build_fails_fast_on_unite():
