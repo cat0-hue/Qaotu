@@ -42,6 +42,8 @@ set PYTHONPATH=projects;.
     --lengths 4.248177mm,... --couplings 200um,... --bridge-state no
 .venv\Scripts\python.exe projects\Qaotu\src\tests\test_geometry.py
 .venv\Scripts\python.exe projects\Qaotu\src\tests\test_regressions.py
+.venv\Scripts\python.exe projects\Qaotu\src\tests\run_all.py --changed   rem 按改动选门禁组
+.venv\Scripts\python.exe projects\Qaotu\src\tests\run_all.py --group native etch
 ```
 
 `out/panel.py` must keep working from a bare `out/` copy (no QM, no repo):
@@ -93,6 +95,8 @@ python check_model.py
 | 离线套件清单只在 `tests/run_all.py` 的 `QUICK`/`SLOW` 维护 | 架构：SKILL/runbook 只引用命令，不再复制清单 |
 | 改代码的提交必须同时更新 `CHANGES.md` | `tests/test_changelog_sync.py`（查 HEAD 提交的文件清单） |
 | 新增测试必须注册进 `run_all` 或写进 `EXEMPT` 并给理由 | `tests/test_suite_registry.py`（扫 `test_*.py` 对照清单） |
+| 门禁按改动类型分组，不一股脑跑全量；每个套件至少归一组 | `tests/run_all.py` 的 `GROUPS`/`CHANGE_GROUPS`；`--changed`/`--group`/`--list-groups`；`tests/test_suite_registry.py` 检查归组覆盖 |
+| 实例表示结构（segments/sheets/local_contours 的种类、顺序、数量）不能悄悄变；只改数值不触发 | `tests/test_structure_representation.py`（三份交付 golden + 拆线/弧换线/重排/换表示负向自证） |
 | 特性与修复在命名分支上，main 只通过合并推进 | 流程约束，代理任务必须写明分支（无静态检查） |
 | `etches` 条目是 `(名字, 组)` 元组，消费前用 `_etch_names` | `tests/test_source_guards.py` |
 | 文档、注释、commit message 用中文 | 流程约束 |
